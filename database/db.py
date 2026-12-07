@@ -1,41 +1,129 @@
 """
-PostgreSQL operations with asyncpg
+Async SQLite database operations via SQLAlchemy 2.x + aiosqlite.
+Configured with WAL mode, busy_timeout, and minimal memory overhead.
 """
 
-import json
+from __future__ import annotations
+
 import logging
-import asyncpg
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import (
+    String,
+    and_,
+    case,
+    cast,
+    delete,
+    event,
+    func,
+    not_,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
 from config import DB_DSN
-from database.models import TABLES_SQL
+from database.models import (
+    AccountSession,
+    AiMemory,
+    AiProfile,
+    AuditLog,
+    AutoResponseRule,
+    Banner,
+    Base,
+    ChannelMonitorRoute,
+    ForwardCache,
+    ForwardJob,
+    SavedMessage,
+    StorageTarget,
+    SubscriptionRequest,
+    User,
+    UserDirectory,
+    FeatureToggle,
+    row_to_dict,
+    utcnow,
+)
 
 logger = logging.getLogger("database")
 
-_pool: asyncpg.Pool | None = None
+_engine: AsyncEngine | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
-async def init_db():
-    global _pool
-    logger.info("Connecting to database...")
-    _pool = await asyncpg.create_pool(
-        DB_DSN, min_size=2, max_size=10, command_timeout=30
+def _configure_sqlite_connection(dbapi_conn, connection_record) -> None:
+    """Apply SQLite PRAGMAs for durability, concurrency, and tight RAM usage."""
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys = ON")
+        cursor.execute("PRAGMA journal_mode = WAL")
+        cursor.execute("PRAGMA synchronous = NORMAL")
+        cursor.execute("PRAGMA busy_timeout = 5000")
+        cursor.execute("PRAGMA temp_store = MEMORY")
+        cursor.execute("PRAGMA cache_size = -4000")  # ~4 MB page cache
+    finally:
+        cursor.close()
+
+
+async def init_db() -> None:
+    """Initialize SQLite async engine, PRAGMAs, and create tables/indexes."""
+    global _engine, _session_factory
+    logger.info("Connecting to SQLite database...")
+    _engine = create_async_engine(
+        DB_DSN,
+        echo=False,
+        connect_args={"timeout": 15},
     )
-    async with _pool.acquire() as conn:
-        await conn.execute(TABLES_SQL)
+    event.listen(_engine.sync_engine, "connect", _configure_sqlite_connection)
+    _session_factory = async_sessionmaker(
+        _engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    async with _engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
     logger.info("Database ready")
 
 
-async def close_db():
-    global _pool
-    if _pool:
-        await _pool.close()
-        _pool = None
+async def close_db() -> None:
+    """Dispose SQLAlchemy engine cleanly."""
+    global _engine, _session_factory
+    if _engine is not None:
+        await _engine.dispose()
+        _engine = None
+        _session_factory = None
         logger.info("Database closed")
 
 
-def get_pool() -> asyncpg.Pool:
-    if not _pool:
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    if _session_factory is None:
         raise RuntimeError("Database not initialized")
-    return _pool
+    return _session_factory
+
+
+def get_engine() -> AsyncEngine:
+    if _engine is None:
+        raise RuntimeError("Database not initialized")
+    return _engine
+
+
+@asynccontextmanager
+async def _session():
+    factory = get_session_factory()
+    async with factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
 
 
 # ═══════ Users ═══════
@@ -44,55 +132,147 @@ def get_pool() -> asyncpg.Pool:
 async def create_user(
     telegram_id: int, first_name: str = "", username: str = ""
 ) -> dict:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO users (telegram_id, first_name, username)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (telegram_id) DO UPDATE
-                SET first_name = $2, username = $3,
-                    last_seen_at = NOW()
-            RETURNING *
-            """,
-            telegram_id, first_name, username,
+    now = utcnow()
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(User)
+            .values(
+                telegram_id=telegram_id,
+                first_name=first_name,
+                username=username,
+                created_at=now,
+                last_seen_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=["telegram_id"],
+                set_={
+                    "first_name": first_name,
+                    "username": username,
+                    "last_seen_at": now,
+                },
+            )
+            .returning(User)
         )
-        return dict(row)
+        res = await s.execute(stmt)
+        return row_to_dict(res.scalar_one())
 
 
 async def get_user(telegram_id: int) -> dict | None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT * FROM users WHERE telegram_id = $1",
-            telegram_id,
-        )
-        return dict(row) if row else None
+    async with _session() as s:
+        res = await s.execute(select(User).where(User.telegram_id == telegram_id))
+        return row_to_dict(res.scalar_one_or_none())
+
+
+_USER_COLUMNS = {
+    "first_name", "username", "plan", "plan_expires_at",
+    "is_active", "is_banned", "language", "last_seen_at", "phone_hash",
+}
 
 
 async def update_user(telegram_id: int, **kwargs) -> None:
     if not kwargs:
         return
-    pool = get_pool()
-    sets = ", ".join(
-        f"{k} = ${i+2}" for i, k in enumerate(kwargs)
-    )
-    vals = [telegram_id, *kwargs.values()]
-    async with pool.acquire() as conn:
-        await conn.execute(
-            f"UPDATE users SET {sets} WHERE telegram_id = $1",
-            *vals,
+    values = {k: v for k, v in kwargs.items() if k in _USER_COLUMNS}
+    if not values:
+        return
+    async with _session() as s:
+        await s.execute(
+            update(User).where(User.telegram_id == telegram_id).values(**values)
         )
+
+
+async def delete_user_by_telegram_id(telegram_id: int) -> None:
+    """Remove a user row cleanly by Telegram ID (primarily for test cleanup)."""
+    async with _session() as s:
+        await s.execute(delete(User).where(User.telegram_id == telegram_id))
 
 
 async def get_all_active_users() -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """SELECT * FROM users
-               WHERE is_active = TRUE AND is_banned = FALSE"""
+    async with _session() as s:
+        res = await s.execute(
+            select(User).where(User.is_active.is_(True), User.is_banned.is_(False))
         )
-        return [dict(r) for r in rows]
+        return [row_to_dict(u) for u in res.scalars().all()]
+
+
+async def get_all_users(limit: int = 500) -> list[dict]:
+    """لیست همه کاربران برای پنل مدیریت مشتریان"""
+    async with _session() as s:
+        res = await s.execute(
+            select(User).order_by(User.created_at.desc()).limit(limit)
+        )
+        return [row_to_dict(u) for u in res.scalars().all()]
+
+
+async def get_user_by_db_id(user_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(select(User).where(User.id == user_id))
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def count_users() -> dict:
+    """آمار کلی برای پنل مدیریت"""
+    now = utcnow()
+    async with _session() as s:
+        row = (
+            await s.execute(
+                select(
+                    func.count(User.id).label("total"),
+                    func.coalesce(
+                        func.sum(case((User.is_banned.is_(True), 1), else_=0)), 0
+                    ).label("banned"),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    and_(User.plan != "free", User.plan_expires_at > now),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ).label("premium"),
+                )
+            )
+        ).one()
+        sessions = await s.scalar(
+            select(func.count(AccountSession.id)).where(
+                AccountSession.status.in_(["active", "connected"])
+            )
+        )
+        pending = await s.scalar(
+            select(func.count(SubscriptionRequest.id)).where(
+                SubscriptionRequest.status == "pending"
+            )
+        )
+        return {
+            "total": int(row.total or 0),
+            "banned": int(row.banned or 0),
+            "premium": int(row.premium or 0),
+            "sessions": int(sessions or 0),
+            "pending": int(pending or 0),
+        }
+
+
+async def set_user_banned(telegram_id: int, banned: bool) -> None:
+    async with _session() as s:
+        await s.execute(
+            update(User).where(User.telegram_id == telegram_id).values(is_banned=banned)
+        )
+
+
+async def set_user_plan(
+    telegram_id: int,
+    plan: str,
+    expires_at=None,
+) -> None:
+    async with _session() as s:
+        await s.execute(
+            update(User)
+            .where(User.telegram_id == telegram_id)
+            .values(plan=plan, plan_expires_at=expires_at)
+        )
 
 
 # ═══════ Sessions ═══════
@@ -105,85 +285,123 @@ async def save_session(
     api_id_enc: str,
     api_hash_enc: str,
 ) -> dict:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        # حذف سشن قبلی اگه بود
-        await conn.execute(
-            "DELETE FROM account_sessions WHERE user_id = $1",
-            user_id,
+    async with _session() as s:
+        await s.execute(
+            delete(AccountSession).where(AccountSession.user_id == user_id)
         )
-        row = await conn.fetchrow(
-            """
-            INSERT INTO account_sessions
-                (user_id, phone_hash, session_data_enc,
-                 api_id_enc, api_hash_enc, status)
-            VALUES ($1, $2, $3, $4, $5, 'active')
-            RETURNING *
-            """,
-            user_id, phone_hash, session_data_enc,
-            api_id_enc, api_hash_enc,
+        obj = AccountSession(
+            user_id=user_id,
+            phone_hash=phone_hash,
+            session_data_enc=session_data_enc,
+            api_id_enc=api_id_enc,
+            api_hash_enc=api_hash_enc,
+            status="active",
         )
-        return dict(row) if row else {}
+        s.add(obj)
+        await s.flush()
+        return row_to_dict(obj) or {}
 
 
 async def get_session(user_id: int) -> dict | None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT * FROM account_sessions WHERE user_id = $1",
-            user_id,
+    async with _session() as s:
+        res = await s.execute(
+            select(AccountSession).where(AccountSession.user_id == user_id)
         )
-        return dict(row) if row else None
+        return row_to_dict(res.scalar_one_or_none())
 
 
 async def update_session_status(
-    user_id: int, status: str, error_msg: str = None
+    user_id: int, status: str, error_msg: str | None = None
 ) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            UPDATE account_sessions
-            SET status = $2::varchar,
-                error_message = $3::text,
-                is_connected = CASE
-                    WHEN $2::varchar = 'connected' THEN TRUE
-                    ELSE FALSE
-                END,
-                last_connected_at = CASE
-                    WHEN $2::varchar = 'connected' THEN NOW()
-                    ELSE last_connected_at
-                END
-            WHERE user_id = $1
-            """,
-            user_id, status, error_msg,
+    values: dict = {
+        "status": status,
+        "error_message": error_msg,
+        "is_connected": status == "connected",
+    }
+    if status == "connected":
+        values["last_connected_at"] = utcnow()
+    async with _session() as s:
+        await s.execute(
+            update(AccountSession)
+            .where(AccountSession.user_id == user_id)
+            .values(**values)
         )
 
 
 async def delete_session(user_id: int) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM account_sessions WHERE user_id = $1",
-            user_id,
+    async with _session() as s:
+        await s.execute(
+            delete(AccountSession).where(AccountSession.user_id == user_id)
         )
 
 
 async def get_all_active_sessions() -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT s.*, u.telegram_id, u.plan,
-                   u.plan_expires_at, u.is_banned
-            FROM account_sessions s
-            JOIN users u ON s.user_id = u.id
-            WHERE s.status IN ('active', 'connected')
-              AND u.is_active = TRUE
-              AND u.is_banned = FALSE
-            """
+    async with _session() as s:
+        res = await s.execute(
+            select(
+                AccountSession,
+                User.telegram_id,
+                User.plan,
+                User.plan_expires_at,
+                User.is_banned,
+                User.is_active,
+            )
+            .join(User, AccountSession.user_id == User.id)
+            .where(AccountSession.status.in_(["active", "connected"]))
         )
-        return [dict(r) for r in rows]
+        out = []
+        for sess, tg_id, plan, exp, banned, active in res.all():
+            d = row_to_dict(sess)
+            d.update(
+                {
+                    "telegram_id": tg_id,
+                    "plan": plan,
+                    "plan_expires_at": exp,
+                    "is_banned": banned,
+                    "is_active": active,
+                }
+            )
+            out.append(d)
+        return out
+
+
+async def get_suspended_sessions() -> list[dict]:
+    """session‌های معلق + وضعیت اشتراک صاحبشان (برای watchdog)"""
+    async with _session() as s:
+        res = await s.execute(
+            select(
+                AccountSession.user_id,
+                AccountSession.error_message,
+                User.telegram_id,
+                User.plan,
+                User.plan_expires_at,
+                User.is_banned,
+                User.is_active,
+            )
+            .join(User, AccountSession.user_id == User.id)
+            .where(AccountSession.status == "suspended")
+        )
+        return [
+            {
+                "user_id": r.user_id,
+                "error_message": r.error_message,
+                "telegram_id": r.telegram_id,
+                "plan": r.plan,
+                "plan_expires_at": r.plan_expires_at,
+                "is_banned": r.is_banned,
+                "is_active": r.is_active,
+            }
+            for r in res.all()
+        ]
+
+
+async def get_users_by_db_ids(ids: list[int]) -> list[dict]:
+    if not ids:
+        return []
+    async with _session() as s:
+        res = await s.execute(select(User).where(User.id.in_(list(ids))))
+        return [row_to_dict(u) for u in res.scalars().all()]
+
 
 # ═══════ Features ═══════
 
@@ -192,46 +410,68 @@ async def set_feature(
     user_id: int,
     feature_name: str,
     is_enabled: bool,
-    config_json: dict = None,
+    config_json: dict | None = None,
 ) -> None:
-    pool = get_pool()
-    cfg = json.dumps(config_json or {})
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO feature_toggles
-                (user_id, feature_name, is_enabled, config_json)
-            VALUES ($1, $2, $3, $4::jsonb)
-            ON CONFLICT (user_id, feature_name) DO UPDATE
-                SET is_enabled = $3,
-                    config_json = $4::jsonb,
-                    updated_at = NOW()
-            """,
-            user_id, feature_name, is_enabled, cfg,
-        )
+    """
+    روشن/خاموش کردن قابلیت + (اختیاری) ذخیره‌ی تنظیماتش.
+    اگر config_json داده نشود، تنظیمات ذخیره‌شده دست‌نخورده می‌مانند.
+    """
+    now = utcnow()
+    async with _session() as s:
+        if config_json is None:
+            stmt = (
+                sqlite_insert(FeatureToggle)
+                .values(
+                    user_id=user_id,
+                    feature_name=feature_name,
+                    is_enabled=is_enabled,
+                    config_json={},
+                    updated_at=now,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id", "feature_name"],
+                    set_={"is_enabled": is_enabled, "updated_at": now},
+                )
+            )
+        else:
+            stmt = (
+                sqlite_insert(FeatureToggle)
+                .values(
+                    user_id=user_id,
+                    feature_name=feature_name,
+                    is_enabled=is_enabled,
+                    config_json=config_json,
+                    updated_at=now,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id", "feature_name"],
+                    set_={
+                        "is_enabled": is_enabled,
+                        "config_json": config_json,
+                        "updated_at": now,
+                    },
+                )
+            )
+        await s.execute(stmt)
 
 
 async def get_features(user_id: int) -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT * FROM feature_toggles WHERE user_id = $1",
-            user_id,
+    async with _session() as s:
+        res = await s.execute(
+            select(FeatureToggle).where(FeatureToggle.user_id == user_id)
         )
-        return [dict(r) for r in rows]
+        return [row_to_dict(f) for f in res.scalars().all()]
 
 
-async def is_feature_enabled(
-    user_id: int, feature_name: str
-) -> bool:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """SELECT is_enabled FROM feature_toggles
-               WHERE user_id = $1 AND feature_name = $2""",
-            user_id, feature_name,
+async def is_feature_enabled(user_id: int, feature_name: str) -> bool:
+    async with _session() as s:
+        val = await s.scalar(
+            select(FeatureToggle.is_enabled).where(
+                FeatureToggle.user_id == user_id,
+                FeatureToggle.feature_name == feature_name,
+            )
         )
-        return bool(row and row["is_enabled"])
+        return bool(val)
 
 
 # ═══════ Storage Targets ═══════
@@ -244,49 +484,49 @@ async def set_storage_target(
     target_id: int,
     target_title: str = "",
 ) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO storage_targets
-                (user_id, feature_name, target_type,
-                 target_id, target_title)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (user_id, feature_name) DO UPDATE
-                SET target_type = $3, target_id = $4,
-                    target_title = $5, updated_at = NOW()
-            """,
-            user_id, feature_name, target_type,
-            target_id, target_title,
+    now = utcnow()
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(StorageTarget)
+            .values(
+                user_id=user_id,
+                feature_name=feature_name,
+                target_type=target_type,
+                target_id=target_id,
+                target_title=target_title,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=["user_id", "feature_name"],
+                set_={
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "target_title": target_title,
+                    "updated_at": now,
+                },
+            )
         )
+        await s.execute(stmt)
 
 
-async def get_storage_target(
-    user_id: int, feature_name: str
-) -> dict | None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """SELECT * FROM storage_targets
-               WHERE user_id = $1 AND feature_name = $2""",
-            user_id, feature_name,
+async def get_storage_target(user_id: int, feature_name: str) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(StorageTarget).where(
+                StorageTarget.user_id == user_id,
+                StorageTarget.feature_name == feature_name,
+            )
         )
-        return dict(row) if row else None
+        return row_to_dict(res.scalar_one_or_none())
 
 
 # ═══════ Audit ═══════
 
 
-async def audit_log(
-    user_id: int | None, action: str, detail: str = ""
-) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO audit_logs (user_id, action, detail)
-               VALUES ($1, $2, $3)""",
-            user_id, action, detail,
-        )
+async def audit_log(user_id: int | None, action: str, detail: str = "") -> None:
+    async with _session() as s:
+        s.add(AuditLog(user_id=user_id, action=action, detail=detail))
+
 
 # ═══════ Channel Monitor Routes ═══════
 
@@ -300,85 +540,134 @@ async def set_channel_route(
     dest_title: str = "",
     filter_type: str = "all",
 ) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO channel_monitor_routes
-                (user_id, source_channel_id, source_channel_title,
-                 destination_type, destination_id, destination_title, filter_type)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (user_id, source_channel_id) DO UPDATE
-                SET destination_type = $4, destination_id = $5,
-                    destination_title = $6, filter_type = $7,
-                    source_channel_title = $3
-            """,
-            user_id, source_channel_id, source_title,
-            dest_type, dest_id, dest_title, filter_type,
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(ChannelMonitorRoute)
+            .values(
+                user_id=user_id,
+                source_channel_id=source_channel_id,
+                source_channel_title=source_title,
+                destination_type=dest_type,
+                destination_id=dest_id,
+                destination_title=dest_title,
+                filter_type=filter_type,
+            )
+            .on_conflict_do_update(
+                index_elements=["user_id", "source_channel_id"],
+                set_={
+                    "destination_type": dest_type,
+                    "destination_id": dest_id,
+                    "destination_title": dest_title,
+                    "filter_type": filter_type,
+                    "source_channel_title": source_title,
+                },
+            )
         )
+        await s.execute(stmt)
 
 
 async def get_channel_routes(user_id: int) -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT * FROM channel_monitor_routes WHERE user_id = $1 AND is_active = TRUE",
-            user_id,
+    async with _session() as s:
+        res = await s.execute(
+            select(ChannelMonitorRoute).where(
+                ChannelMonitorRoute.user_id == user_id,
+                ChannelMonitorRoute.is_active.is_(True),
+            )
         )
-        return [dict(r) for r in rows]
+        return [row_to_dict(r) for r in res.scalars().all()]
 
 
 async def delete_channel_route(user_id: int, source_channel_id: int) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM channel_monitor_routes WHERE user_id = $1 AND source_channel_id = $2",
-            user_id, source_channel_id,
+    async with _session() as s:
+        await s.execute(
+            delete(ChannelMonitorRoute).where(
+                ChannelMonitorRoute.user_id == user_id,
+                ChannelMonitorRoute.source_channel_id == source_channel_id,
+            )
         )
+
+
+async def get_all_channel_routes(user_id: int) -> list[dict]:
+    """همه مسیرها شامل غیرفعال‌ها"""
+    async with _session() as s:
+        res = await s.execute(
+            select(ChannelMonitorRoute)
+            .where(ChannelMonitorRoute.user_id == user_id)
+            .order_by(ChannelMonitorRoute.created_at)
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def toggle_channel_route(user_id: int, source_channel_id: int) -> bool:
+    """تغییر وضعیت فعال/غیرفعال — خروجی: وضعیت جدید"""
+    async with _session() as s:
+        res = await s.execute(
+            update(ChannelMonitorRoute)
+            .where(
+                ChannelMonitorRoute.user_id == user_id,
+                ChannelMonitorRoute.source_channel_id == source_channel_id,
+            )
+            .values(is_active=not_(ChannelMonitorRoute.is_active))
+            .returning(ChannelMonitorRoute.is_active)
+        )
+        val = res.scalar_one_or_none()
+        return bool(val) if val is not None else False
+
 
 # ═══════ Banners ═══════
 
 
 async def save_banner(user_id: int, chat_id: int, msg_id: int, interval: int) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO banners (user_id, chat_id, source_msg_id, interval_seconds)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT DO NOTHING
-            """,
-            user_id, chat_id, msg_id, interval,
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(Banner)
+            .values(
+                user_id=user_id,
+                chat_id=chat_id,
+                source_msg_id=msg_id,
+                interval_seconds=interval,
+                is_active=True,
+            )
+            .on_conflict_do_update(
+                index_elements=["user_id", "chat_id", "source_msg_id"],
+                set_={"interval_seconds": interval, "is_active": True},
+            )
         )
+        await s.execute(stmt)
 
 
 async def get_banners_for_chat(user_id: int, chat_id: int) -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """SELECT * FROM banners
-               WHERE user_id = $1 AND chat_id = $2 AND is_active = TRUE""",
-            user_id, chat_id,
+    async with _session() as s:
+        res = await s.execute(
+            select(Banner).where(
+                Banner.user_id == user_id,
+                Banner.chat_id == chat_id,
+                Banner.is_active.is_(True),
+            )
         )
-        return [dict(r) for r in rows]
+        return [row_to_dict(b) for b in res.scalars().all()]
 
 
 async def get_all_banners(user_id: int) -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT * FROM banners WHERE user_id = $1 AND is_active = TRUE",
-            user_id,
+    async with _session() as s:
+        res = await s.execute(
+            select(Banner).where(Banner.user_id == user_id, Banner.is_active.is_(True))
         )
-        return [dict(r) for r in rows]
+        return [row_to_dict(b) for b in res.scalars().all()]
 
 
 async def clear_banners(user_id: int, chat_id: int) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM banners WHERE user_id = $1 AND chat_id = $2",
-            user_id, chat_id,
+    async with _session() as s:
+        await s.execute(
+            delete(Banner).where(Banner.user_id == user_id, Banner.chat_id == chat_id)
+        )
+
+
+async def deactivate_banner(banner_id: int) -> None:
+    """Disable a banner row when its source message is no longer accessible."""
+    async with _session() as s:
+        await s.execute(
+            update(Banner).where(Banner.id == banner_id).values(is_active=False)
         )
 
 
@@ -386,102 +675,1298 @@ async def clear_banners(user_id: int, chat_id: int) -> None:
 
 
 async def save_message_record(
-    user_id: int, source_type: str, chat_id: int,
-    chat_title: str, msg_id: int, text: str,
-    media_type: str = None, media_path: str = None,
+    user_id: int,
+    source_type: str,
+    chat_id: int,
+    chat_title: str,
+    msg_id: int,
+    text: str,
+    media_type: str | None = None,
+    media_path: str | None = None,
 ) -> bool:
     """
     ذخیره پیام با جلوگیری قطعی از تکراری‌ها.
-    خروجی:
-      True  = رکورد جدید اضافه شد
-      False = رکورد تکراری بود
+    خروجی: True اگر رکورد جدید اضافه شد، False اگر تکراری بود.
     """
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO saved_messages
-                (user_id, source_type, source_chat_id, source_chat_title,
-                 source_msg_id, original_text, media_type, media_path_enc, timestamp)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-            ON CONFLICT (user_id, source_type, source_chat_id, source_msg_id)
-            DO NOTHING
-            RETURNING id
-            """,
-            user_id, source_type, chat_id, chat_title,
-            msg_id, text, media_type, media_path or "",
+    now = utcnow()
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(SavedMessage)
+            .values(
+                user_id=user_id,
+                source_type=source_type,
+                source_chat_id=chat_id,
+                source_chat_title=chat_title,
+                source_msg_id=msg_id,
+                original_text=text,
+                media_type=media_type,
+                media_path_enc=media_path or "",
+                timestamp=now,
+                created_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[
+                    "user_id",
+                    "source_type",
+                    "source_chat_id",
+                    "source_msg_id",
+                ]
+            )
+            .returning(SavedMessage.id)
         )
-        return row is not None
+        inserted_id = await s.scalar(stmt)
+        return inserted_id is not None
+
 
 # ═══════ Auto Response Rules ═══════
 
 
 async def save_auto_response_rule(
-    user_id: int, target_user_id: int, response_list: list,
+    user_id: int,
+    target_user_id: int,
+    response_list: list,
+    target_name: str | None = None,
 ) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO auto_response_rules
-                (user_id, target_user_id, response_list)
-            VALUES ($1, $2, $3::jsonb)
-            ON CONFLICT DO NOTHING
-            """,
-            user_id, target_user_id, json.dumps(response_list),
+    async with _session() as s:
+        stmt = sqlite_insert(AutoResponseRule).values(
+            user_id=user_id,
+            target_user_id=target_user_id,
+            response_list=response_list,
+            trigger_value=target_name,
+            is_active=True,
         )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["user_id", "target_user_id"],
+            set_={
+                "response_list": stmt.excluded.response_list,
+                "trigger_value": func.coalesce(
+                    stmt.excluded.trigger_value, AutoResponseRule.trigger_value
+                ),
+                "is_active": True,
+            },
+        )
+        await s.execute(stmt)
 
 
 async def get_auto_response_rules(user_id: int) -> list[dict]:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """SELECT * FROM auto_response_rules
-               WHERE user_id = $1 AND is_active = TRUE""",
-            user_id,
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoResponseRule).where(
+                AutoResponseRule.user_id == user_id,
+                AutoResponseRule.is_active.is_(True),
+            )
         )
-        result = []
-        for r in rows:
-            d = dict(r)
-            if isinstance(d.get("response_list"), str):
-                d["response_list"] = json.loads(d["response_list"])
-            result.append(d)
-        return result
+        return [row_to_dict(r) for r in res.scalars().all()]
 
 
 async def delete_auto_response_rule(user_id: int, target_user_id: int) -> None:
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM auto_response_rules WHERE user_id = $1 AND target_user_id = $2",
-            user_id, target_user_id,
+    async with _session() as s:
+        await s.execute(
+            delete(AutoResponseRule).where(
+                AutoResponseRule.user_id == user_id,
+                AutoResponseRule.target_user_id == target_user_id,
+            )
         )
 
-# ═══════ Channel Monitor (extended) ═══════
+
+# ═══════ Subscription Requests ═══════
 
 
-async def get_all_channel_routes(user_id: int) -> list[dict]:
-    """همه مسیرها شامل غیرفعال‌ها"""
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT * FROM channel_monitor_routes WHERE user_id = $1 ORDER BY created_at",
-            user_id,
+async def create_subscription_request(
+    user_id: int,
+    plan_key: str,
+    plan_title: str,
+    price: int,
+    days: int,
+    receipt_chat_id: int,
+    receipt_msg_id: int,
+    receipt_file_id: str | None = None,
+) -> dict | None:
+    """ثبت درخواست خرید اشتراک؛ اگر درخواست pending وجود دارد None برمی‌گرداند."""
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(SubscriptionRequest)
+            .values(
+                user_id=user_id,
+                plan_key=plan_key,
+                plan_title=plan_title,
+                price=price,
+                days=days,
+                receipt_chat_id=receipt_chat_id,
+                receipt_msg_id=receipt_msg_id,
+                receipt_file_id=receipt_file_id,
+                status="pending",
+            )
+            .on_conflict_do_nothing(
+                index_elements=["user_id"],
+                index_where=SubscriptionRequest.status == "pending",
+            )
+            .returning(SubscriptionRequest)
         )
-        return [dict(r) for r in rows]
+        row = (await s.execute(stmt)).scalar_one_or_none()
+        return row_to_dict(row)
 
 
-async def toggle_channel_route(user_id: int, source_channel_id: int) -> bool:
-    """تغییر وضعیت فعال/غیرفعال — خروجی: وضعیت جدید"""
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            UPDATE channel_monitor_routes
-            SET is_active = NOT is_active
-            WHERE user_id = $1 AND source_channel_id = $2
-            RETURNING is_active
-            """,
-            user_id, source_channel_id,
+async def get_subscription_request(req_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(
+                SubscriptionRequest,
+                User.telegram_id,
+                User.first_name,
+                User.username,
+                User.plan,
+                User.plan_expires_at,
+            )
+            .join(User, SubscriptionRequest.user_id == User.id)
+            .where(SubscriptionRequest.id == req_id)
         )
-        return row["is_active"] if row else False
+        row = res.one_or_none()
+        if not row:
+            return None
+        req, tg_id, first_name, username, plan, exp = row
+        d = row_to_dict(req)
+        d.update(
+            {
+                "telegram_id": tg_id,
+                "first_name": first_name,
+                "username": username,
+                "plan": plan,
+                "plan_expires_at": exp,
+            }
+        )
+        return d
+
+
+async def get_pending_requests(limit: int = 20) -> list[dict]:
+    async with _session() as s:
+        res = await s.execute(
+            select(
+                SubscriptionRequest,
+                User.telegram_id,
+                User.first_name,
+                User.username,
+            )
+            .join(User, SubscriptionRequest.user_id == User.id)
+            .where(SubscriptionRequest.status == "pending")
+            .order_by(SubscriptionRequest.created_at)
+            .limit(limit)
+        )
+        out = []
+        for req, tg_id, first_name, username in res.all():
+            d = row_to_dict(req)
+            d.update(
+                {
+                    "telegram_id": tg_id,
+                    "first_name": first_name,
+                    "username": username,
+                }
+            )
+            out.append(d)
+        return out
+
+
+async def get_last_request(user_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(SubscriptionRequest)
+            .where(SubscriptionRequest.user_id == user_id)
+            .order_by(SubscriptionRequest.created_at.desc())
+            .limit(1)
+        )
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def count_pending_requests() -> int:
+    async with _session() as s:
+        val = await s.scalar(
+            select(func.count(SubscriptionRequest.id)).where(
+                SubscriptionRequest.status == "pending"
+            )
+        )
+        return int(val or 0)
+
+
+async def set_request_message_id(req_id: int, admin_msg_id: int) -> None:
+    async with _session() as s:
+        await s.execute(
+            update(SubscriptionRequest)
+            .where(SubscriptionRequest.id == req_id)
+            .values(admin_msg_id=admin_msg_id)
+        )
+
+
+async def resolve_subscription_request(
+    req_id: int,
+    status: str,
+    reviewed_by: int,
+    reject_reason: str | None = None,
+) -> bool:
+    async with _session() as s:
+        res = await s.execute(
+            update(SubscriptionRequest)
+            .where(
+                SubscriptionRequest.id == req_id,
+                SubscriptionRequest.status == "pending",
+            )
+            .values(
+                status=status,
+                reviewed_by=reviewed_by,
+                reject_reason=reject_reason,
+                reviewed_at=utcnow(),
+            )
+            .returning(SubscriptionRequest.id)
+        )
+        return res.scalar_one_or_none() is not None
+
+
+# ═══════ Forward Jobs ═══════
+
+
+async def create_forward_job(
+    user_id: int,
+    src: dict,
+    dst: dict,
+    mode: str,
+    attributed: bool,
+    media_only: bool,
+    limit_count: int,
+    chat_id: int | None = None,
+    message_id: int | None = None,
+    cache_mode: bool = False,
+    capture_media: bool = False,
+    speed: str | None = None,
+) -> dict | None:
+    now = utcnow()
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(ForwardJob)
+            .values(
+                user_id=user_id,
+                src_kind=src.get("kind"),
+                src_id=src.get("id"),
+                src_hash=src.get("hash"),
+                src_name=src.get("name", ""),
+                dst_kind=dst.get("kind"),
+                dst_id=dst.get("id"),
+                dst_hash=dst.get("hash"),
+                dst_name=dst.get("name", ""),
+                mode=mode,
+                attributed=attributed,
+                media_only=media_only,
+                limit_count=limit_count,
+                chat_id=chat_id,
+                message_id=message_id,
+                cache_mode=cache_mode,
+                capture_media=capture_media,
+                speed=speed or "balanced",
+                phase="capture" if cache_mode else "send",
+                status="running",
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["user_id"],
+                index_where=ForwardJob.status.in_(["running", "paused"]),
+            )
+            .returning(ForwardJob)
+        )
+        row = (await s.execute(stmt)).scalar_one_or_none()
+        return row_to_dict(row)
+
+
+async def update_forward_job(
+    job_id: int,
+    *,
+    last_msg_id: int | None = None,
+    sent: int | None = None,
+    skipped: int | None = None,
+    failed: int | None = None,
+    copied: int | None = None,
+    total: int | None = None,
+    status: str | None = None,
+    error: str | None = None,
+) -> None:
+    pairs = {
+        "last_msg_id": last_msg_id,
+        "sent": sent,
+        "skipped": skipped,
+        "failed": failed,
+        "copied": copied,
+        "total": total,
+        "status": status,
+        "error": error,
+    }
+    values = {col: val for col, val in pairs.items() if val is not None}
+    if not values:
+        return
+    values["updated_at"] = utcnow()
+    async with _session() as s:
+        await s.execute(
+            update(ForwardJob).where(ForwardJob.id == job_id).values(**values)
+        )
+
+
+async def get_forward_job(job_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(select(ForwardJob).where(ForwardJob.id == job_id))
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def get_resumable_jobs(limit: int = 20) -> list[dict]:
+    async with _session() as s:
+        res = await s.execute(
+            select(ForwardJob)
+            .where(ForwardJob.status.in_(["running", "paused"]))
+            .order_by(ForwardJob.updated_at)
+            .limit(limit)
+        )
+        return [row_to_dict(j) for j in res.scalars().all()]
+
+
+async def get_user_forward_job(user_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(ForwardJob)
+            .where(ForwardJob.user_id == user_id)
+            .order_by(
+                case((ForwardJob.status.in_(["running", "paused"]), 1), else_=0).desc(),
+                ForwardJob.updated_at.desc(),
+            )
+            .limit(1)
+        )
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def get_blocking_forward_job(user_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(ForwardJob)
+            .where(
+                ForwardJob.user_id == user_id,
+                ForwardJob.status.in_(["running", "paused"]),
+            )
+            .order_by(ForwardJob.updated_at.desc())
+            .limit(1)
+        )
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def release_unfinished_jobs(
+    user_id: int, note: str | None = None, status: str = "cancelled"
+) -> list[dict]:
+    async with _session() as s:
+        res = await s.execute(
+            update(ForwardJob)
+            .where(
+                ForwardJob.user_id == user_id,
+                ForwardJob.status.in_(["running", "paused"]),
+            )
+            .values(
+                status=status,
+                error=func.coalesce(note, ForwardJob.error),
+                updated_at=utcnow(),
+            )
+            .returning(
+                ForwardJob.id,
+                ForwardJob.src_name,
+                ForwardJob.dst_name,
+                ForwardJob.sent,
+                ForwardJob.total,
+                ForwardJob.cache_mode,
+                ForwardJob.status,
+            )
+        )
+        return [
+            {
+                "id": r.id,
+                "src_name": r.src_name,
+                "dst_name": r.dst_name,
+                "sent": r.sent,
+                "total": r.total,
+                "cache_mode": r.cache_mode,
+                "status": r.status,
+            }
+            for r in res.all()
+        ]
+
+
+async def cancel_all_user_jobs(
+    user_id: int, note: str = "حذف کامل توسط کاربر"
+) -> None:
+    """Cancel any remaining error/paused/running jobs for a user."""
+    async with _session() as s:
+        await s.execute(
+            update(ForwardJob)
+            .where(
+                ForwardJob.user_id == user_id,
+                ForwardJob.status.in_(["error", "paused", "running"]),
+            )
+            .values(status="cancelled", error=note, updated_at=utcnow())
+        )
+
+
+async def finish_forward_job(
+    job_id: int, status: str, error: str | None = None
+) -> None:
+    async with _session() as s:
+        await s.execute(
+            update(ForwardJob)
+            .where(ForwardJob.id == job_id)
+            .values(status=status, error=error, updated_at=utcnow())
+        )
+
+
+async def count_forward_jobs(user_id: int) -> int:
+    async with _session() as s:
+        val = await s.scalar(
+            select(func.count(ForwardJob.id)).where(ForwardJob.user_id == user_id)
+        )
+        return int(val or 0)
+
+
+# ═══════ Forward Cache ═══════
+
+
+async def add_cached_messages(job_id: int, user_id: int, rows: list[dict]) -> int:
+    if not rows:
+        return 0
+    inserted = 0
+    async with _session() as s:
+        for r in rows:
+            stmt = (
+                sqlite_insert(ForwardCache)
+                .values(
+                    job_id=job_id,
+                    user_id=user_id,
+                    src_msg_id=r.get("src_msg_id"),
+                    msg_date=r.get("msg_date"),
+                    text=r.get("text"),
+                    media_kind=r.get("media_kind") or "",
+                    media_path=r.get("media_path"),
+                    media_size=r.get("media_size") or 0,
+                    doc_id=r.get("doc_id"),
+                    doc_hash=r.get("doc_hash"),
+                    file_ref=r.get("file_ref"),
+                    sender_name=r.get("sender_name") or "",
+                    sender_label=r.get("sender_label") or "",
+                    msg_link=r.get("msg_link"),
+                )
+                .on_conflict_do_nothing(index_elements=["job_id", "src_msg_id"])
+                .returning(ForwardCache.id)
+            )
+            res = await s.scalar(stmt)
+            if res is not None:
+                inserted += 1
+    return inserted
+
+
+async def get_pending_cache(
+    job_id: int, limit: int = 20, include_failed: bool = False
+) -> list[dict]:
+    conditions = [ForwardCache.job_id == job_id, ForwardCache.sent_at.is_(None)]
+    if not include_failed:
+        conditions.append(ForwardCache.send_error.is_(None))
+    async with _session() as s:
+        res = await s.execute(
+            select(ForwardCache)
+            .where(*conditions)
+            .order_by(ForwardCache.src_msg_id)
+            .limit(limit)
+        )
+        return [row_to_dict(c) for c in res.scalars().all()]
+
+
+async def mark_cache_sent(cache_ids: list[int]) -> None:
+    if not cache_ids:
+        return
+    async with _session() as s:
+        await s.execute(
+            update(ForwardCache)
+            .where(ForwardCache.id.in_(list(cache_ids)))
+            .values(sent_at=utcnow(), send_error=None)
+        )
+
+
+async def mark_cache_failed(cache_id: int, error: str) -> None:
+    async with _session() as s:
+        await s.execute(
+            update(ForwardCache)
+            .where(ForwardCache.id == cache_id, ForwardCache.sent_at.is_(None))
+            .values(send_error=(error or "")[:300])
+        )
+
+
+async def cache_stats(job_id: int) -> dict:
+    async with _session() as s:
+        row = (
+            await s.execute(
+                select(
+                    func.count(ForwardCache.id).label("total"),
+                    func.coalesce(
+                        func.sum(
+                            case((ForwardCache.sent_at.is_not(None), 1), else_=0)
+                        ),
+                        0,
+                    ).label("sent"),
+                    func.coalesce(
+                        func.sum(case((ForwardCache.sent_at.is_(None), 1), else_=0)),
+                        0,
+                    ).label("pending"),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    ForwardCache.sent_at.is_(None),
+                                    ForwardCache.media_size,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ).label("pending_bytes"),
+                ).where(ForwardCache.job_id == job_id)
+            )
+        ).one()
+        return {
+            "total": int(row.total or 0),
+            "sent": int(row.sent or 0),
+            "pending": int(row.pending or 0),
+            "pending_bytes": int(row.pending_bytes or 0),
+        }
+
+
+async def clear_job_cache(job_id: int) -> list[str]:
+    async with _session() as s:
+        res = await s.execute(
+            select(ForwardCache.media_path).where(
+                ForwardCache.job_id == job_id,
+                ForwardCache.media_path.is_not(None),
+            )
+        )
+        paths = [p for p in res.scalars().all() if p]
+        await s.execute(delete(ForwardCache).where(ForwardCache.job_id == job_id))
+        return paths
+
+
+async def update_forward_job_phase(
+    job_id: int,
+    *,
+    phase: str | None = None,
+    captured: int | None = None,
+    cache_bytes: int | None = None,
+    capture_cursor: int | None = None,
+    status: str | None = None,
+) -> None:
+    values = {
+        col: val
+        for col, val in (
+            ("phase", phase),
+            ("captured", captured),
+            ("cache_bytes", cache_bytes),
+            ("capture_cursor", capture_cursor),
+            ("status", status),
+        )
+        if val is not None
+    }
+    if not values:
+        return
+    values["updated_at"] = utcnow()
+    async with _session() as s:
+        await s.execute(
+            update(ForwardJob).where(ForwardJob.id == job_id).values(**values)
+        )
+
+
+# ═══════ User Directory ═══════
+
+
+async def remember_user(
+    user_id: int,
+    tg_id: int,
+    *,
+    access_hash: int | None = None,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    username: str | None = None,
+    phone: str | None = None,
+    is_bot: bool | None = None,
+    chat_id: int | None = None,
+    source: str | None = None,
+    kind: str | None = None,
+    last_text: str | None = None,
+    last_msg_id: int | None = None,
+    count_msg: bool = False,
+) -> None:
+    if not user_id or not tg_id:
+        return
+    now = utcnow()
+    async with _session() as s:
+        stmt = sqlite_insert(UserDirectory).values(
+            user_id=user_id,
+            tg_id=tg_id,
+            access_hash=access_hash,
+            first_name=first_name,
+            last_name=last_name,
+            username=username,
+            phone=phone,
+            is_bot=bool(is_bot) if is_bot is not None else False,
+            chat_id=chat_id,
+            source=source,
+            kind=kind or "pv",
+            last_text=(last_text or None),
+            last_msg_id=last_msg_id,
+            msgs=1 if count_msg else 0,
+            first_seen=now,
+            last_seen=now,
+        )
+        excl = stmt.excluded
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["user_id", "tg_id"],
+            set_={
+                "access_hash": func.coalesce(excl.access_hash, UserDirectory.access_hash),
+                "first_name": func.coalesce(excl.first_name, UserDirectory.first_name),
+                "last_name": func.coalesce(excl.last_name, UserDirectory.last_name),
+                "username": func.coalesce(excl.username, UserDirectory.username),
+                "phone": func.coalesce(excl.phone, UserDirectory.phone),
+                "is_bot": func.coalesce(excl.is_bot, UserDirectory.is_bot),
+                "chat_id": func.coalesce(excl.chat_id, UserDirectory.chat_id),
+                "source": case(
+                    (excl.kind == "pv", excl.source),
+                    else_=func.coalesce(UserDirectory.source, excl.source),
+                ),
+                "kind": case(
+                    (excl.kind == "pv", "pv"),
+                    else_=func.coalesce(UserDirectory.kind, excl.kind),
+                ),
+                "last_text": func.coalesce(excl.last_text, UserDirectory.last_text),
+                "last_msg_id": func.coalesce(excl.last_msg_id, UserDirectory.last_msg_id),
+                "msgs": UserDirectory.msgs + excl.msgs,
+                "last_seen": now,
+            },
+        )
+        await s.execute(stmt)
+
+
+async def get_user_record(user_id: int, tg_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(UserDirectory).where(
+                UserDirectory.user_id == user_id,
+                UserDirectory.tg_id == tg_id,
+            )
+        )
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def find_user_record(
+    user_id: int, *, username: str | None = None, phone: str | None = None
+) -> dict | None:
+    async with _session() as s:
+        if username:
+            clean = username.lstrip("@").lower()
+            res = await s.execute(
+                select(UserDirectory).where(
+                    UserDirectory.user_id == user_id,
+                    func.lower(UserDirectory.username) == clean,
+                )
+            )
+            row = res.scalar_one_or_none()
+            if row:
+                return row_to_dict(row)
+        if phone:
+            res = await s.execute(
+                select(UserDirectory).where(
+                    UserDirectory.user_id == user_id,
+                    UserDirectory.phone == phone,
+                )
+            )
+            row = res.scalar_one_or_none()
+            if row:
+                return row_to_dict(row)
+    return None
+
+
+def _directory_kind_filters(kind: str | None, exclude_kind: str | None) -> list:
+    clauses = []
+    if kind is not None:
+        clauses.append(UserDirectory.kind == kind)
+    if exclude_kind is not None:
+        clauses.append(
+            or_(UserDirectory.kind.is_(None), UserDirectory.kind != exclude_kind)
+        )
+    return clauses
+
+
+async def search_directory(
+    user_id: int,
+    query: str,
+    limit: int = 20,
+    kind: str | None = None,
+    exclude_kind: str | None = None,
+) -> list[dict]:
+    q = f"%{(query or '').strip()}%"
+    filters = [
+        UserDirectory.user_id == user_id,
+        or_(
+            UserDirectory.first_name.ilike(q),
+            UserDirectory.last_name.ilike(q),
+            UserDirectory.username.ilike(q),
+            cast(UserDirectory.tg_id, String).like(q),
+        ),
+        *_directory_kind_filters(kind, exclude_kind),
+    ]
+    async with _session() as s:
+        res = await s.execute(
+            select(UserDirectory)
+            .where(*filters)
+            .order_by(UserDirectory.last_seen.desc())
+            .limit(int(limit))
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def list_directory(
+    user_id: int,
+    limit: int = 30,
+    kind: str | None = None,
+    exclude_kind: str | None = None,
+    offset: int = 0,
+) -> list[dict]:
+    filters = [
+        UserDirectory.user_id == user_id,
+        *_directory_kind_filters(kind, exclude_kind),
+    ]
+    async with _session() as s:
+        res = await s.execute(
+            select(UserDirectory)
+            .where(*filters)
+            .order_by(UserDirectory.last_seen.desc())
+            .limit(int(limit))
+            .offset(int(offset))
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def purge_group_rows(user_id: int) -> int:
+    async with _session() as s:
+        res = await s.execute(
+            delete(UserDirectory).where(
+                UserDirectory.user_id == user_id,
+                UserDirectory.kind == "group",
+            )
+        )
+        return int(res.rowcount or 0)
+
+
+async def set_directory_link(user_id: int, tg_id: int, last_msg_id: int) -> None:
+    if not user_id or not tg_id or not last_msg_id:
+        return
+    async with _session() as s:
+        await s.execute(
+            update(UserDirectory)
+            .where(UserDirectory.user_id == user_id, UserDirectory.tg_id == tg_id)
+            .values(last_msg_id=int(last_msg_id))
+        )
+
+
+async def directory_count(
+    user_id: int, kind: str | None = None, exclude_kind: str | None = None
+) -> int:
+    filters = [
+        UserDirectory.user_id == user_id,
+        *_directory_kind_filters(kind, exclude_kind),
+    ]
+    async with _session() as s:
+        val = await s.scalar(select(func.count()).select_from(UserDirectory).where(*filters))
+        return int(val or 0)
+
+
+async def prune_directory(
+    user_id: int, *, group_keep_days: int = 7, max_rows: int = 1500
+) -> dict:
+    out = {"groups": 0, "capped": 0, "total": 0}
+    cutoff = utcnow() - timedelta(days=int(group_keep_days))
+    async with _session() as s:
+        res1 = await s.execute(
+            delete(UserDirectory).where(
+                UserDirectory.user_id == user_id,
+                UserDirectory.kind == "group",
+                UserDirectory.last_seen < cutoff,
+            )
+        )
+        out["groups"] = int(res1.rowcount or 0)
+
+        total = int(
+            await s.scalar(
+                select(func.count())
+                .select_from(UserDirectory)
+                .where(UserDirectory.user_id == user_id)
+            )
+            or 0
+        )
+        over = total - int(max_rows)
+        if over > 0:
+            victim_subq = (
+                select(UserDirectory.tg_id)
+                .where(UserDirectory.user_id == user_id)
+                .order_by(
+                    case((UserDirectory.kind == "group", 1), else_=0).desc(),
+                    UserDirectory.last_seen.asc(),
+                )
+                .limit(over)
+            )
+            res2 = await s.execute(
+                delete(UserDirectory).where(
+                    UserDirectory.user_id == user_id,
+                    UserDirectory.tg_id.in_(victim_subq),
+                )
+            )
+            out["capped"] = int(res2.rowcount or 0)
+
+        out["total"] = int(
+            await s.scalar(
+                select(func.count())
+                .select_from(UserDirectory)
+                .where(UserDirectory.user_id == user_id)
+            )
+            or 0
+        )
+    return out
+
+
+# ═══════ AI Profiles & Memory ═══════
+
+
+async def get_ai_profile(user_id: int, target_id: int) -> dict | None:
+    async with _session() as s:
+        res = await s.execute(
+            select(AiProfile).where(
+                AiProfile.user_id == user_id, AiProfile.target_id == target_id
+            )
+        )
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def list_ai_profiles(user_id: int, limit: int = 200) -> list[dict]:
+    async with _session() as s:
+        res = await s.execute(
+            select(AiProfile)
+            .where(AiProfile.user_id == user_id)
+            .order_by(AiProfile.updated_at.desc())
+            .limit(limit)
+        )
+        return [row_to_dict(p) for p in res.scalars().all()]
+
+
+_AI_PROFILE_ALLOWED = {
+    "target_name", "relationship", "intimacy", "tone_level", "reply_length",
+    "emoji_level", "nickname", "red_lines", "notes", "auto_mode", "enabled",
+    "idle_seconds",
+}
+
+
+async def upsert_ai_profile(user_id: int, target_id: int, **fields) -> None:
+    clean = {k: v for k, v in fields.items() if k in _AI_PROFILE_ALLOWED and v is not None}
+    now = utcnow()
+    async with _session() as s:
+        if not clean:
+            stmt = (
+                sqlite_insert(AiProfile)
+                .values(user_id=user_id, target_id=target_id, created_at=now, updated_at=now)
+                .on_conflict_do_nothing(index_elements=["user_id", "target_id"])
+            )
+        else:
+            stmt = (
+                sqlite_insert(AiProfile)
+                .values(
+                    user_id=user_id,
+                    target_id=target_id,
+                    created_at=now,
+                    updated_at=now,
+                    **clean,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id", "target_id"],
+                    set_={**clean, "updated_at": now},
+                )
+            )
+        await s.execute(stmt)
+
+
+async def set_ai_auto_mode_all(user_id: int, auto: bool) -> int:
+    async with _session() as s:
+        res = await s.execute(
+            update(AiProfile)
+            .where(AiProfile.user_id == user_id, AiProfile.auto_mode != auto)
+            .values(auto_mode=auto, updated_at=utcnow())
+            .returning(AiProfile.target_id)
+        )
+        return len(res.all())
+
+
+async def set_ai_auto_mode(user_id: int, target_id: int, auto: bool) -> None:
+    now = utcnow()
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(AiProfile)
+            .values(
+                user_id=user_id,
+                target_id=target_id,
+                auto_mode=auto,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=["user_id", "target_id"],
+                set_={"auto_mode": auto, "updated_at": now},
+            )
+        )
+        await s.execute(stmt)
+
+
+async def delete_ai_profile(user_id: int, target_id: int) -> None:
+    async with _session() as s:
+        await s.execute(
+            delete(AiProfile).where(
+                AiProfile.user_id == user_id, AiProfile.target_id == target_id
+            )
+        )
+
+
+async def add_ai_message(
+    user_id: int,
+    target_id: int,
+    content: str,
+    is_out: bool,
+    msg_id: int | None = None,
+) -> None:
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(AiMemory)
+            .values(
+                user_id=user_id,
+                target_id=target_id,
+                kind="msg",
+                content=content[:4000],
+                is_out=is_out,
+                msg_id=msg_id,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["user_id", "target_id", "msg_id"],
+                index_where=and_(AiMemory.kind == "msg", AiMemory.msg_id.is_not(None)),
+            )
+        )
+        await s.execute(stmt)
+
+
+async def get_ai_messages(
+    user_id: int,
+    target_id: int,
+    limit: int = 20,
+    before_id: int | None = None,
+) -> list[dict]:
+    conditions = [
+        AiMemory.user_id == user_id,
+        AiMemory.target_id == target_id,
+        AiMemory.kind == "msg",
+    ]
+    if before_id:
+        conditions.append(AiMemory.id < before_id)
+    async with _session() as s:
+        res = await s.execute(
+            select(AiMemory)
+            .where(*conditions)
+            .order_by(AiMemory.id.desc())
+            .limit(limit)
+        )
+        rows = list(reversed(res.scalars().all()))
+        return [row_to_dict(r) for r in rows]
+
+
+async def count_ai_memory(user_id: int, target_id: int) -> dict:
+    async with _session() as s:
+        res = await s.execute(
+            select(AiMemory.kind, func.count(AiMemory.id))
+            .where(AiMemory.user_id == user_id, AiMemory.target_id == target_id)
+            .group_by(AiMemory.kind)
+        )
+        out = {kind: int(n) for kind, n in res.all()}
+        out.setdefault("msg", 0)
+        out.setdefault("note", 0)
+        out.setdefault("fact", 0)
+        return out
+
+
+async def add_ai_note(
+    user_id: int, target_id: int, content: str, source: str = "", importance: int = 1
+) -> None:
+    async with _session() as s:
+        s.add(
+            AiMemory(
+                user_id=user_id,
+                target_id=target_id,
+                kind="note",
+                content=content[:4000],
+                source=source[:120],
+                importance=importance,
+            )
+        )
+
+
+async def add_ai_fact(
+    user_id: int,
+    target_id: int,
+    content: str,
+    source: str = "",
+    status: str = "approved",
+    importance: int = 1,
+) -> None:
+    async with _session() as s:
+        s.add(
+            AiMemory(
+                user_id=user_id,
+                target_id=target_id,
+                kind="fact",
+                content=content[:1000],
+                source=source[:120],
+                status=status,
+                importance=importance,
+            )
+        )
+
+
+async def get_ai_notes(user_id: int, target_id: int, limit: int = 12) -> list[dict]:
+    async with _session() as s:
+        res = await s.execute(
+            select(AiMemory)
+            .where(
+                AiMemory.user_id == user_id,
+                AiMemory.target_id == target_id,
+                AiMemory.kind == "note",
+            )
+            .order_by(AiMemory.id.desc())
+            .limit(limit)
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def get_ai_facts(
+    user_id: int,
+    target_id: int,
+    limit: int = 40,
+    statuses: tuple = ("approved",),
+) -> list[dict]:
+    async with _session() as s:
+        res = await s.execute(
+            select(AiMemory)
+            .where(
+                AiMemory.user_id == user_id,
+                AiMemory.target_id == target_id,
+                AiMemory.kind == "fact",
+                AiMemory.status.in_(list(statuses)),
+            )
+            .order_by(
+                AiMemory.pinned.desc(),
+                AiMemory.importance.desc(),
+                AiMemory.id.desc(),
+            )
+            .limit(limit)
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def update_ai_memory(mem_id: int, user_id: int, **fields) -> bool:
+    allowed = {"content", "status", "pinned", "importance"}
+    values = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if not values:
+        return False
+    async with _session() as s:
+        res = await s.execute(
+            update(AiMemory)
+            .where(AiMemory.id == mem_id, AiMemory.user_id == user_id)
+            .values(**values)
+        )
+        return (res.rowcount or 0) == 1
+
+
+async def delete_ai_memory(
+    user_id: int,
+    target_id: int,
+    kind: str | None = None,
+    mem_id: int | None = None,
+) -> int:
+    async with _session() as s:
+        if mem_id:
+            stmt = delete(AiMemory).where(
+                AiMemory.id == mem_id, AiMemory.user_id == user_id
+            )
+        elif kind:
+            stmt = delete(AiMemory).where(
+                AiMemory.user_id == user_id,
+                AiMemory.target_id == target_id,
+                AiMemory.kind == kind,
+            )
+        else:
+            stmt = delete(AiMemory).where(
+                AiMemory.user_id == user_id, AiMemory.target_id == target_id
+            )
+        res = await s.execute(stmt)
+        return int(res.rowcount or 0)
+
+
+async def get_ai_msgs_older_than(
+    user_id: int, target_id: int, keep: int
+) -> tuple[list[dict], int]:
+    async with _session() as s:
+        cutoff = await s.scalar(
+            select(AiMemory.id)
+            .where(
+                AiMemory.user_id == user_id,
+                AiMemory.target_id == target_id,
+                AiMemory.kind == "msg",
+            )
+            .order_by(AiMemory.id.desc())
+            .offset(keep)
+            .limit(1)
+        )
+        if not cutoff:
+            return [], 0
+        res = await s.execute(
+            select(AiMemory)
+            .where(
+                AiMemory.user_id == user_id,
+                AiMemory.target_id == target_id,
+                AiMemory.kind == "msg",
+                AiMemory.id <= cutoff,
+            )
+            .order_by(AiMemory.id.asc())
+        )
+        return [row_to_dict(r) for r in res.scalars().all()], int(cutoff)
+
+
+async def delete_ai_msgs_upto(user_id: int, target_id: int, upto_id: int) -> int:
+    async with _session() as s:
+        res = await s.execute(
+            delete(AiMemory).where(
+                AiMemory.user_id == user_id,
+                AiMemory.target_id == target_id,
+                AiMemory.kind == "msg",
+                AiMemory.id <= upto_id,
+            )
+        )
+        return int(res.rowcount or 0)
+
+
+async def search_ai_memory(
+    user_id: int,
+    target_id: int,
+    query: str,
+    limit: int = 8,
+    exclude_id: int | None = None,
+    kinds: tuple = ("msg", "note", "fact"),
+) -> list[dict]:
+    words = [w for w in query.replace("؟", " ").replace("!", " ").split() if len(w) > 1][:6]
+    if not words:
+        return []
+    patterns = [f"%{w}%" for w in words]
+    conditions = [
+        AiMemory.user_id == user_id,
+        AiMemory.target_id == target_id,
+        AiMemory.kind.in_(list(kinds)),
+        or_(AiMemory.kind == "note", AiMemory.status != "rejected"),
+        or_(*(AiMemory.content.ilike(p) for p in patterns)),
+    ]
+    if exclude_id is not None:
+        conditions.append(AiMemory.id != exclude_id)
+    async with _session() as s:
+        res = await s.execute(
+            select(AiMemory)
+            .where(*conditions)
+            .order_by(
+                case((AiMemory.kind == "fact", 1), else_=0).desc(),
+                AiMemory.pinned.desc(),
+                AiMemory.id.desc(),
+            )
+            .limit(limit)
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def list_ai_chats(user_id: int) -> list[dict]:
+    """
+    همه‌ی مخاطبین هوش مصنوعی (ترکیب پروفایل‌ها و حافظه‌ها بدون نیاز به FULL OUTER JOIN).
+    """
+    epoch = datetime.fromtimestamp(0, tz=timezone.utc)
+    async with _session() as s:
+        mem_rows = (
+            await s.execute(
+                select(
+                    AiMemory.target_id,
+                    func.coalesce(
+                        func.sum(case((AiMemory.kind == "msg", 1), else_=0)), 0
+                    ).label("msgs"),
+                    func.coalesce(
+                        func.sum(case((AiMemory.kind == "note", 1), else_=0)), 0
+                    ).label("notes"),
+                    func.coalesce(
+                        func.sum(case((AiMemory.kind == "fact", 1), else_=0)), 0
+                    ).label("facts"),
+                    func.max(AiMemory.created_at).label("last_seen"),
+                )
+                .where(AiMemory.user_id == user_id)
+                .group_by(AiMemory.target_id)
+            )
+        ).all()
+
+        prof_rows = (
+            await s.execute(select(AiProfile).where(AiProfile.user_id == user_id))
+        ).scalars().all()
+
+    merged: dict[int, dict] = {}
+    for m in mem_rows:
+        last_seen = m.last_seen
+        if isinstance(last_seen, str):
+            last_seen = datetime.fromisoformat(last_seen)
+        if last_seen and last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        merged[m.target_id] = {
+            "target_id": m.target_id,
+            "msgs": int(m.msgs or 0),
+            "notes": int(m.notes or 0),
+            "facts": int(m.facts or 0),
+            "name": "",
+            "enabled": True,
+            "auto_mode": False,
+            "relationship": "",
+            "idle_seconds": -1,
+            "last_active": last_seen or epoch,
+        }
+
+    for p in prof_rows:
+        updated = p.updated_at or epoch
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        entry = merged.get(p.target_id)
+        if entry is None:
+            entry = {
+                "target_id": p.target_id,
+                "msgs": 0,
+                "notes": 0,
+                "facts": 0,
+                "last_active": updated,
+            }
+            merged[p.target_id] = entry
+        entry.update(
+            {
+                "name": p.target_name or "",
+                "enabled": bool(p.enabled),
+                "auto_mode": bool(p.auto_mode),
+                "relationship": p.relationship or "",
+                "idle_seconds": int(p.idle_seconds if p.idle_seconds is not None else -1),
+                "last_active": max(entry["last_active"], updated),
+            }
+        )
+
+    items = sorted(merged.values(), key=lambda x: x["last_active"], reverse=True)
+    return items[:200]

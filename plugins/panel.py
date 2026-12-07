@@ -1,19 +1,26 @@
 """
 پلاگین پنل و راهنما از داخل selfbot
 کامندها:
-  .پنل        — نمایش وضعیت و قابلیت‌ها
-  .راهنما     — لیست کامندها
-  .روشن نام   — روشن کردن قابلیت
-  .خاموش نام  — خاموش کردن قابلیت
-  .وضعیت      — وضعیت اکانت و سرور
+  .پنل            — نمایش وضعیت و قابلیت‌ها
+  .راهنما         — راهنمای دکمه‌ای (از طریق inline mode ربات کنترلی)
+  .راهنما ‹بخش›   — مستقیم یک بخش (مثل: .راهنما فوروارد)
+  .روشن نام       — روشن کردن قابلیت (فقط با اشتراک فعال)
+  .خاموش نام      — خاموش کردن قابلیت
+  .وضعیت          — وضعیت اکانت و سرور
+  .recents        — پاکسازی استیکرهای اخیر
 """
+import asyncio
 
 import os
+import re
+
 import psutil
 from telethon import events
-from plugins.base import BasePlugin
-from database import db
 
+from bot import help_content as H
+from core import runtime
+from database import db
+from plugins.base import BasePlugin
 
 # نام‌های فارسی قابلیت‌ها
 FEATURE_NAMES = {
@@ -21,18 +28,46 @@ FEATURE_NAMES = {
     "heart_animation": "❤️ قلب متحرک",
     "save_from_link": "🔗 ذخیره از لینک",
     "sticker_convert": "🖼 تبدیل استیکر",
+    "forward_channel": "📥 فوروارد",
     "banner": "📢 بنر",
     "timed_saver": "⏳ تایم‌دار",
     "anti_delete": "🗑 ضد حذف",
     "anti_edit": "✏️ ضد ویرایش",
     "auto_response": "💬 دشمن",
+    "typing_animation": "✍️ انیمیشن تایپ",
+    "ai_reply": "🧠 پاسخ هوشمند",
     "channel_monitor": "📡 مانیتور",
-    "auto_download": "📥 دانلود خودکار",
-    "upload_url": "📤 آپلود از لینک",
 }
 
-# قابلیت‌هایی که همیشه روشنن
-ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert"}
+# قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
+# باید با core.plugin_manager.ALWAYS_ON_PLUGINS یکی باشد (پنل خودش نمایش
+# داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
+ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
+             "forward_channel", "typing_animation", "user_info"}
+
+# نام‌های دستی برای .روشن / .خاموش
+_MANUAL_NAMES = {
+    "کاربر": "user_info",
+    "تاس": "dice",
+    "قلب": "heart_animation",
+    "ذخیره": "save_from_link",
+    "استیکر": "sticker_convert",
+    "فوروارد": "forward_channel",
+    "بنر": "banner",
+    "تایم‌دار": "timed_saver",
+    "تایمدار": "timed_saver",
+    "تایم دار": "timed_saver",
+    "ضدحذف": "anti_delete",
+    "ضد حذف": "anti_delete",
+    "ضدویرایش": "anti_edit",
+    "ضد ویرایش": "anti_edit",
+    "دشمن": "auto_response",
+    "پاسخ خودکار": "auto_response",
+    "هوش مصنوعی": "ai_reply",
+    "ai": "ai_reply",
+    "پاسخ هوشمند": "ai_reply",
+    "مانیتور": "channel_monitor",
+}
 
 
 class PanelPlugin(BasePlugin):
@@ -41,6 +76,13 @@ class PanelPlugin(BasePlugin):
     always_on = True
 
     async def start(self):
+        # ثبت آیدی اکانت برای مجاز بودن inline query راهنما
+        try:
+            me = await self.client.get_me()
+            self._account_id = me.id
+            runtime.selfbot_accounts[me.id] = self.user_id
+        except Exception:
+            self._account_id = None
 
         # ── .پنل ──
         async def panel_cmd(event):
@@ -50,28 +92,25 @@ class PanelPlugin(BasePlugin):
             features = await db.get_features(self.user_id)
             enabled = {f["feature_name"] for f in features if f["is_enabled"]}
 
-            text = "⚙️ **پنل مدیریت**\n\n"
-
-            text += "── همیشه فعال ──\n"
-            for key in ALWAYS_ON:
-                name = FEATURE_NAMES.get(key, key)
-                text += f"  ✅ {name}\n"
+            text = "⚙️ **پنل مدیریت**\n\n── همیشه فعال ──\n"
+            for key in FEATURE_NAMES:
+                if key in ALWAYS_ON:
+                    text += f"  ✅ {FEATURE_NAMES[key]}\n"
 
             text += "\n── قابل تنظیم ──\n"
-            for key, name in FEATURE_NAMES.items():
+            for key, fname in FEATURE_NAMES.items():
                 if key in ALWAYS_ON:
                     continue
                 status = "✅" if key in enabled else "❌"
-                text += f"  {status} {name}\n"
+                text += f"  {status} {fname}\n"
 
             text += (
                 "\n── دستورات ──\n"
                 "  `.روشن ضد حذف` — روشن کردن\n"
                 "  `.خاموش ضد حذف` — خاموش کردن\n"
-                "  `.راهنما` — لیست کامل دستورات\n"
+                "  `.راهنما` — راهنمای کامل دکمه‌ای\n"
                 "  `.وضعیت` — وضعیت سرور\n"
             )
-
             await event.edit(text)
 
         self._add_handler(
@@ -79,59 +118,39 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.پنل$", outgoing=True),
         )
 
-        # ── .راهنما ──
+        # ── .راهنما [بخش] ──
         async def help_cmd(event):
             if not event.out:
                 return
+            arg = (event.pattern_match.group(1) or "").strip()
+            key = "main"
+            if arg:
+                key = H.resolve_section(arg)
+                if not key:
+                    await event.edit(
+                        f"❓ بخش «{arg[:40]}» پیدا نشد.\n\n" + H.text_index(),
+                        parse_mode="html",
+                    )
+                    return
 
-            text = """📖 **راهنمای کامل**
+            reason = await self._send_inline_help(event, key)
+            if reason is None:
+                return
 
-── مدیریت ──
-`.پنل` — پنل مدیریت
-`.راهنما` — همین راهنما
-`.وضعیت` — وضعیت سرور
-`.روشن نام` — روشن کردن قابلیت
-`.خاموش نام` — خاموش کردن قابلیت
-
-── تاس ──
-`.تاس 6` — تاس معمولی
-`.تاس 🎲 5` — تاس با ایموجی
-`.تاس 🎰 32` — اسلات
-
-── قلب ──
-`.قلب` — قلب متحرک (ریپلای هم میشه)
-
-── ذخیره ──
-`.ذخیره لینک` — ذخیره پیام از لینک
-`.استیکر` — تبدیل استیکر (ریپلای)
-
-── دشمن ──
-`.دشمن` — ریپلای: اضافه کردن
-`.دشمن @user` — اضافه با یوزرنیم
-`.دشمن حذف` — ریپلای: حذف
-`.لیست دشمن` — لیست دشمنان
-`.بکنش` — ریپلای: شروع اسپم
-`.بس` — توقف اسپم
-
-── بنر ──
-`.تنظیم بنر 300` — ریپلای: هر 300ث
-`.لیست بنر` — لیست بنرها
-`.پاکسازی بنر` — حذف بنرها
-
-── مانیتور ──
-`.مانیتور @src @dst` — ست مسیر
-`.مانیتور حذف @src` — حذف
-`.لیست مانیتور` — لیست
-
-── ذخیره‌سازی ──
-مسیر ذخیره هر قابلیت از پنل ربات
-قابل تنظیم است."""
-
-            await event.edit(text)
+            # حالت متنی (inline mode ربات خاموش است یا در دسترس نیست)
+            if key == "main":
+                text = H.text_index()
+            else:
+                text = (
+                    H.section_text(key)
+                    + "\n\n──────────────\n📖 فهرست بخش‌ها: <code>.راهنما</code>"
+                )
+            text += f"\n\n<i>⚠️ نسخه‌ی دکمه‌ای در دسترس نبود: {reason}</i>"
+            await event.edit(text, parse_mode="html", link_preview=False)
 
         self._add_handler(
             help_cmd,
-            events.NewMessage(pattern=r"^\.راهنما$", outgoing=True),
+            events.NewMessage(pattern=r"^\.راهنما(?:\s+(.+))?$", outgoing=True),
         )
 
         # ── .روشن ──
@@ -150,14 +169,45 @@ class PanelPlugin(BasePlugin):
                 await event.edit(f"✅ «{FEATURE_NAMES[feat_key]}» همیشه فعاله.")
                 return
 
-            await db.set_feature(self.user_id, feat_key, True)
+            # اشتراک باید معتبر باشد (قبلاً این مسیر اشتراک را چک نمی‌کرد و
+            # قابلیت‌های پولی بدون پرداخت روشن می‌شدند)
+            from core.access import eligible
+            user = await db.get_user_by_db_id(self.user_id)
+            ok, reason = eligible(user)
+            if not ok:
+                await event.edit(
+                    "❌ برای روشن کردن این قابلیت اشتراک فعال لازم است.\n"
+                    "از ربات → «💎 اشتراک» تمدید کنید."
+                )
+                return
 
-            # load plugin
-            from core.client_manager import get_client
             from core.plugin_manager import enable_plugin
-            client = await get_client(self.user_id)
-            if client:
-                await enable_plugin(self.user_id, feat_key, client)
+            loaded = await enable_plugin(self.user_id, feat_key, self.client)
+            if not loaded:
+                await event.edit("❌ فعال‌سازی ناموفق بود.")
+                return
+
+            await db.set_feature(self.user_id, feat_key, True)
+            await db.audit_log(self.user_id, "feature_toggle", f"{feat_key} -> ON (chat)")
+
+            # «🧠 پاسخ هوشمند» تازه روشن شده ولی خودِ این چت هم باید در
+            # فهرست مخاطبین بیاید — وگرنه کاربر فکر می‌کند «.روشن ai فقط
+            # قابلیت را روشن می‌کند و اینجا جواب نمی‌دهد».
+            if feat_key == "ai_reply":
+                from core.plugin_manager import get_active_plugins
+                plugin = get_active_plugins(self.user_id).get("ai_reply")
+                if plugin is not None:
+                    try:
+                        await plugin.enable_chat(event, event.chat_id)
+                    except Exception as e:                  # noqa: BLE001
+                        self.logger.error(f"ai chat enable failed: {type(e).__name__}: {e}")
+                        await event.edit(
+                            "⚠️ قابلیت روشن شد ولی فعال‌سازی این چت خطا داد؛ "
+                            "<code>.ai روشن</code> را در خود چت بزن."
+                        )
+                        return
+                await event.delete()
+                return
 
             await event.edit(f"✅ «{FEATURE_NAMES.get(feat_key, feat_key)}» روشن شد.")
 
@@ -186,12 +236,99 @@ class PanelPlugin(BasePlugin):
 
             from core.plugin_manager import disable_plugin
             await disable_plugin(self.user_id, feat_key)
+            await db.audit_log(self.user_id, "feature_toggle", f"{feat_key} -> OFF (chat)")
 
             await event.edit(f"❌ «{FEATURE_NAMES.get(feat_key, feat_key)}» خاموش شد.")
 
         self._add_handler(
             disable_cmd,
             events.NewMessage(pattern=r"^\.خاموش\s+(.+)$", outgoing=True),
+        )
+
+        # ── راهنمای قابلیت خاموش (دشمن) ──
+        # اگر پلاگین دشمن روشن نباشد، دستورهایش بی‌صدا هیچ کاری نمی‌کردند و
+        # به‌نظر «خراب» می‌آمدند؛ اینجا علت را می‌گوید.
+        async def off_hint(event):
+            if not event.out:
+                return
+
+            from core.plugin_manager import get_active_plugins
+            if "auto_response" in get_active_plugins(self.user_id):
+                return          # پلاگین روشن است → دستور خودش اجرا می‌شود
+
+            try:
+                await event.delete()
+            except Exception:
+                pass
+            await self.client.send_message(
+                event.chat_id,
+                "⚠️ قابلیت «💬 دشمن» خاموش است.\n"
+                "برای فعال‌سازی: <code>.روشن دشمن</code>",
+                parse_mode="html",
+            )
+
+        self._add_handler(
+            off_hint,
+            events.NewMessage(
+                pattern=r"^\.(دشمن|لیست دشمن|بکنش|بس)",
+                outgoing=True,
+            ),
+        )
+
+        # ── راهنمای قابلیت خاموش (هوش مصنوعی) ──
+        # اگر پلاگین AI روشن نباشد، دستورهای `.ai` هیچ کاری نمی‌کردند و
+        # حتی پیام کاربر هم پاک می‌شد → به‌نظر «خراب» می‌آمد (خصوصاً روی
+        # اکانت دوم که قابلیت‌ها جداگانه‌اند). حالا:
+        #   • «.ai روشن» خودش قابلیت را روشن می‌کند و همان چت را فعال می‌کند
+        #   • بقیه‌ی زیرفرمان‌ها پیام روشنِ راهنما می‌گیرند
+        async def ai_off_hint(event):
+            if not event.out:
+                return
+            from core.plugin_manager import get_active_plugins, enable_plugin
+            if "ai_reply" in get_active_plugins(self.user_id):
+                return
+
+            text = (event.raw_text or "").strip()
+            chat_id = event.chat_id
+
+            # ۱) دستور روشن‌کردن → خودکار قابلیت را بالا می‌آورد
+            m = re.match(r"^\.ai\s+(?:روشن|on|همه(?:\s+(?:روشن|on))?)\s*$", text)
+            if m:
+                ok = await enable_plugin(self.user_id, "ai_reply", self.client)
+                plugin = get_active_plugins(self.user_id).get("ai_reply")
+                if ok and plugin is not None:
+                    await db.set_feature(self.user_id, "ai_reply", True)
+                    await db.audit_log(self.user_id, "feature_toggle",
+                                       "ai_reply -> ON (auto bootstrap in chat)")
+                    try:
+                        if "همه" in text:
+                            await plugin.set_all_private(event, "روشن")
+                        await plugin.enable_chat(event, chat_id)
+                    except Exception as e:      # noqa: BLE001
+                        self.logger.error(f"ai bootstrap failed: {type(e).__name__}: {e}")
+                        await self.client.send_message(
+                            chat_id, f"⚠️ قابلیت روشن شد ولی فعال‌سازی چت خطا داد: {e}")
+                    return
+                await self.client.send_message(
+                    chat_id,
+                    "❌ «🧠 پاسخ هوشمند» روشن نشد.\n"
+                    "علت معمولاً فعال نبودن اشتراک است — در پیوی ربات "
+                    "<code>.وضعیت</code> را بزن یا از پنل چک کن.",
+                    parse_mode="html")
+                return
+
+            # ۲) بقیه‌ی زیرفرمان‌ها → راهنمای روشن‌کردن (بدون پاک‌کردن پیام)
+            await self.client.send_message(
+                chat_id,
+                "⚠️ قابلیت «🧠 پاسخ هوشمند» خاموش است، پس دستور اجرا نشد.\n"
+                "برای روشن‌کردن: <code>.ai روشن</code> (خودکار روشن می‌شود)\n"
+                "یا: <code>.روشن هوش مصنوعی</code>",
+                parse_mode="html",
+            )
+
+        self._add_handler(
+            ai_off_hint,
+            events.NewMessage(pattern=r"^\.(ai|تنظیم)", outgoing=True),
         )
 
         # ── .وضعیت ──
@@ -207,7 +344,10 @@ class PanelPlugin(BasePlugin):
             n_clients = len(active_clients)
 
             features = await db.get_features(self.user_id)
-            enabled_count = sum(1 for f in features if f["is_enabled"])
+            enabled_count = sum(
+                1 for f in features
+                if f["is_enabled"] and f["feature_name"] not in ALWAYS_ON
+            )
 
             text = (
                 f"📊 **وضعیت**\n\n"
@@ -216,7 +356,6 @@ class PanelPlugin(BasePlugin):
                 f"⚡ CPU: {cpu:.1f}%\n"
                 f"🧩 قابلیت‌های روشن: {enabled_count + len(ALWAYS_ON)}\n"
             )
-
             await event.edit(text)
 
         self._add_handler(
@@ -224,45 +363,92 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.وضعیت$", outgoing=True),
         )
 
+        # ── .recents ──
+        async def recents_cmd(event):
+            if not event.out:
+                return
+
+            from core.media import clear_recent_stickers
+            ok = await clear_recent_stickers(self.client)
+            await event.edit(
+                "✅ لیست استیکرهای اخیر پاک شد."
+                if ok else "❌ پاکسازی ناموفق بود."
+            )
+
+        self._add_handler(
+            recents_cmd,
+            events.NewMessage(pattern=r"^\.recents$", outgoing=True),
+        )
+
         self.logger.info("loaded")
+
+    async def _send_inline_help(self, event, key: str) -> str | None:
+        """
+        ارسال راهنمای دکمه‌ای از طریق inline mode ربات کنترلی.
+        (اکانت کاربر خودش نمی‌تواند دکمه‌ی شیشه‌ای بفرستد.)
+        خروجی: None یعنی موفق؛ در غیر این صورت علتِ خوانای شکست.
+        """
+        bot_username = runtime.bot_username
+        if not bot_username:
+            return "یوزرنیم ربات کنترلی مشخص نیست"
+
+        query = "help" if key == "main" else f"help {key}"
+        try:
+            # entity یکبار resolve و نگه داشته می‌شود (ResolveUsername محدودیت شدید دارد)
+            if getattr(self, "_bot_peer", None) is None:
+                self._bot_peer = await self.client.get_input_entity(bot_username)
+            results = await asyncio.wait_for(
+                self.client.inline_query(self._bot_peer, query, entity=event.chat_id),
+                timeout=10,
+            )
+        except asyncio.TimeoutError:
+            return "ربات کنترلی به موقع پاسخ نداد"
+        except Exception as e:
+            name = type(e).__name__
+            self.logger.warning(f"inline help query failed ({name}: {e})")
+            if "BotInlineDisabled" in name:
+                return "inline mode ربات خاموش است (BotFather ← /setinline)"
+            if "FloodWait" in name:
+                return f"محدودیت موقت تلگرام ({getattr(e, 'seconds', '?')} ثانیه)"
+            return name
+        if not results:
+            return "ربات نتیجه‌ای برنگرداند (اکانت برای ربات شناخته‌شده نیست)"
+
+        reply_to = event.reply_to_msg_id
+        try:
+            await results[0].click(event.chat_id, reply_to=reply_to)
+        except Exception as e:
+            name = type(e).__name__
+            self.logger.warning(f"inline help send failed ({name}: {e})")
+            if "Forbidden" in name or "Inline" in name:
+                return "ارسال پیام inline در این چت مجاز نیست"
+            return name
+
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        return None
+
+    async def stop(self):
+        if getattr(self, "_account_id", None):
+            runtime.selfbot_accounts.pop(self._account_id, None)
+        await super().stop()
 
     def _resolve_feature(self, name: str) -> str | None:
         """تبدیل نام فارسی/انگلیسی به کلید"""
         name = name.strip().lower()
 
-        # چک مستقیم کلید
+        if name in _MANUAL_NAMES:
+            return _MANUAL_NAMES[name]
         if name in FEATURE_NAMES:
             return name
 
-        # چک نام فارسی
+        name_clean = re.sub(r"[^\w]", "", name)
+        if not name_clean:
+            return None
         for key, fname in FEATURE_NAMES.items():
-            # حذف ایموجی و فاصله
-            clean = fname.replace(" ", "").lower()
-            # حذف ایموجی‌ها
-            import re
-            clean = re.sub(r'[^\w]', '', clean)
-            name_clean = re.sub(r'[^\w]', '', name)
-
-            if name_clean in clean or clean in name_clean:
+            clean = re.sub(r"[^\w]", "", fname.lower())
+            if name_clean == clean or name_clean in clean:
                 return key
-
-        # مپ دستی
-        manual = {
-            "تاس": "dice",
-            "قلب": "heart_animation",
-            "ذخیره": "save_from_link",
-            "استیکر": "sticker_convert",
-            "بنر": "banner",
-            "تایم‌دار": "timed_saver",
-            "تایمدار": "timed_saver",
-            "ضدحذف": "anti_delete",
-            "ضد حذف": "anti_delete",
-            "ضدویرایش": "anti_edit",
-            "ضد ویرایش": "anti_edit",
-            "دشمن": "auto_response",
-            "مانیتور": "channel_monitor",
-            "دانلود": "auto_download",
-            "آپلود": "upload_url",
-        }
-
-        return manual.get(name, None)
+        return None

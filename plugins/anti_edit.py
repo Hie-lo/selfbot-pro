@@ -1,11 +1,16 @@
 """
-پلاگین ضد ویرایش — فقط PV — نسخه اصلاح‌شده و ایمن
+پلاگین ضد ویرایش — فقط PV (بهینه‌شده با LRUMessageCache و کش نام چت)
 """
 
+import time
 from datetime import datetime, timezone
 from telethon import events
-from plugins.base import BasePlugin
-from database import db
+from plugins.base import (
+    BasePlugin,
+    LRUMessageCache,
+    resolve_display_name,
+    resolve_storage_peer,
+)
 
 
 class AntiEditPlugin(BasePlugin):
@@ -15,9 +20,27 @@ class AntiEditPlugin(BasePlugin):
 
     def __init__(self, client, user_id: int):
         super().__init__(client, user_id)
-        self._originals: dict[int, dict[int, dict]] = {}
-        self._max_cache_per_chat = 500
+        self._originals = LRUMessageCache(max_chats=50, max_msgs_per_chat=500)
+        self._name_cache: dict[int, tuple[str, float]] = {}
         self._my_id = None
+
+    async def _resolve_name(self, entity_id: int) -> str:
+        if entity_id == self._my_id:
+            return "شما"
+        now = time.monotonic()
+        cached = self._name_cache.get(entity_id)
+        if cached and (now - cached[1]) < 600:
+            return cached[0]
+        try:
+            ent = await self.client.get_entity(entity_id)
+            name = resolve_display_name(ent, str(entity_id))
+        except Exception as e:
+            self.logger.debug(f"Get entity failed ({entity_id}): {e}")
+            name = str(entity_id) if entity_id else "نامشخص"
+        if len(self._name_cache) > 200:
+            self._name_cache.clear()
+        self._name_cache[entity_id] = (name, now)
+        return name
 
     async def start(self):
         me = await self.client.get_me()
@@ -28,106 +51,65 @@ class AntiEditPlugin(BasePlugin):
         async def cache_original(event):
             if not event.is_private:
                 return
-            
-            # دریافت مطمئن پیام برای کش کردن
-            msg = event.message
-            if not msg:
-                msg = await event.get_message()
+
+            msg = event.message or await event.get_message()
             if not msg or not msg.text:
                 return
 
             chat_id = event.chat_id
-            msg_id = msg.id
             sender_id = msg.sender_id
-            is_me = (sender_id == self._my_id)
+            is_me = sender_id == self._my_id
+            sender_name = "شما" if is_me else await self._resolve_name(sender_id or chat_id)
 
-            if chat_id not in self._originals:
-                self._originals[chat_id] = {}
-
-            if len(self._originals[chat_id]) >= self._max_cache_per_chat:
-                oldest = min(self._originals[chat_id].keys())
-                del self._originals[chat_id][oldest]
-
-            if is_me:
-                sender_name = "شما"
-            else:
-                sender_name = "نامشخص"
-                try:
-                    sender = await self.client.get_entity(sender_id)
-                    sender_name = getattr(sender, "first_name", "") or ""
-                    if hasattr(sender, "last_name") and sender.last_name:
-                        sender_name += " " + sender.last_name
-                    sender_name = sender_name.strip() or str(sender_id)
-                except Exception as e:
-                    self.logger.debug(f"Get sender entity failed: {e}")
-                    sender_name = str(sender_id) if sender_id else "نامشخص"
-
-            self._originals[chat_id][msg_id] = {
-                "text": msg.text,
-                "sender_name": sender_name,
-                "sender_id": sender_id,
-                "is_me": is_me,
-            }
-            self.logger.debug(f"Cached original msg {msg_id} in chat {chat_id}")
+            self._originals.put_msg(
+                chat_id,
+                msg.id,
+                {
+                    "text": msg.text,
+                    "sender_name": sender_name,
+                    "sender_id": sender_id,
+                    "is_me": is_me,
+                },
+            )
+            self.logger.debug(f"Cached original msg {msg.id} in chat {chat_id}")
 
         self._add_handler(cache_original, events.NewMessage)
 
         async def on_edit(event):
-            # دریافت پیام ویرایش شده به صورت کاملاً امن از سرور تلگرام
-            msg = event.message
-            if not msg:
-                msg = await event.get_message()
-            
+            msg = event.message or await event.get_message()
             if not msg:
                 self.logger.debug("Failed to fetch edited message object")
                 return
 
-            self.logger.info(f"Edit event: chat={event.chat_id}, msg_id={msg.id}")
-
             if not event.is_private:
                 return
 
-            chat_id = event.chat_id
             msg_id = msg.id
             new_text = msg.text or ""
 
-            # جستجوی سراسری در کش برای هندل کردن آیدی‌های None چت
-            original_data = None
+            original_text = None
+            sender_name = "نامشخص"
+            sender_id = ""
+            is_me = False
             found_chat_id = None
 
             for cid, msgs in self._originals.items():
                 if msg_id in msgs:
-                    original_data = msgs[msg_id]
+                    entry = msgs[msg_id]
+                    # ابتدا متن قبلی را بخوان، سپس کش را با متن جدید به‌روزرسانی کن
+                    original_text = entry.get("text", "")
+                    sender_name = entry.get("sender_name", "نامشخص")
+                    sender_id = entry.get("sender_id", "")
+                    is_me = entry.get("is_me", False)
+                    entry["text"] = new_text
                     found_chat_id = cid
-                    self._originals[cid][msg_id]["text"] = new_text
                     break
 
-            if not original_data:
-                self.logger.debug(f"Original text for msg {msg_id} not found in cache (not pre-cached)")
+            if original_text is None or original_text == new_text:
                 return
 
-            original_text = original_data.get("text", "")
-            sender_name = original_data.get("sender_name", "نامشخص")
-            sender_id = original_data.get("sender_id", "")
-            is_me = original_data.get("is_me", False)
-
-            if original_text == new_text:
-                return
-
-            # نام چت
-            chat_name = "نامشخص"
-            try:
-                chat_entity = await self.client.get_entity(found_chat_id)
-                chat_name = getattr(chat_entity, "first_name", "") or ""
-                if hasattr(chat_entity, "last_name") and chat_entity.last_name:
-                    chat_name += " " + chat_entity.last_name
-                chat_name = chat_name.strip() or str(found_chat_id)
-            except Exception as e:
-                self.logger.debug(f"Get chat entity failed: {e}")
-                chat_name = str(found_chat_id)
-
+            chat_name = await self._resolve_name(found_chat_id)
             dest_peer = await self._get_dest_peer()
-
             now = datetime.now(timezone.utc).strftime("%Y/%m/%d %H:%M:%S")
 
             text = (
@@ -153,22 +135,16 @@ class AntiEditPlugin(BasePlugin):
         self.logger.info("AntiEdit loaded")
 
     async def _get_dest_peer(self):
-        target = await db.get_storage_target(self.user_id, "anti_edit")
-        dest_id = self._my_id
-        if target and target.get("target_id"):
-            dest_id = target["target_id"]
-
-        if dest_id == self._my_id:
-            return self._my_id
-
-        if isinstance(dest_id, int) and dest_id > 0 and dest_id < 10000000000:
-            dest_id = int(f"-100{dest_id}")
-
-        try:
-            return await self.client.get_entity(dest_id)
-        except Exception:
-            return dest_id
+        return await resolve_storage_peer(
+            self.client,
+            self.user_id,
+            "anti_edit",
+            self._my_id,
+            self.logger,
+            cache=self._storage_cache,
+        )
 
     async def stop(self):
         self._originals.clear()
+        self._name_cache.clear()
         await super().stop()

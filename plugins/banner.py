@@ -9,6 +9,7 @@
 
 import asyncio
 from telethon import events
+from telethon.errors import FloodWaitError
 from plugins.base import BasePlugin
 from database import db
 
@@ -38,6 +39,11 @@ class BannerPlugin(BasePlugin):
                 return
 
             reply = await event.get_reply_message()
+            if not reply:
+                await event.delete()
+                await self.client.send_message(event.chat_id, "❌ پیام مبدأ پیدا نشد.")
+                return
+
             chat_id = event.chat_id
             msg_id = reply.id
 
@@ -81,7 +87,6 @@ class BannerPlugin(BasePlugin):
             if not event.out:
                 return
             chat_id = event.chat_id
-            # توقف تسک‌ها
             to_cancel = [k for k in self._tasks if k.startswith(f"{chat_id}_")]
             for k in to_cancel:
                 self._tasks[k].cancel()
@@ -95,7 +100,6 @@ class BannerPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.پاکسازی بنر$", outgoing=True),
         )
 
-        # بارگذاری بنرهای ذخیره شده
         await self._load_saved()
         self.logger.info("loaded")
 
@@ -104,12 +108,17 @@ class BannerPlugin(BasePlugin):
         for b in banners:
             task_key = f"{b['chat_id']}_{b['source_msg_id']}"
             self._tasks[task_key] = asyncio.create_task(
-                self._loop(b["chat_id"], b["source_msg_id"], b["interval_seconds"])
+                self._loop(
+                    b["chat_id"],
+                    b["source_msg_id"],
+                    b["interval_seconds"],
+                    banner_id=b.get("id"),
+                )
             )
         if banners:
             self.logger.info(f"loaded {len(banners)} saved banners")
 
-    async def _loop(self, chat_id, msg_id, interval):
+    async def _loop(self, chat_id, msg_id, interval, banner_id: int | None = None):
         task_key = f"{chat_id}_{msg_id}"
         try:
             while True:
@@ -118,11 +127,17 @@ class BannerPlugin(BasePlugin):
                     msg = await self.client.get_messages(chat_id, ids=msg_id)
                     if not msg:
                         self.logger.warning(f"Banner msg {msg_id} deleted")
+                        if banner_id is not None:
+                            await db.deactivate_banner(banner_id)
                         break
                     if msg.media:
                         await self.client.send_file(chat_id, msg.media, caption=msg.text or "")
                     else:
                         await self.client.send_message(chat_id, msg.text or "")
+                except FloodWaitError as e:
+                    wait = min(int(e.seconds), 3600)
+                    self.logger.warning(f"Banner FloodWait {e.seconds}s (sleeping {wait}s)")
+                    await asyncio.sleep(wait)
                 except Exception as e:
                     self.logger.error(f"Banner send error: {e}")
         except asyncio.CancelledError:

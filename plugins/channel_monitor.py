@@ -6,9 +6,9 @@
   .لیست مانیتور
 """
 
-from telethon import events
-from telethon import utils
+from telethon import events, types, utils
 from plugins.base import BasePlugin
+from core.media import send_media_clean
 from database import db
 
 
@@ -24,7 +24,7 @@ class ChannelMonitorPlugin(BasePlugin):
     async def start(self):
         await self._load_routes()
 
-        self.logger.info(f"ChannelMonitor loaded with {len(self._routes)} routes")
+        self.logger.info("ChannelMonitor loaded with %s routes", len(self._routes))
 
         async def cmd_handler(event):
             if not event.out:
@@ -44,34 +44,34 @@ class ChannelMonitorPlugin(BasePlugin):
         )
 
         async def monitor_listener(event):
-            if event.out:
+            if event.out or event.is_private:
                 return
 
             source_id = event.chat_id
-            
-            if source_id is None and hasattr(event, 'message') and event.message:
+            if source_id is None and getattr(event, "message", None):
                 peer = event.message.peer_id
-                if hasattr(peer, 'channel_id'):
-                    source_id = peer.channel_id
+                if isinstance(peer, types.PeerChannel):
+                    source_id = utils.get_peer_id(peer)
 
             if source_id is None:
                 return
 
-            normalized_id = self._normalize_channel_id(source_id)
-
-            self.logger.debug(f"Monitor: raw_id={source_id}, normalized={normalized_id}, routes={list(self._routes.keys())}")
-
-            if normalized_id not in self._routes:
+            # آیدی مثبت (مثل پی‌وی کاربر یا ربات) هرگز نباید به -100 تبدیل شود
+            if isinstance(source_id, int) and source_id > 0:
                 return
 
-            route = self._routes[normalized_id]
+            if source_id not in self._routes:
+                return
+
+            route = self._routes[source_id]
             dest_id = route["dest_id"]
 
-            self.logger.info(f"Monitor hit: {normalized_id} -> {dest_id}")
+            self.logger.info(f"Monitor hit: {source_id} -> {dest_id}")
 
             try:
                 if event.message.media:
-                    await self.client.send_file(
+                    await send_media_clean(
+                        self.client,
                         dest_id,
                         event.message.media,
                         caption=event.message.text or "",
@@ -81,23 +81,20 @@ class ChannelMonitorPlugin(BasePlugin):
                         dest_id,
                         event.message.text or "",
                     )
-                self.logger.info(f"✅ Forwarded OK")
+                self.logger.info("✅ Forwarded OK")
             except Exception as e:
                 self.logger.error(f"❌ Forward error: {type(e).__name__}: {e}")
 
         self._add_handler(monitor_listener, events.NewMessage)
 
     def _normalize_channel_id(self, chat_id):
-        """تبدیل آیدی کانال به فرمت استاندارد -100..."""
+        """تبدیل آیدی کانال ذخیره‌شده بدون پیشوند به فرمت استاندارد -100..."""
         if chat_id is None:
             return None
-        
         if isinstance(chat_id, int) and chat_id < 0:
             return chat_id
-        
         if isinstance(chat_id, int) and chat_id > 0:
             return int(f"-100{chat_id}")
-        
         return chat_id
 
     async def reload_routes(self):
@@ -171,7 +168,7 @@ class ChannelMonitorPlugin(BasePlugin):
             )
             self.logger.info(f"Route added: {src_id} -> {dst_id}")
 
-        except ValueError as e:
+        except ValueError:
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
@@ -210,7 +207,7 @@ class ChannelMonitorPlugin(BasePlugin):
             self._routes.pop(norm_src_id, None)
             
             await event.delete()
-            await self.client.send_message(event.chat_id, f"✅ حذف شد.")
+            await self.client.send_message(event.chat_id, "✅ حذف شد.")
             self.logger.info(f"Route removed: {src_id}")
         except Exception as e:
             await event.delete()

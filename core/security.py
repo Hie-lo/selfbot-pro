@@ -8,6 +8,7 @@ import time
 import hashlib
 import logging
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger("security")
 
@@ -32,6 +33,47 @@ def check_rate_limit(
         return False
     _rate_limits[key].append(now)
     return True
+
+
+def prune_rate_limits(max_age_seconds: int = 3600) -> int:
+    """
+    حذف کلیدهای قدیمی rate limiter — بدون این، دیکشنری با هر کاربر/اکشن
+    جدید برای همیشه بزرگ می‌شد (نشت حافظه).
+    """
+    now = time.time()
+    dead = [
+        k for k, calls in _rate_limits.items()
+        if not calls or now - calls[-1] > max_age_seconds
+    ]
+    for k in dead:
+        _rate_limits.pop(k, None)
+    return len(dead)
+
+
+# ── Subscription ──
+
+
+def is_subscription_active(user: dict | None) -> bool:
+    """
+    آیا کاربر اشتراک معتبر دارد؟ (مرجع واحد — ربات و موتور هر دو از این
+    استفاده می‌کنند تا منطق انقضا در یک جا باشد)
+    """
+    if not user:
+        return False
+    if user.get("is_banned"):
+        return False
+    # مالک ربات برای استفاده از سلف‌بات خودش نیازی به خرید اشتراک ندارد
+    from config import ADMIN_TELEGRAM_ID
+    if ADMIN_TELEGRAM_ID and user.get("telegram_id") == ADMIN_TELEGRAM_ID:
+        return True
+    if (user.get("plan") or "free") == "free":
+        return False
+    expires = user.get("plan_expires_at")
+    if not expires:
+        return False
+    if getattr(expires, "tzinfo", None) is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return expires > datetime.now(timezone.utc)
 
 
 # ── Validators ──
@@ -79,16 +121,49 @@ def validate_telegram_link(url: str):
     return None
 
 
-def validate_telegram_chat_link(url: str) -> str | None:
-    """اعتبارسنجی لینک کانال/گروه برای resolve کردن entity تلگرام."""
-    cleaned = url.strip().rstrip("/")
+def extract_invite_hash(text: str) -> str | None:
+    """
+    هش لینک دعوت گروه/کانال خصوصی.
 
-    # https://t.me/channel یا https://t.me/c/123456
-    m = re.match(r"^https?://t\.me/([a-zA-Z]\w{3,})$", cleaned)
+    پشتیبانی: t.me/+AbCdEf، t.me/joinchat/AbCdEf و خودِ هش خام.
+    """
+    cleaned = (text or "").strip().rstrip("/")
+
+    m = re.match(r"^(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]{8,})$", cleaned)
     if m:
         return m.group(1)
 
-    m = re.match(r"^https?://t\.me/c/(\d+)$", cleaned)
+    # اگر خود هش را فرستاده باشد (+AbCdEf)
+    m = re.match(r"^\+([A-Za-z0-9_-]{8,})$", cleaned)
+    if m:
+        return m.group(1)
+
+    return None
+
+
+def validate_telegram_chat_link(url: str) -> str | None:
+    """
+    اعتبارسنجی لینک کانال/گروه/دعوت برای resolve کردن entity تلگرام.
+
+    خروجی چیزی است که `client.get_entity()` می‌فهمد:
+      `name` (یوزرنیم) | `1234567890` (فرم c/) | `+AbCdEf` (لینک دعوت)
+
+    پشتیبانی: t.me/name · t.me/name/123 · t.me/c/123/456 ·
+              t.me/+hash · t.me/joinchat/hash
+    """
+    cleaned = (url or "").strip().rstrip("/")
+
+    invite = extract_invite_hash(cleaned)
+    if invite:
+        return f"+{invite}"
+
+    # https://t.me/channel  یا  https://t.me/channel/123
+    m = re.match(r"^https?://t\.me/([a-zA-Z]\w{3,})(?:/\d+)?$", cleaned)
+    if m:
+        return m.group(1)
+
+    # https://t.me/c/123456  یا  https://t.me/c/123456/789
+    m = re.match(r"^https?://t\.me/c/(\d+)(?:/\d+)?$", cleaned)
     if m:
         return m.group(1)
 
@@ -99,6 +174,21 @@ def validate_interval(
     value: int, min_val: int = 10, max_val: int = 86400
 ) -> bool:
     return min_val <= value <= max_val
+
+
+def calc_plan_expiry(days: int, current_expiry=None):
+    """
+    محاسبه انقضای پلن.
+    اگر اشتراک فعلی هنوز تمام نشده باشد، روزها به آن اضافه می‌شود.
+    """
+    now = datetime.now(timezone.utc)
+    base = now
+    if current_expiry is not None:
+        if hasattr(current_expiry, "tzinfo") and current_expiry.tzinfo is None:
+            current_expiry = current_expiry.replace(tzinfo=timezone.utc)
+        if current_expiry > now:
+            base = current_expiry
+    return base + timedelta(days=days)
 
 
 # ── Sanitizers ──
@@ -123,7 +213,16 @@ def sanitize_filename(name: str) -> str:
 
 
 def hash_phone(phone: str) -> str:
-    return hashlib.sha256(phone.encode("utf-8")).hexdigest()
+    """
+    هش کلیددار (HMAC-SHA256) شماره تلفن.
+
+    قبلاً SHA-256 ساده بود؛ فضای شماره‌تلفن‌ها کوچک است و با نشت دیتابیس
+    در چند دقیقه brute-force می‌شد. حالا بدون ENCRYPTION_KEY قابل برگشت نیست.
+    """
+    import hmac
+    from config import ENCRYPTION_KEY
+    key = hashlib.sha256(b"phone-hash:" + ENCRYPTION_KEY.encode("utf-8")).digest()
+    return hmac.new(key, phone.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 # ── File Validation ──
