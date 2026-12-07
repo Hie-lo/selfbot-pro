@@ -3,12 +3,14 @@
 """
 
 import logging
+import os
 import sys
+from logging.handlers import RotatingFileHandler
 
 from telegram import Update
 from telegram.ext import Application, ContextTypes
 
-from config import BOT_TOKEN
+from config import BOT_TOKEN, LOGS_DIR
 from database.db import init_db
 from core.engine import startup, shutdown
 from bot.handlers import register_handlers
@@ -20,7 +22,12 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("logs/bot.log", encoding="utf-8"),
+        RotatingFileHandler(
+            os.path.join(LOGS_DIR, "bot.log"),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        ),
     ],
 )
 

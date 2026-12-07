@@ -3,11 +3,32 @@
 کامند: .استیکر (ریپلای روی استیکر)
 """
 
+import asyncio
 import os
 import subprocess
 from telethon import events
 from plugins.base import BasePlugin
 from config import DOWNLOADS_DIR
+
+
+def _webp_to_png(src_path: str, dst_path: str) -> None:
+    from PIL import Image
+
+    with Image.open(src_path) as img:
+        img.convert("RGBA").save(dst_path, "PNG")
+
+
+def _run_ffmpeg(args: list[str]) -> bool:
+    try:
+        res = subprocess.run(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        return res.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
 
 
 class StickerConvertPlugin(BasePlugin):
@@ -26,7 +47,7 @@ class StickerConvertPlugin(BasePlugin):
                 return
 
             reply = await event.get_reply_message()
-            if not reply.sticker:
+            if not reply or not reply.sticker:
                 await event.delete()
                 await self.client.send_message(event.chat_id, "❌ این پیام استیکر نیست.")
                 return
@@ -35,117 +56,95 @@ class StickerConvertPlugin(BasePlugin):
 
             folder = os.path.join(DOWNLOADS_DIR, "stickers")
             os.makedirs(folder, exist_ok=True)
+            temp_files: list[str] = []
 
             try:
                 fp = await reply.download_media(file=folder)
                 if not fp:
                     await self.client.send_message(event.chat_id, "❌ دانلود ناموفق.")
                     return
+                temp_files.append(fp)
 
-                is_video = fp.endswith(".webm")
-                is_webp = fp.endswith(".webp")
-                is_animated = fp.endswith(".tgs")
+                base_path, ext = os.path.splitext(fp)
+                ext = ext.lower()
 
-                if is_webp:
-                    # استیکر ثابت -> PNG
-                    from PIL import Image
-                    png_path = fp.replace(".webp", ".png")
-                    img = Image.open(fp).convert("RGBA")
-                    img.save(png_path, "PNG")
-
+                if ext == ".webp":
+                    png_path = f"{base_path}.png"
+                    temp_files.append(png_path)
+                    await asyncio.to_thread(_webp_to_png, fp, png_path)
                     await self.client.send_file(
-                        event.chat_id, png_path,
+                        event.chat_id,
+                        png_path,
                         caption="🖼 تبدیل شد",
                         force_document=False,
                         reply_to=reply.id,
                     )
-                    os.remove(png_path)
 
-                elif is_video:
-                    # استیکر ویدیویی -> GIF
-                    gif_path = fp.replace(".webm", ".gif")
-
-                    # تلاش با ffmpeg
-                    try:
-                        subprocess.run(
-                            [
-                                "ffmpeg", "-y",
-                                "-i", fp,
-                                "-vf", "fps=15,scale=256:-1:flags=lanczos",
-                                "-loop", "0",
-                                gif_path,
-                            ],
-                            capture_output=True,
-                            timeout=30,
-                        )
-                    except (FileNotFoundError, subprocess.TimeoutExpired):
-                        gif_path = None
-
-                    if gif_path and os.path.exists(gif_path) and os.path.getsize(gif_path) > 0:
-                        # ارسال به عنوان GIF
+                elif ext == ".webm":
+                    gif_path = f"{base_path}.gif"
+                    temp_files.append(gif_path)
+                    ok = await asyncio.to_thread(
+                        _run_ffmpeg,
+                        [
+                            "ffmpeg", "-y", "-i", fp,
+                            "-vf", "fps=15,scale=256:-1:flags=lanczos",
+                            "-loop", "0", gif_path,
+                        ],
+                    )
+                    if ok and os.path.exists(gif_path) and os.path.getsize(gif_path) > 0:
                         await self.client.send_file(
-                            event.chat_id, gif_path,
+                            event.chat_id,
+                            gif_path,
                             caption="🎬 تبدیل شد",
                             force_document=False,
                             reply_to=reply.id,
                             attributes=[],
                         )
-                        os.remove(gif_path)
                     else:
-                        # fallback: ارسال mp4 به عنوان ویدیو گرد (GIF تلگرامی)
-                        mp4_path = fp.replace(".webm", ".mp4")
-                        try:
-                            subprocess.run(
-                                [
-                                    "ffmpeg", "-y",
-                                    "-i", fp,
-                                    "-c:v", "libx264",
-                                    "-pix_fmt", "yuv420p",
-                                    "-an",
-                                    mp4_path,
-                                ],
-                                capture_output=True,
-                                timeout=30,
-                            )
-                        except (FileNotFoundError, subprocess.TimeoutExpired):
-                            mp4_path = None
-
-                        if mp4_path and os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
+                        mp4_path = f"{base_path}.mp4"
+                        temp_files.append(mp4_path)
+                        ok_mp4 = await asyncio.to_thread(
+                            _run_ffmpeg,
+                            [
+                                "ffmpeg", "-y", "-i", fp,
+                                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+                                mp4_path,
+                            ],
+                        )
+                        if ok_mp4 and os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
                             await self.client.send_file(
-                                event.chat_id, mp4_path,
+                                event.chat_id,
+                                mp4_path,
                                 caption="🎬 تبدیل شد",
                                 force_document=False,
                                 supports_streaming=True,
                                 reply_to=reply.id,
                             )
-                            os.remove(mp4_path)
                         else:
-                            # اگه ffmpeg نبود
                             await self.client.send_file(
-                                event.chat_id, fp,
+                                event.chat_id,
+                                fp,
                                 caption="📎 فایل استیکر (ffmpeg نصب نیست)",
                                 force_document=True,
                                 reply_to=reply.id,
                             )
 
-                elif is_animated:
+                elif ext == ".tgs":
                     await self.client.send_file(
-                        event.chat_id, fp,
+                        event.chat_id,
+                        fp,
                         caption="📦 استیکر متحرک TGS",
                         force_document=True,
                         reply_to=reply.id,
                     )
-
                 else:
                     await self.client.send_file(
-                        event.chat_id, fp,
+                        event.chat_id,
+                        fp,
                         caption="📎 فایل استیکر",
                         force_document=True,
                         reply_to=reply.id,
                     )
-
-                if os.path.exists(fp):
-                    os.remove(fp)
 
                 self.logger.info("Sticker converted")
 
@@ -156,6 +155,13 @@ class StickerConvertPlugin(BasePlugin):
             except Exception as e:
                 self.logger.error(f"Convert error: {e}")
                 await self.client.send_message(event.chat_id, f"❌ خطا: {str(e)[:100]}")
+            finally:
+                for path in temp_files:
+                    if path and os.path.exists(path):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
 
         self._add_handler(
             convert_cmd,

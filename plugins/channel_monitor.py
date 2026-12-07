@@ -6,8 +6,7 @@
   .لیست مانیتور
 """
 
-from telethon import events
-from telethon import utils
+from telethon import events, utils
 from plugins.base import BasePlugin
 from database import db
 
@@ -23,14 +22,12 @@ class ChannelMonitorPlugin(BasePlugin):
 
     async def start(self):
         await self._load_routes()
-
         self.logger.info(f"ChannelMonitor loaded with {len(self._routes)} routes")
 
         async def cmd_handler(event):
             if not event.out:
                 return
             text = event.message.text.strip()
-
             if text == ".لیست مانیتور":
                 await self._list_monitor(event)
             elif text.startswith(".مانیتور حذف"):
@@ -44,31 +41,17 @@ class ChannelMonitorPlugin(BasePlugin):
         )
 
         async def monitor_listener(event):
-            if event.out:
-                return
-
             source_id = event.chat_id
-            
-            if source_id is None and hasattr(event, 'message') and event.message:
+            if source_id is None and event.message:
                 peer = event.message.peer_id
-                if hasattr(peer, 'channel_id'):
-                    source_id = peer.channel_id
+                if hasattr(peer, "channel_id"):
+                    source_id = int(f"-100{peer.channel_id}")
 
-            if source_id is None:
+            route = self._routes.get(source_id) if source_id is not None else None
+            if not route:
                 return
 
-            normalized_id = self._normalize_channel_id(source_id)
-
-            self.logger.debug(f"Monitor: raw_id={source_id}, normalized={normalized_id}, routes={list(self._routes.keys())}")
-
-            if normalized_id not in self._routes:
-                return
-
-            route = self._routes[normalized_id]
             dest_id = route["dest_id"]
-
-            self.logger.info(f"Monitor hit: {normalized_id} -> {dest_id}")
-
             try:
                 if event.message.media:
                     await self.client.send_file(
@@ -81,67 +64,32 @@ class ChannelMonitorPlugin(BasePlugin):
                         dest_id,
                         event.message.text or "",
                     )
-                self.logger.info(f"✅ Forwarded OK")
             except Exception as e:
-                self.logger.error(f"❌ Forward error: {type(e).__name__}: {e}")
+                self.logger.error(f"Forward error: {type(e).__name__}: {e}")
 
-        self._add_handler(monitor_listener, events.NewMessage)
-
-    def _normalize_channel_id(self, chat_id):
-        """تبدیل آیدی کانال به فرمت استاندارد -100..."""
-        if chat_id is None:
-            return None
-        
-        if isinstance(chat_id, int) and chat_id < 0:
-            return chat_id
-        
-        if isinstance(chat_id, int) and chat_id > 0:
-            return int(f"-100{chat_id}")
-        
-        return chat_id
+        self._add_handler(monitor_listener, events.NewMessage(incoming=True))
 
     async def reload_routes(self):
         self._routes.clear()
         await self._load_routes()
-        
-        normalized_routes = {}
-        for src_id, data in self._routes.items():
-            norm_id = self._normalize_channel_id(src_id)
-            if norm_id:
-                normalized_routes[norm_id] = data
-        
-        self._routes = normalized_routes
         self.logger.info(f"Routes reloaded: {len(self._routes)} active")
 
     async def _add_monitor(self, event):
         parts = event.message.text.split()
-        
-        # اعتبارسنجی تعداد پارامترها
         if len(parts) < 3:
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                "❌ فرمت درست:\n"
-                "`.مانیتور @منبع @مقصد`\n\n"
-                "مثال:\n"
-                "`.مانیتور @channel1 @channel2`"
+                "❌ فرمت درست:\n`.مانیتور @منبع @مقصد`",
             )
             return
 
         src_ref = parts[1].strip()
         dst_ref = parts[2].strip()
-
-        # اعتبارسنجی خالی نبودن
         if not src_ref or not dst_ref:
             await event.delete()
-            await self.client.send_message(
-                event.chat_id,
-                "❌ آیدی کانال‌ها نمی‌تونه خالی باشه.\n"
-                "از @username یا آیدی عددی استفاده کن."
-            )
+            await self.client.send_message(event.chat_id, "❌ آیدی کانال‌ها نمی‌تونه خالی باشه.")
             return
-
-        self.logger.info(f"Adding monitor: src={src_ref}, dst={dst_ref}")
 
         try:
             src_entity = await self.client.get_entity(src_ref)
@@ -155,63 +103,38 @@ class ChannelMonitorPlugin(BasePlugin):
             await db.set_channel_route(
                 self.user_id, src_id, src_title, "custom", dst_id, dst_title
             )
-            
-            norm_src_id = self._normalize_channel_id(src_id)
-            self._routes[norm_src_id] = {
-                "dest_id": dst_id,
-                "dest_title": dst_title,
-            }
+            self._routes[src_id] = {"dest_id": dst_id, "dest_title": dst_title}
 
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                f"✅ مانیتور تنظیم شد:\n"
-                f"📥 منبع: {src_title} (`{src_id}`)\n"
-                f"📤 مقصد: {dst_title} (`{dst_id}`)"
+                f"✅ مانیتور تنظیم شد:\n📥 منبع: {src_title} (`{src_id}`)\n📤 مقصد: {dst_title} (`{dst_id}`)",
             )
-            self.logger.info(f"Route added: {src_id} -> {dst_id}")
-
-        except ValueError as e:
+        except ValueError:
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                f"❌ کانال پیدا نشد.\n"
-                f"منبع: `{src_ref}`\n"
-                f"مقصد: `{dst_ref}`\n\n"
-                f"مطمئن شو اکانتت عضو کانال‌ها هست."
+                f"❌ کانال پیدا نشد.\nمنبع: `{src_ref}`\nمقصد: `{dst_ref}`",
             )
-            self.logger.warning(f"Channel not found: src={src_ref}, dst={dst_ref}")
         except Exception as e:
             await event.delete()
             await self.client.send_message(event.chat_id, f"❌ خطا: {str(e)[:150]}")
-            self.logger.error(f"Add monitor error: {e}")
 
     async def _remove_monitor(self, event):
         parts = event.message.text.split()
-        if len(parts) < 3:
+        if len(parts) < 3 or not parts[2].strip():
             await event.delete()
-            await self.client.send_message(
-                event.chat_id, "❌ فرمت: `.مانیتور حذف @منبع`"
-            )
+            await self.client.send_message(event.chat_id, "❌ فرمت: `.مانیتور حذف @منبع`")
             return
 
         src_ref = parts[2].strip()
-        if not src_ref:
-            await event.delete()
-            await self.client.send_message(event.chat_id, "❌ آیدی کانال خالیه.")
-            return
-
         try:
             src_entity = await self.client.get_entity(src_ref)
             src_id = utils.get_peer_id(src_entity)
-            norm_src_id = self._normalize_channel_id(src_id)
-            
             await db.delete_channel_route(self.user_id, src_id)
-            self._routes.pop(norm_src_id, None)
-            
+            self._routes.pop(src_id, None)
             await event.delete()
-            await self.client.send_message(event.chat_id, f"✅ حذف شد.")
-            self.logger.info(f"Route removed: {src_id}")
+            await self.client.send_message(event.chat_id, "✅ حذف شد.")
         except Exception as e:
             await event.delete()
             await self.client.send_message(event.chat_id, f"❌ خطا: {e}")
@@ -232,14 +155,12 @@ class ChannelMonitorPlugin(BasePlugin):
     async def _load_routes(self):
         routes = await db.get_channel_routes(self.user_id)
         for r in routes:
-            src_id = self._normalize_channel_id(r["source_channel_id"])
-            if src_id:
+            src_id = r["source_channel_id"]
+            if src_id is not None:
                 self._routes[src_id] = {
                     "dest_id": r["destination_id"],
                     "dest_title": r["destination_title"],
                 }
-        if routes:
-            self.logger.info(f"loaded {len(routes)} routes")
 
     async def stop(self):
         self._routes.clear()

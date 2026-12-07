@@ -26,24 +26,18 @@ class HeartPlugin(BasePlugin):
             reply_to = None
             if event.is_reply:
                 reply_msg = await event.get_reply_message()
-                reply_to = reply_msg.id
+                if reply_msg:
+                    reply_to = reply_msg.id
 
             await event.delete()
 
-            # ارسال اولیه با ریپلای
-            if reply_to:
-                msg = await self.client.send_message(
-                    event.chat_id, f"  {HEARTS[0]}  ", reply_to=reply_to
-                )
-            else:
-                msg = await self.client.send_message(
-                    event.chat_id, f"  {HEARTS[0]}  "
-                )
+            kwargs = {"reply_to": reply_to} if reply_to else {}
+            msg = await self.client.send_message(event.chat_id, f"  {HEARTS[0]}  ", **kwargs)
 
             for round_num in range(3):
-                for heart in HEARTS:
+                for idx, heart in enumerate(HEARTS):
                     try:
-                        spaces = " " * ((round_num + HEARTS.index(heart)) % 3 + 1)
+                        spaces = " " * ((round_num + idx) % 3 + 1)
                         await msg.edit(f"{spaces}{heart}{spaces}")
                         await asyncio.sleep(0.5)
                     except MessageNotModifiedError:

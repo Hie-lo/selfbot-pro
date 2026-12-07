@@ -31,3 +31,8 @@ logs/
 # OS
 Thumbs.db
 .DS_Store
+
+# Graphify local cache & interpreter state
+graphify-out/cache/
+graphify-out/.graphify_*
+graphify-out/20*/

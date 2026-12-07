@@ -19,7 +19,6 @@ from plugins.anti_edit import AntiEditPlugin
 from plugins.auto_response import AutoResponsePlugin
 
 logger = logging.getLogger("plugin_manager")
-from plugins.channel_monitor import ChannelMonitorPlugin
 
 ALWAYS_ON_PLUGINS = {
     "dice": DicePlugin,
@@ -37,11 +36,9 @@ TOGGLEABLE_PLUGINS = {
     "anti_delete": AntiDeletePlugin,
     "anti_edit": AntiEditPlugin,
     "auto_response": AutoResponsePlugin,
-    # "channel_monitor": ChannelMonitorPlugin,
 }
 
-# پلاگین‌های فعال هر کاربر
-# key: user_db_id, value: {feature_name: plugin_instance}
+# پلاگین‌های فعال هر کاربر: {user_db_id: {feature_name: plugin_instance}}
 _active_plugins: dict[int, dict[str, object]] = {}
 
 
@@ -49,31 +46,25 @@ _active_plugins: dict[int, dict[str, object]] = {}
 
 
 async def load_plugins_for_user(user_db_id: int, client: TelegramClient):
-    """
-    بارگذاری پلاگین‌ها بعد از login یا reconnect
-    """
-    if user_db_id not in _active_plugins:
-        _active_plugins[user_db_id] = {}
-
+    """بارگذاری پلاگین‌ها بعد از login یا reconnect"""
+    user_plugins = _active_plugins.setdefault(user_db_id, {})
     loaded = []
 
-    # 1) همیشه روشن‌ها
     for name, PluginClass in ALWAYS_ON_PLUGINS.items():
-        if name not in _active_plugins[user_db_id]:
+        if name not in user_plugins:
             plugin = PluginClass(client, user_db_id)
             await plugin.start()
-            _active_plugins[user_db_id][name] = plugin
+            user_plugins[name] = plugin
             loaded.append(name)
 
-    # 2) toggleable: فقط اگه در DB روشن باشه
     features = await db.get_features(user_db_id)
     enabled_set = {f["feature_name"] for f in features if f["is_enabled"]}
 
     for name, PluginClass in TOGGLEABLE_PLUGINS.items():
-        if name in enabled_set and name not in _active_plugins[user_db_id]:
+        if name in enabled_set and name not in user_plugins:
             plugin = PluginClass(client, user_db_id)
             await plugin.start()
-            _active_plugins[user_db_id][name] = plugin
+            user_plugins[name] = plugin
             loaded.append(name)
 
     if loaded:
@@ -83,22 +74,19 @@ async def load_plugins_for_user(user_db_id: int, client: TelegramClient):
 async def enable_plugin(user_db_id: int, feature_name: str, client: TelegramClient) -> bool:
     """روشن کردن یک پلاگین toggleable"""
     if feature_name in ALWAYS_ON_PLUGINS:
-        return True  # همیشه روشنه
+        return True
 
     PluginClass = TOGGLEABLE_PLUGINS.get(feature_name)
     if not PluginClass:
         return False
 
-    if user_db_id not in _active_plugins:
-        _active_plugins[user_db_id] = {}
-
-    # اگه قبلاً لود شده
-    if feature_name in _active_plugins[user_db_id]:
+    user_plugins = _active_plugins.setdefault(user_db_id, {})
+    if feature_name in user_plugins:
         return True
 
     plugin = PluginClass(client, user_db_id)
     await plugin.start()
-    _active_plugins[user_db_id][feature_name] = plugin
+    user_plugins[feature_name] = plugin
 
     logger.info(f"User {user_db_id}: enabled {feature_name}")
     return True
@@ -107,12 +95,13 @@ async def enable_plugin(user_db_id: int, feature_name: str, client: TelegramClie
 async def disable_plugin(user_db_id: int, feature_name: str) -> bool:
     """خاموش کردن یک پلاگین toggleable"""
     if feature_name in ALWAYS_ON_PLUGINS:
-        return False  # نمیشه خاموش کرد
+        return False
 
-    if user_db_id not in _active_plugins:
+    user_plugins = _active_plugins.get(user_db_id)
+    if not user_plugins:
         return True
 
-    plugin = _active_plugins[user_db_id].pop(feature_name, None)
+    plugin = user_plugins.pop(feature_name, None)
     if plugin:
         await plugin.stop()
         logger.info(f"User {user_db_id}: disabled {feature_name}")
@@ -142,3 +131,10 @@ async def unload_all():
 def get_active_plugins(user_db_id: int) -> dict:
     """لیست پلاگین‌های فعال یک کاربر"""
     return dict(_active_plugins.get(user_db_id, {}))
+
+
+def invalidate_user_storage_cache(user_db_id: int, feature_name: str | None = None) -> None:
+    """پاکسازی کش مقصد ذخیره‌سازی در پلاگین‌های فعال کاربر"""
+    for plugin in _active_plugins.get(user_db_id, {}).values():
+        if hasattr(plugin, "invalidate_storage_cache"):
+            plugin.invalidate_storage_cache(feature_name)

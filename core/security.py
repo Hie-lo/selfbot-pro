@@ -7,13 +7,13 @@ import os
 import time
 import hashlib
 import logging
-from collections import defaultdict
 
 logger = logging.getLogger("security")
 
 # ── Rate Limiter ──
 
-_rate_limits: dict[str, list[float]] = defaultdict(list)
+_rate_limits: dict[str, list[float]] = {}
+_MAX_RATE_LIMIT_KEYS = 2048
 
 
 def check_rate_limit(
@@ -23,14 +23,32 @@ def check_rate_limit(
     window_seconds: int,
 ) -> bool:
     key = f"{user_id}:{action}"
-    now = time.time()
-    _rate_limits[key] = [
-        t for t in _rate_limits[key] if now - t < window_seconds
-    ]
-    if len(_rate_limits[key]) >= max_calls:
+    now = time.monotonic()
+
+    # Evict stale buckets when dict grows to prevent unbounded RAM growth
+    if len(_rate_limits) >= _MAX_RATE_LIMIT_KEYS:
+        cutoff = now - window_seconds
+        stale = [k for k, ts in _rate_limits.items() if not ts or ts[-1] <= cutoff]
+        for k in stale:
+            del _rate_limits[k]
+
+    timestamps = _rate_limits.get(key)
+    if timestamps:
+        cutoff = now - window_seconds
+        timestamps = [t for t in timestamps if t > cutoff]
+        if timestamps:
+            _rate_limits[key] = timestamps
+        else:
+            _rate_limits.pop(key, None)
+    else:
+        timestamps = []
+
+    if len(timestamps) >= max_calls:
         logger.warning(f"Rate limit hit: user={user_id} action={action}")
         return False
-    _rate_limits[key].append(now)
+
+    timestamps.append(now)
+    _rate_limits[key] = timestamps
     return True
 
 

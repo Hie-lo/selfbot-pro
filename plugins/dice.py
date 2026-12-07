@@ -6,13 +6,23 @@
 
 import asyncio
 from telethon import events
+from telethon.errors import FloodWaitError
 from telethon.tl.types import InputMediaDice
 from plugins.base import BasePlugin
 
+_PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+_DICE_RANGES = {
+    "🎲": (1, 6),
+    "🎯": (1, 6),
+    "🎳": (1, 6),
+    "🏀": (1, 5),
+    "⚽": (1, 5),
+    "🎰": (1, 64),
+}
+
 
 def persian_to_english(text: str) -> str:
-    mapping = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
-    return text.translate(mapping)
+    return text.translate(_PERSIAN_DIGITS)
 
 
 class DicePlugin(BasePlugin):
@@ -20,48 +30,56 @@ class DicePlugin(BasePlugin):
     description = "تاس تقلبی"
     always_on = True
 
+    async def _roll_dice(
+        self, event, emoji: str, target: int, max_attempts: int, delay: float
+    ) -> None:
+        mn, mx = _DICE_RANGES.get(emoji, (1, 6))
+        if target < mn or target > mx:
+            await event.delete()
+            return
+
+        reply_to = None
+        if event.is_reply:
+            reply_msg = await event.get_reply_message()
+            if reply_msg:
+                reply_to = reply_msg.id
+
+        await event.delete()
+
+        for _ in range(max_attempts):
+            try:
+                kwargs = {"file": InputMediaDice(emoji)}
+                if reply_to:
+                    kwargs["reply_to"] = reply_to
+                msg = await self.client.send_message(event.chat_id, **kwargs)
+            except FloodWaitError as e:
+                if e.seconds > 15:
+                    self.logger.warning(f"Dice FloodWait too long ({e.seconds}s), stopping")
+                    break
+                await asyncio.sleep(e.seconds + 1)
+                continue
+
+            if getattr(msg.media, "value", None) == target:
+                break
+
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            await asyncio.sleep(delay)
+
     async def start(self):
 
         async def dice_normal(event):
             if not event.out:
                 return
-
             num_str = persian_to_english(event.pattern_match.group(1).strip())
             try:
                 target = int(num_str)
             except ValueError:
                 await event.delete()
                 return
-
-            if target < 1 or target > 6:
-                await event.delete()
-                return
-
-            reply_to = None
-            if event.is_reply:
-                reply_msg = await event.get_reply_message()
-                reply_to = reply_msg.id
-
-            await event.delete()
-
-            for _ in range(100):
-                if reply_to:
-                    msg = await self.client.send_message(
-                        event.chat_id,
-                        file=InputMediaDice("🎲"),
-                        reply_to=reply_to,
-                    )
-                else:
-                    msg = await self.client.send_message(
-                        event.chat_id,
-                        file=InputMediaDice("🎲"),
-                    )
-
-                if hasattr(msg.media, "value") and msg.media.value == target:
-                    break
-                else:
-                    await msg.delete()
-                    await asyncio.sleep(0.05)
+            await self._roll_dice(event, "🎲", target, max_attempts=100, delay=0.05)
 
         self._add_handler(
             dice_normal,
@@ -71,7 +89,6 @@ class DicePlugin(BasePlugin):
         async def dice_emoji(event):
             if not event.out:
                 return
-
             emoji = event.pattern_match.group(1)
             num_str = persian_to_english(event.pattern_match.group(2).strip())
             try:
@@ -79,42 +96,8 @@ class DicePlugin(BasePlugin):
             except ValueError:
                 await event.delete()
                 return
-
-            ranges = {
-                "🎲": (1, 6), "🎯": (1, 6), "🎳": (1, 6),
-                "🏀": (1, 5), "⚽": (1, 5), "🎰": (1, 64),
-            }
-            mn, mx = ranges.get(emoji, (1, 6))
-            if target < mn or target > mx:
-                await event.delete()
-                return
-
-            reply_to = None
-            if event.is_reply:
-                reply_msg = await event.get_reply_message()
-                reply_to = reply_msg.id
-
-            await event.delete()
-
             max_att = 200 if emoji == "🎰" else 100
-            for _ in range(max_att):
-                if reply_to:
-                    msg = await self.client.send_message(
-                        event.chat_id,
-                        file=InputMediaDice(emoji),
-                        reply_to=reply_to,
-                    )
-                else:
-                    msg = await self.client.send_message(
-                        event.chat_id,
-                        file=InputMediaDice(emoji),
-                    )
-
-                if hasattr(msg.media, "value") and msg.media.value == target:
-                    break
-                else:
-                    await msg.delete()
-                    await asyncio.sleep(0.03)
+            await self._roll_dice(event, emoji, target, max_attempts=max_att, delay=0.03)
 
         self._add_handler(
             dice_emoji,

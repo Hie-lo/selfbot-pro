@@ -10,10 +10,12 @@
   .بس                    — توقف اسپم
 """
 
+import json
 import random
 import time
 import asyncio
 from telethon import events
+from telethon.errors import FloodWaitError, SlowModeWaitError
 from plugins.base import BasePlugin
 from database import db
 
@@ -35,6 +37,9 @@ SPAM_MESSAGES = [
     "خایه‌مال", "بچه کونی", "سیکتیر",
 ]
 
+_COOLDOWN_SECONDS = 3.0
+_MAX_COOLDOWN_KEYS = 512
+
 
 class AutoResponsePlugin(BasePlugin):
     name = "auto_response"
@@ -54,32 +59,21 @@ class AutoResponsePlugin(BasePlugin):
 
         await self._load_rules()
 
-        # ── کامندهای دشمن ──
-
         async def cmd_handler(event):
             if not event.out:
                 return
-
             text = event.message.text.strip()
-
             if text == ".لیست دشمن":
                 await self._list_enemies(event)
-                return
-
-            if text.startswith(".دشمن حذف"):
+            elif text.startswith(".دشمن حذف"):
                 await self._remove_enemy(event)
-                return
-
-            if text.startswith(".دشمن"):
+            elif text.startswith(".دشمن"):
                 await self._add_enemy(event)
-                return
 
         self._add_handler(
             cmd_handler,
             events.NewMessage(pattern=r"^\.(دشمن|لیست دشمن)", outgoing=True),
         )
-
-        # ── اسپم ──
 
         async def spam_cmd(event):
             if not event.out:
@@ -104,16 +98,12 @@ class AutoResponsePlugin(BasePlugin):
             chat_id = event.chat_id
             await event.delete()
 
-            # اگه قبلاً اسپم فعاله، اول متوقف کن
-            task_key = chat_id
-            if task_key in self._spam_tasks:
-                self._spam_tasks[task_key].cancel()
+            if chat_id in self._spam_tasks:
+                self._spam_tasks[chat_id].cancel()
 
-            # شروع اسپم
-            self._spam_tasks[task_key] = asyncio.create_task(
+            self._spam_tasks[chat_id] = asyncio.create_task(
                 self._spam_loop(chat_id, reply.id, target_id)
             )
-
             self.logger.info(f"Spam started on {target_id} in {chat_id}")
 
         self._add_handler(
@@ -124,13 +114,12 @@ class AutoResponsePlugin(BasePlugin):
         async def stop_spam(event):
             if not event.out:
                 return
-
             chat_id = event.chat_id
             await event.delete()
 
-            if chat_id in self._spam_tasks:
-                self._spam_tasks[chat_id].cancel()
-                del self._spam_tasks[chat_id]
+            task = self._spam_tasks.pop(chat_id, None)
+            if task:
+                task.cancel()
                 await self.client.send_message(chat_id, "⏹ اسپم متوقف شد.")
                 self.logger.info(f"Spam stopped in {chat_id}")
             else:
@@ -141,8 +130,6 @@ class AutoResponsePlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.بس$", outgoing=True),
         )
 
-        # ── پاسخ خودکار به دشمنان ──
-
         async def auto_reply(event):
             if event.out:
                 return
@@ -151,79 +138,69 @@ class AutoResponsePlugin(BasePlugin):
             if sender_id not in self._enemies:
                 return
 
-            now = time.time()
-            last = self._cooldowns.get(sender_id, 0)
-            if now - last < 3:
+            now = time.monotonic()
+            if len(self._cooldowns) >= _MAX_COOLDOWN_KEYS:
+                cutoff = now - _COOLDOWN_SECONDS
+                stale = [k for k, t in self._cooldowns.items() if t <= cutoff]
+                for k in stale:
+                    del self._cooldowns[k]
+
+            last = self._cooldowns.get(sender_id, 0.0)
+            if now - last < _COOLDOWN_SECONDS:
                 return
             self._cooldowns[sender_id] = now
 
-            responses = self._enemies[sender_id].get(
-                "responses", DEFAULT_RESPONSES
-            )
+            responses = self._enemies[sender_id].get("responses") or DEFAULT_RESPONSES
             response = random.choice(responses)
 
             try:
                 await event.reply(response)
-                self.logger.info(f"Auto-replied to {sender_id}")
+            except FloodWaitError as e:
+                self._cooldowns[sender_id] = now + e.seconds
+                self.logger.warning(f"Auto-reply FloodWait {e.seconds}s")
             except Exception as e:
                 self.logger.error(f"Auto-reply error: {e}")
 
-        self._add_handler(auto_reply, events.NewMessage)
-
+        self._add_handler(auto_reply, events.NewMessage(incoming=True))
         self.logger.info("loaded")
 
-    # ── اسپم loop ──
-
-    async def _spam_loop(self, chat_id, reply_msg_id, target_id):
+    async def _spam_loop(self, chat_id: int, reply_msg_id: int, target_id: int):
         """ارسال پیام‌های اسپم با ریپلای"""
         try:
-            count = 0
             while True:
                 msg_text = random.choice(SPAM_MESSAGES)
-
                 try:
                     await self.client.send_message(
                         chat_id,
                         msg_text,
                         reply_to=reply_msg_id,
                     )
-                    count += 1
+                except FloodWaitError as e:
+                    wait = max(1, int(e.seconds)) + 1
+                    self.logger.warning(f"Spam FloodWait, waiting {wait}s")
+                    await asyncio.sleep(wait)
+                    continue
+                except SlowModeWaitError as e:
+                    wait = max(1, int(e.seconds)) + 1
+                    self.logger.warning(f"Spam SlowModeWait, waiting {wait}s")
+                    await asyncio.sleep(wait)
+                    continue
                 except Exception as e:
-                    err = str(e).lower()
-                    if "flood" in err:
-                        # FloodWait
-                        wait = 30
-                        try:
-                            wait = int("".join(filter(str.isdigit, str(e)))) or 30
-                        except Exception:
-                            pass
-                        self.logger.warning(f"Spam flood, waiting {wait}s")
-                        await asyncio.sleep(wait)
-                        continue
-                    elif "slow" in err:
-                        await asyncio.sleep(10)
-                        continue
-                    else:
-                        self.logger.error(f"Spam error: {e}")
-                        break
+                    self.logger.error(f"Spam error: {e}")
+                    break
 
-                # تاخیر تصادفی بین 1 تا 3 ثانیه
-                delay = random.uniform(1.0, 3.0)
-                await asyncio.sleep(delay)
+                await asyncio.sleep(random.uniform(1.0, 3.0))
 
         except asyncio.CancelledError:
             self.logger.info(f"Spam cancelled in {chat_id}")
         finally:
             self._spam_tasks.pop(chat_id, None)
 
-    # ── مدیریت دشمن ──
-
     async def _add_enemy(self, event):
         text = event.message.text.strip()
         parts = text.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        # اگه "حذف" بود، اینجا نباید باشیم
         if arg.startswith("حذف"):
             return
 
@@ -234,17 +211,13 @@ class AutoResponsePlugin(BasePlugin):
             reply = await event.get_reply_message()
             if reply and reply.sender_id:
                 target_id = reply.sender_id
-                try:
-                    entity = await self.client.get_entity(target_id)
-                    target_name = getattr(entity, "first_name", str(target_id))
-                except Exception:
-                    target_name = str(target_id)
+                target_name = await self.resolve_display_name(target_id)
 
         if not target_id and arg and arg.startswith("@"):
             try:
                 entity = await self.client.get_entity(arg)
                 target_id = entity.id
-                target_name = getattr(entity, "first_name", arg)
+                target_name = getattr(entity, "first_name", None) or arg
             except Exception:
                 await event.delete()
                 await self.client.send_message(event.chat_id, "❌ کاربر پیدا نشد.")
@@ -254,7 +227,7 @@ class AutoResponsePlugin(BasePlugin):
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                "❌ روی پیام ریپلای کنید یا @username بدید."
+                "❌ روی پیام ریپلای کنید یا @username بدید.",
             )
             return
 
@@ -326,11 +299,10 @@ class AutoResponsePlugin(BasePlugin):
             tid = r["target_user_id"]
             responses = r.get("response_list", DEFAULT_RESPONSES)
             if isinstance(responses, str):
-                import json
                 responses = json.loads(responses)
             self._enemies[tid] = {
                 "name": str(tid),
-                "responses": responses,
+                "responses": responses or DEFAULT_RESPONSES,
             }
         if rules:
             self.logger.info(f"loaded {len(rules)} enemies")

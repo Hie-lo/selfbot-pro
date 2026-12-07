@@ -5,6 +5,7 @@
 """
 
 import logging
+import time
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import (
@@ -13,7 +14,7 @@ from telethon.errors import (
     PhoneCodeInvalidError,
     FloodWaitError,
 )
-from config import TELEGRAM_API_ID, TELEGRAM_API_HASH
+from config import TELEGRAM_API_ID, TELEGRAM_API_HASH, LOGIN_TIMEOUT, MAX_CLIENTS
 
 logger = logging.getLogger("client_manager")
 
@@ -39,8 +40,28 @@ _CLIENT_KWARGS = {
 
 def _make_client(session_string: str = "") -> TelegramClient:
     """ساخت کلاینت با StringSession"""
-    session = StringSession(session_string)
-    return TelegramClient(session, **_CLIENT_KWARGS)
+    return TelegramClient(StringSession(session_string), **_CLIENT_KWARGS)
+
+
+async def _purge_expired_pending() -> None:
+    """پاکسازی لاگین‌های منقضی‌شده برای جلوگیری از نشت سوکت/RAM"""
+    now = time.monotonic()
+    expired_ids = [
+        uid for uid, info in _pending.items()
+        if now - info.get("created_at", 0.0) > LOGIN_TIMEOUT
+    ]
+    for uid in expired_ids:
+        await cleanup_pending(uid)
+
+
+async def _get_valid_pending(user_db_id: int) -> dict:
+    info = _pending.get(user_db_id)
+    if not info:
+        raise ValueError("درخواست لاگین منقضی شده. دوباره تلاش کنید.")
+    if time.monotonic() - info.get("created_at", 0.0) > LOGIN_TIMEOUT:
+        await cleanup_pending(user_db_id)
+        raise ValueError("زمان لاگین به پایان رسید. دوباره تلاش کنید.")
+    return info
 
 
 # ═══════ Login Flow ═══════
@@ -51,7 +72,11 @@ async def request_login_code(user_db_id: int, phone: str) -> str:
     مرحله ۱: ارسال کد تایید
     خروجی: phone_code_hash
     """
+    await _purge_expired_pending()
     await cleanup_pending(user_db_id)
+
+    if user_db_id not in active_clients and len(active_clients) >= MAX_CLIENTS:
+        raise ValueError("ظرفیت سرور تکمیل است. بعداً تلاش کنید.")
 
     client = _make_client()
 
@@ -60,29 +85,17 @@ async def request_login_code(user_db_id: int, phone: str) -> str:
         result = await client.send_code_request(phone)
 
     except FloodWaitError as e:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
         raise ValueError(f"محدودیت تلگرام. {e.seconds} ثانیه صبر کنید.")
 
     except Exception as e:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-
+        await _safe_disconnect(client)
         logger.error(
             f"send_code failed user_db_id={user_db_id}: {type(e).__name__}: {e}"
         )
 
         msg = str(e).lower()
-        if (
-            "0 bytes read" in msg
-            or "connection" in msg
-            or "timed out" in msg
-            or "timeout" in msg
-        ):
+        if any(k in msg for k in ("0 bytes read", "connection", "timed out", "timeout")):
             raise ValueError("ارتباط با تلگرام ناپایدار بود. دوباره تلاش کنید.")
 
         raise ValueError("ارسال کد با خطا مواجه شد.")
@@ -91,6 +104,7 @@ async def request_login_code(user_db_id: int, phone: str) -> str:
         "client": client,
         "phone": phone,
         "phone_code_hash": result.phone_code_hash,
+        "created_at": time.monotonic(),
     }
 
     logger.info(f"Code sent for user_db_id={user_db_id}")
@@ -102,10 +116,7 @@ async def complete_login(user_db_id: int, code: str) -> str:
     مرحله ۲: ورود کد تایید
     خروجی: "success" یا "2fa_required"
     """
-    info = _pending.get(user_db_id)
-    if not info:
-        raise ValueError("درخواست لاگین منقضی شده. دوباره تلاش کنید.")
-
+    info = await _get_valid_pending(user_db_id)
     client = info["client"]
 
     try:
@@ -118,6 +129,7 @@ async def complete_login(user_db_id: int, code: str) -> str:
         return "success"
 
     except SessionPasswordNeededError:
+        info["created_at"] = time.monotonic()  # reset timer for 2FA step
         logger.info(f"2FA required for user_db_id={user_db_id}")
         return "2fa_required"
 
@@ -138,10 +150,7 @@ async def complete_2fa(user_db_id: int, password: str) -> str:
     مرحله ۳: ورود رمز دوعاملی
     خروجی: "success"
     """
-    info = _pending.get(user_db_id)
-    if not info:
-        raise ValueError("درخواست لاگین منقضی شده.")
-
+    info = await _get_valid_pending(user_db_id)
     client = info["client"]
 
     try:
@@ -158,11 +167,13 @@ async def finalize_login(user_db_id: int) -> str:
     نهایی کردن لاگین + بارگذاری پلاگین‌ها
     خروجی: session_string
     """
-    info = _pending.get(user_db_id)
-    if not info:
-        raise ValueError("درخواست لاگین منقضی شده.")
-
+    info = await _get_valid_pending(user_db_id)
     client = info["client"]
+
+    if user_db_id not in active_clients and len(active_clients) >= MAX_CLIENTS:
+        await cleanup_pending(user_db_id)
+        raise ValueError("ظرفیت سرور تکمیل است.")
+
     session_string = client.session.save()
 
     # انتقال به active
@@ -184,6 +195,9 @@ async def reconnect_client(
     user_db_id: int, session_string: str
 ) -> TelegramClient | None:
     """اتصال مجدد از session string ذخیره شده"""
+    if user_db_id in active_clients:
+        return active_clients[user_db_id]
+
     client = _make_client(session_string)
 
     try:
@@ -191,7 +205,7 @@ async def reconnect_client(
 
         if not await client.is_user_authorized():
             logger.warning(f"Session expired for user_db_id={user_db_id}")
-            await client.disconnect()
+            await _safe_disconnect(client)
             return None
 
         active_clients[user_db_id] = client
@@ -200,24 +214,25 @@ async def reconnect_client(
 
     except Exception as e:
         logger.error(f"Reconnect failed user_db_id={user_db_id}: {e}")
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
         return None
 
 
-# ═══════ Disconnect ═══════
+# ═══════ Disconnect & Cleanup ═══════
+
+
+async def _safe_disconnect(client: TelegramClient) -> None:
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
 
 
 async def disconnect_client(user_db_id: int):
     """قطع یک کلاینت فعال"""
     client = active_clients.pop(user_db_id, None)
     if client:
-        try:
-            await client.disconnect()
-        except Exception as e:
-            logger.error(f"Disconnect error: {e}")
+        await _safe_disconnect(client)
         logger.info(f"Disconnected user_db_id={user_db_id}")
 
 
@@ -226,17 +241,11 @@ async def get_client(user_db_id: int) -> TelegramClient | None:
     return active_clients.get(user_db_id)
 
 
-# ═══════ Cleanup ═══════
-
-
 async def cleanup_pending(user_db_id: int):
     """پاکسازی login ناتمام"""
     info = _pending.pop(user_db_id, None)
     if info and info.get("client"):
-        try:
-            await info["client"].disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(info["client"])
         logger.info(f"Pending cleaned for user_db_id={user_db_id}")
 
 

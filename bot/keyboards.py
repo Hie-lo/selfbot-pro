@@ -35,7 +35,7 @@ def main_menu_kb(has_account: bool = False) -> InlineKeyboardMarkup:
 # ═══════ کیبورد مجازی ═══════
 
 def numpad_kb(entered_digits: str = "") -> InlineKeyboardMarkup:
-    buttons = [
+    return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("1", callback_data="code_1"),
             InlineKeyboardButton("2", callback_data="code_2"),
@@ -56,18 +56,12 @@ def numpad_kb(entered_digits: str = "") -> InlineKeyboardMarkup:
             InlineKeyboardButton("0", callback_data="code_0"),
             InlineKeyboardButton("❌ لغو", callback_data="code_cancel"),
         ],
-    ]
-    return InlineKeyboardMarkup(buttons)
+    ])
 
 
 def format_code_display(entered: str, total: int = 5) -> str:
-    display = ""
-    for i in range(total):
-        if i < len(entered):
-            display += "● "
-        else:
-            display += "○ "
-    return display.strip()
+    filled = len(entered)
+    return " ".join("●" if i < filled else "○" for i in range(total))
 
 
 def code_entry_text(entered: str = "", total: int = 5) -> str:
@@ -83,50 +77,35 @@ def code_entry_text(entered: str = "", total: int = 5) -> str:
 
 # ═══════ قابلیت‌ها ═══════
 
-# قابلیت‌های همیشه روشن (command-based)
 ALWAYS_ON_FEATURES = [
     ("dice", "🎲 تاس تقلبی", ".تاس"),
     ("save_from_link", "🔗 ذخیره از لینک", ".ذخیره"),
+    ("forward_channel", "📨 فوروارد کانال", ".فوروارد"),
     ("sticker_convert", "🖼 تبدیل استیکر", ".استیکر"),
     ("heart_animation", "❤️ قلب متحرک", ".قلب"),
-    ("upload_url", "📤 آپلود از لینک", ".آپلود"),
 ]
 
-# قابلیت‌های قابل روشن/خاموش
 TOGGLEABLE_FEATURES = [
-    ("banner", "📢 بنر تبلیغاتی", ".بنر"),
+    ("banner", "📢 بنر تبلیغاتی", ".تنظیم بنر"),
     ("timed_saver", "⏳ ذخیره تایم‌دار", None),
-    ("auto_download", "📥 دانلود خودکار", None),
-    ("anti_delete", "🗑 ضد حذف", ".ضدحذف"),
-    ("anti_edit", "✏️ ضد ویرایش", ".ضدویرایش"),
-    # ("channel_monitor", "📡 مانیتور کانال", ".مانیتور"),
+    ("anti_delete", "🗑 ضد حذف", None),
+    ("anti_edit", "✏️ ضد ویرایش", None),
     ("auto_response", "💬 پاسخ خودکار", ".دشمن"),
 ]
 
-# همه قابلیت‌ها
 ALL_FEATURES = {f[0]: f[1] for f in ALWAYS_ON_FEATURES + TOGGLEABLE_FEATURES}
 
 
 def features_kb(enabled_features: dict) -> InlineKeyboardMarkup:
-    buttons = []
+    buttons = [[InlineKeyboardButton("── همیشه فعال ──", callback_data="noop")]]
 
-    # همیشه روشن
-    buttons.append([
-        InlineKeyboardButton("── همیشه فعال ──", callback_data="noop"),
-    ])
-    for feat_key, feat_name, cmd in ALWAYS_ON_FEATURES:
+    for _feat_key, feat_name, cmd in ALWAYS_ON_FEATURES:
         cmd_text = f" ({cmd})" if cmd else ""
         buttons.append([
-            InlineKeyboardButton(
-                f"✅ {feat_name}{cmd_text}",
-                callback_data="noop",
-            )
+            InlineKeyboardButton(f"✅ {feat_name}{cmd_text}", callback_data="noop")
         ])
 
-    # قابل تنظیم
-    buttons.append([
-        InlineKeyboardButton("── قابل تنظیم ──", callback_data="noop"),
-    ])
+    buttons.append([InlineKeyboardButton("── قابل تنظیم ──", callback_data="noop")])
     for feat_key, feat_name, cmd in TOGGLEABLE_FEATURES:
         is_on = enabled_features.get(feat_key, False)
         status = "✅" if is_on else "❌"
@@ -138,9 +117,7 @@ def features_kb(enabled_features: dict) -> InlineKeyboardMarkup:
             )
         ])
 
-    buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
-    ])
+    buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data="back_main")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -150,43 +127,28 @@ STORAGE_FEATURES = [
     ("anti_delete", "🗑 ضد حذف"),
     ("anti_edit", "✏️ ضد ویرایش"),
     ("timed_saver", "⏳ تایم‌دار"),
-    ("auto_download", "📥 دانلود خودکار"),
     ("save_from_link", "🔗 ذخیره از لینک"),
 ]
 
+STORAGE_FEATURE_KEYS = frozenset(f[0] for f in STORAGE_FEATURES)
+
 
 def storage_menu_kb() -> InlineKeyboardMarkup:
-    buttons = []
-    for feat_key, feat_name in STORAGE_FEATURES:
-        buttons.append([
-            InlineKeyboardButton(
-                f"📂 {feat_name}",
-                callback_data=f"storage_{feat_key}",
-            )
-        ])
-    # مانیتور کانال جداست
+    buttons = [
+        [InlineKeyboardButton(f"📂 {feat_name}", callback_data=f"storage_{feat_key}")]
+        for feat_key, feat_name in STORAGE_FEATURES
+    ]
     buttons.append([
-        InlineKeyboardButton(
-            "📡 مانیتور کانال (per-channel)",
-            callback_data="storage_monitor_menu",
-        )
+        InlineKeyboardButton("📡 مانیتور کانال (per-channel)", callback_data="storage_monitor_menu"),
     ])
-    buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
-    ])
+    buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data="back_main")])
     return InlineKeyboardMarkup(buttons)
 
 
 def storage_target_kb(feature_name: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "💾 Saved Messages",
-            callback_data=f"starget_{feature_name}_saved",
-        )],
-        [InlineKeyboardButton(
-            "📢 چنل/گروه (ارسال آیدی)",
-            callback_data=f"starget_{feature_name}_custom",
-        )],
+        [InlineKeyboardButton("💾 Saved Messages", callback_data=f"starget_{feature_name}_saved")],
+        [InlineKeyboardButton("📢 چنل/گروه (ارسال آیدی)", callback_data=f"starget_{feature_name}_custom")],
         [InlineKeyboardButton("🔙 بازگشت", callback_data="storage")],
     ])
 
@@ -212,16 +174,10 @@ def back_kb(target: str = "back_main") -> InlineKeyboardMarkup:
 
 
 def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
-    """
-    لیست مسیرهای مانیتور با دکمه فعال/غیرفعال
-    routes: لیست دیکشنری‌ها از DB
-    """
     buttons = []
 
     if not routes:
-        buttons.append([
-            InlineKeyboardButton("📭 مسیری تنظیم نشده", callback_data="noop"),
-        ])
+        buttons.append([InlineKeyboardButton("📭 مسیری تنظیم نشده", callback_data="noop")])
     else:
         for r in routes:
             src_title = r.get("source_channel_title", str(r["source_channel_id"]))
@@ -235,22 +191,11 @@ def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
                     f"{status} {src_title} → {dst_title}",
                     callback_data=f"mon_toggle_{src_id}",
                 ),
-                InlineKeyboardButton(
-                    "🗑",
-                    callback_data=f"mon_delete_{src_id}",
-                ),
+                InlineKeyboardButton("🗑", callback_data=f"mon_delete_{src_id}"),
             ])
 
-    buttons.append([
-        InlineKeyboardButton(
-            "➕ اضافه کردن مسیر جدید",
-            callback_data="mon_add",
-        ),
-    ])
-    buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="storage"),
-    ])
-
+    buttons.append([InlineKeyboardButton("➕ اضافه کردن مسیر جدید", callback_data="mon_add")])
+    buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data="storage")])
     return InlineKeyboardMarkup(buttons)
 
 

@@ -9,30 +9,45 @@
 """
 
 import os
+import re
 import psutil
 from telethon import events
 from plugins.base import BasePlugin
 from database import db
 
+_PROCESS = psutil.Process(os.getpid())
+_PROCESS.cpu_percent()  # prime interval baseline for non-blocking cpu_percent()
 
-# نام‌های فارسی قابلیت‌ها
 FEATURE_NAMES = {
     "dice": "🎲 تاس",
     "heart_animation": "❤️ قلب متحرک",
     "save_from_link": "🔗 ذخیره از لینک",
+    "forward_channel": "📨 فوروارد کانال",
     "sticker_convert": "🖼 تبدیل استیکر",
+    "panel": "⚙️ پنل",
     "banner": "📢 بنر",
     "timed_saver": "⏳ تایم‌دار",
     "anti_delete": "🗑 ضد حذف",
     "anti_edit": "✏️ ضد ویرایش",
     "auto_response": "💬 دشمن",
-    "channel_monitor": "📡 مانیتور",
-    "auto_download": "📥 دانلود خودکار",
-    "upload_url": "📤 آپلود از لینک",
 }
 
-# قابلیت‌هایی که همیشه روشنن
-ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert"}
+_MANUAL_ALIASES = {
+    "تاس": "dice",
+    "قلب": "heart_animation",
+    "ذخیره": "save_from_link",
+    "فوروارد": "forward_channel",
+    "استیکر": "sticker_convert",
+    "پنل": "panel",
+    "بنر": "banner",
+    "تایم‌دار": "timed_saver",
+    "تایمدار": "timed_saver",
+    "ضدحذف": "anti_delete",
+    "ضد حذف": "anti_delete",
+    "ضدویرایش": "anti_edit",
+    "ضد ویرایش": "anti_edit",
+    "دشمن": "auto_response",
+}
 
 
 class PanelPlugin(BasePlugin):
@@ -41,8 +56,17 @@ class PanelPlugin(BasePlugin):
     always_on = True
 
     async def start(self):
+        from core.plugin_manager import (
+            ALWAYS_ON_PLUGINS,
+            TOGGLEABLE_PLUGINS,
+            disable_plugin,
+            enable_plugin,
+        )
+        from core.client_manager import active_clients, get_client
 
-        # ── .پنل ──
+        always_on_keys = frozenset(ALWAYS_ON_PLUGINS)
+        toggleable_keys = frozenset(TOGGLEABLE_PLUGINS)
+
         async def panel_cmd(event):
             if not event.out:
                 return
@@ -50,16 +74,13 @@ class PanelPlugin(BasePlugin):
             features = await db.get_features(self.user_id)
             enabled = {f["feature_name"] for f in features if f["is_enabled"]}
 
-            text = "⚙️ **پنل مدیریت**\n\n"
-
-            text += "── همیشه فعال ──\n"
-            for key in ALWAYS_ON:
-                name = FEATURE_NAMES.get(key, key)
-                text += f"  ✅ {name}\n"
+            text = "⚙️ **پنل مدیریت**\n\n── همیشه فعال ──\n"
+            for key in always_on_keys:
+                text += f"  ✅ {FEATURE_NAMES.get(key, key)}\n"
 
             text += "\n── قابل تنظیم ──\n"
             for key, name in FEATURE_NAMES.items():
-                if key in ALWAYS_ON:
+                if key in always_on_keys:
                     continue
                 status = "✅" if key in enabled else "❌"
                 text += f"  {status} {name}\n"
@@ -71,7 +92,6 @@ class PanelPlugin(BasePlugin):
                 "  `.راهنما` — لیست کامل دستورات\n"
                 "  `.وضعیت` — وضعیت سرور\n"
             )
-
             await event.edit(text)
 
         self._add_handler(
@@ -79,7 +99,6 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.پنل$", outgoing=True),
         )
 
-        # ── .راهنما ──
         async def help_cmd(event):
             if not event.out:
                 return
@@ -101,8 +120,9 @@ class PanelPlugin(BasePlugin):
 ── قلب ──
 `.قلب` — قلب متحرک (ریپلای هم میشه)
 
-── ذخیره ──
+── ذخیره و فوروارد ──
 `.ذخیره لینک` — ذخیره پیام از لینک
+`.فوروارد لینک به لینک` — فوروارد کامل کانال
 `.استیکر` — تبدیل استیکر (ریپلای)
 
 ── دشمن ──
@@ -118,15 +138,8 @@ class PanelPlugin(BasePlugin):
 `.لیست بنر` — لیست بنرها
 `.پاکسازی بنر` — حذف بنرها
 
-── مانیتور ──
-`.مانیتور @src @dst` — ست مسیر
-`.مانیتور حذف @src` — حذف
-`.لیست مانیتور` — لیست
-
 ── ذخیره‌سازی ──
-مسیر ذخیره هر قابلیت از پنل ربات
-قابل تنظیم است."""
-
+مسیر ذخیره هر قابلیت از پنل ربات قابل تنظیم است."""
             await event.edit(text)
 
         self._add_handler(
@@ -134,7 +147,6 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.راهنما$", outgoing=True),
         )
 
-        # ── .روشن ──
         async def enable_cmd(event):
             if not event.out:
                 return
@@ -145,20 +157,21 @@ class PanelPlugin(BasePlugin):
             if not feat_key:
                 await event.edit(f"❌ قابلیت «{feat_name}» پیدا نشد.")
                 return
-
-            if feat_key in ALWAYS_ON:
+            if feat_key in always_on_keys:
                 await event.edit(f"✅ «{FEATURE_NAMES[feat_key]}» همیشه فعاله.")
+                return
+            if feat_key not in toggleable_keys:
+                await event.edit(f"❌ قابلیت «{feat_name}» در این نسخه فعال نیست.")
+                return
+
+            client = await get_client(self.user_id)
+            ok = await enable_plugin(self.user_id, feat_key, client) if client else True
+            if not ok:
+                await event.edit(f"❌ قابلیت «{feat_name}» در این نسخه فعال نیست.")
                 return
 
             await db.set_feature(self.user_id, feat_key, True)
-
-            # load plugin
-            from core.client_manager import get_client
-            from core.plugin_manager import enable_plugin
-            client = await get_client(self.user_id)
-            if client:
-                await enable_plugin(self.user_id, feat_key, client)
-
+            await db.audit_log(self.user_id, "feature_toggle", f"{feat_key} -> ON")
             await event.edit(f"✅ «{FEATURE_NAMES.get(feat_key, feat_key)}» روشن شد.")
 
         self._add_handler(
@@ -166,7 +179,6 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.روشن\s+(.+)$", outgoing=True),
         )
 
-        # ── .خاموش ──
         async def disable_cmd(event):
             if not event.out:
                 return
@@ -177,16 +189,16 @@ class PanelPlugin(BasePlugin):
             if not feat_key:
                 await event.edit(f"❌ قابلیت «{feat_name}» پیدا نشد.")
                 return
-
-            if feat_key in ALWAYS_ON:
+            if feat_key in always_on_keys:
                 await event.edit(f"❌ «{FEATURE_NAMES[feat_key]}» قابل خاموش شدن نیست.")
+                return
+            if feat_key not in toggleable_keys:
+                await event.edit(f"❌ قابلیت «{feat_name}» در این نسخه فعال نیست.")
                 return
 
             await db.set_feature(self.user_id, feat_key, False)
-
-            from core.plugin_manager import disable_plugin
             await disable_plugin(self.user_id, feat_key)
-
+            await db.audit_log(self.user_id, "feature_toggle", f"{feat_key} -> OFF")
             await event.edit(f"❌ «{FEATURE_NAMES.get(feat_key, feat_key)}» خاموش شد.")
 
         self._add_handler(
@@ -194,29 +206,27 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.خاموش\s+(.+)$", outgoing=True),
         )
 
-        # ── .وضعیت ──
         async def status_cmd(event):
             if not event.out:
                 return
 
-            process = psutil.Process(os.getpid())
-            ram = process.memory_info().rss / 1024 / 1024
-            cpu = process.cpu_percent()
-
-            from core.client_manager import active_clients
+            ram = _PROCESS.memory_info().rss / 1048576
+            cpu = _PROCESS.cpu_percent()
             n_clients = len(active_clients)
 
             features = await db.get_features(self.user_id)
-            enabled_count = sum(1 for f in features if f["is_enabled"])
+            enabled_count = sum(
+                1 for f in features
+                if f["is_enabled"] and f["feature_name"] in toggleable_keys
+            )
 
             text = (
                 f"📊 **وضعیت**\n\n"
                 f"👥 کلاینت‌های فعال: {n_clients}\n"
                 f"💾 RAM: {ram:.0f} MB\n"
                 f"⚡ CPU: {cpu:.1f}%\n"
-                f"🧩 قابلیت‌های روشن: {enabled_count + len(ALWAYS_ON)}\n"
+                f"🧩 قابلیت‌های روشن: {enabled_count + len(always_on_keys)}\n"
             )
-
             await event.edit(text)
 
         self._add_handler(
@@ -227,42 +237,19 @@ class PanelPlugin(BasePlugin):
         self.logger.info("loaded")
 
     def _resolve_feature(self, name: str) -> str | None:
-        """تبدیل نام فارسی/انگلیسی به کلید"""
-        name = name.strip().lower()
+        """تبدیل نام فارسی/انگلیسی به کلید بدون تطبیق‌های اشتباه"""
+        norm = name.strip().lower()
+        if norm in FEATURE_NAMES:
+            return norm
+        if norm in _MANUAL_ALIASES:
+            return _MANUAL_ALIASES[norm]
 
-        # چک مستقیم کلید
-        if name in FEATURE_NAMES:
-            return name
+        name_clean = re.sub(r"[^\w]", "", norm)
+        if not name_clean:
+            return None
 
-        # چک نام فارسی
         for key, fname in FEATURE_NAMES.items():
-            # حذف ایموجی و فاصله
-            clean = fname.replace(" ", "").lower()
-            # حذف ایموجی‌ها
-            import re
-            clean = re.sub(r'[^\w]', '', clean)
-            name_clean = re.sub(r'[^\w]', '', name)
-
-            if name_clean in clean or clean in name_clean:
+            clean = re.sub(r"[^\w]", "", fname.lower())
+            if name_clean == clean:
                 return key
-
-        # مپ دستی
-        manual = {
-            "تاس": "dice",
-            "قلب": "heart_animation",
-            "ذخیره": "save_from_link",
-            "استیکر": "sticker_convert",
-            "بنر": "banner",
-            "تایم‌دار": "timed_saver",
-            "تایمدار": "timed_saver",
-            "ضدحذف": "anti_delete",
-            "ضد حذف": "anti_delete",
-            "ضدویرایش": "anti_edit",
-            "ضد ویرایش": "anti_edit",
-            "دشمن": "auto_response",
-            "مانیتور": "channel_monitor",
-            "دانلود": "auto_download",
-            "آپلود": "upload_url",
-        }
-
-        return manual.get(name, None)
+        return None

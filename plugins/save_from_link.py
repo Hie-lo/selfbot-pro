@@ -5,7 +5,9 @@
 """
 
 import os
+import tempfile
 from telethon import events
+from telethon.errors import ChatForwardsRestrictedError
 from plugins.base import BasePlugin
 from core.security import validate_telegram_link
 from config import DOWNLOADS_DIR
@@ -31,16 +33,12 @@ class SaveFromLinkPlugin(BasePlugin):
                 return
 
             channel_ref, msg_id = result
-
-            # مقصد = همان چتی که کاربر دستور را زده
             dest_id = event.chat_id
-
             await event.delete()
 
             try:
                 if channel_ref.isdigit():
-                    real_id = int(f"-100{channel_ref}")
-                    entity = await self.client.get_entity(real_id)
+                    entity = await self.client.get_entity(int(f"-100{channel_ref}"))
                 else:
                     entity = await self.client.get_entity(channel_ref)
 
@@ -58,7 +56,6 @@ class SaveFromLinkPlugin(BasePlugin):
                 else:
                     await self.client.send_message(dest_id, caption)
 
-                # آلبوم
                 if msg.grouped_id:
                     around = list(range(max(1, msg_id - 10), msg_id + 11))
                     messages = await self.client.get_messages(entity, ids=around)
@@ -87,27 +84,27 @@ class SaveFromLinkPlugin(BasePlugin):
         """ارسال با دور زدن محدودیت کانال‌های محافظت شده"""
         try:
             await self.client.send_file(dest_id, msg.media, caption=caption)
+        except ChatForwardsRestrictedError:
+            await self._download_and_resend(dest_id, msg, caption)
         except Exception as e:
             err_msg = str(e).lower()
             if any(kw in err_msg for kw in ("protected", "forward", "restrict", "copy")):
-                self.logger.info(f"Protected chat, downloading msg_id={msg.id}")
-
-                temp_dir = os.path.join(DOWNLOADS_DIR, "temp")
-                os.makedirs(temp_dir, exist_ok=True)
-
-                file_path = await msg.download_media(file=temp_dir)
-                if file_path:
-                    try:
-                        await self.client.send_file(
-                            dest_id, file_path,
-                            caption=caption,
-                            force_document=False,
-                            supports_streaming=True,
-                        )
-                    finally:
-                        if os.path.exists(file_path):
-                            os.remove(file_path)
-                else:
-                    raise ValueError("دانلود ناموفق")
+                await self._download_and_resend(dest_id, msg, caption)
             else:
                 raise
+
+    async def _download_and_resend(self, dest_id, msg, caption=None):
+        self.logger.info(f"Protected chat, downloading msg_id={msg.id}")
+        base_temp = os.path.join(DOWNLOADS_DIR, "temp")
+        os.makedirs(base_temp, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=base_temp) as work_dir:
+            file_path = await msg.download_media(file=work_dir)
+            if not file_path:
+                raise ValueError("دانلود ناموفق")
+            await self.client.send_file(
+                dest_id,
+                file_path,
+                caption=caption,
+                force_document=False,
+                supports_streaming=True,
+            )
