@@ -337,8 +337,8 @@ class AiReplyPlugin(BasePlugin):
             name = self._extract_name(await event.get_chat())
             if name:
                 return name
-        except Exception:
-            pass
+        except Exception as e:
+            self.logger.debug(f"auto_response check skipped: {e}")
         return ""
 
     async def _repair_contact_names(self, limit: int = 25) -> None:
@@ -549,8 +549,8 @@ class AiReplyPlugin(BasePlugin):
                     chat_id, "این شخص در «لیست دشمن» است",
                     "برای اینکه AI جواب بدهد: <code>.دشمن حذف</code> (ریپلای روی پیامش)")
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            self.logger.debug(f"auto_response check skipped: {e}")
 
         # ── نگهبان حلقه: دو سلف‌بات که بی‌وقفه جواب هم را می‌دهند ──
         max_streak = int(self._cfg.get("max_streak", 25) or 0)
@@ -705,8 +705,8 @@ class AiReplyPlugin(BasePlugin):
                     if name and not name.lstrip("-").isdigit():
                         label = name
                         self._cfg.setdefault("_chat_labels", {})[str(chat_id)] = name
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.logger.debug(f"skip notice profile lookup failed: {e}")
             text = f"⏸ <b>در چت {self._esc(label or chat_id)} جواب ندادم</b>\nدلیل: {reason}"
             if detail:
                 text += f"\n{detail}"
@@ -1232,8 +1232,8 @@ class AiReplyPlugin(BasePlugin):
                 enemy_note = ("\n\n⚠️ این شخص در «لیست دشمن» است؛ تا وقتی آن‌جاست "
                               "AI جواب نمی‌دهد. برای آزاد کردن: ریپلای روی پیامش + "
                               "<code>.دشمن حذف</code>")
-        except Exception:
-            pass
+        except Exception as e:
+            self.logger.debug(f"auto_response check skipped: {e}")
         await self._reply_notify(
             f"✅ پاسخ هوشمند در این چت روشن شد.\n"
             f"👤 جایگاه فعلی: <b>{rel.get('label', 'آشنا')}</b> "
@@ -1343,8 +1343,8 @@ class AiReplyPlugin(BasePlugin):
                 lines.append("• 💬 این شخص در «لیست دشمن» است → AI جواب نمی‌دهد")
                 lines.append("   برای آزاد کردن: ریپلای روی پیامش + <code>.دشمن حذف</code>")
                 blocked.append("در لیست دشمن")
-        except Exception:
-            pass
+        except Exception as e:
+            self.logger.debug(f"auto_response check skipped: {e}")
         # ساعت سکوت
         now_local = self._local_now()
         lines.append(f"• 🕐 ساعت من: {now_local.strftime('%H:%M')} "

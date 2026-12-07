@@ -272,7 +272,7 @@ class RecentsGuard:
         if self._q is None:
             self._q = asyncio.Queue()
         if self._task is None or self._task.done():
-            self._task = asyncio.ensure_future(self._worker())
+            self._task = asyncio.create_task(self._worker())
 
     def submit(self, media=None, kind: str = "", row: dict = None) -> None:
         """یک مورد برای پاکسازی؛ media یا row (مرجع ذخیره‌شده) کافی است"""

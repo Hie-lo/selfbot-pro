@@ -1009,12 +1009,12 @@ async def cb_fwd_delete_confirm(update: Update, context: ContextTypes.DEFAULT_TY
     if active:
         try:
             await forwarder.stop_job(active.id)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"forwarder.stop_job({active.id}): {e}")
         try:
             await cache_forward.stop_job(active.id)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"cache_forward.stop_job({active.id}): {e}")
         # کمی صبر تا state به paused برود
         import asyncio
         await asyncio.sleep(0.5)
@@ -1082,7 +1082,7 @@ async def handle_fwd_search_input(update: Update, context: ContextTypes.DEFAULT_
     st["src_page"] = 0
     st["dst_page"] = 0
 
-    if not st.get("chat_id"):
+    if not st.get("chat_id") or not st.get("msg_id"):
         await context.bot.send_message(
             update.effective_chat.id, t("fwd_search_prompt")
         )
@@ -1096,7 +1096,7 @@ async def handle_fwd_search_input(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if not forwarder.filter_dialogs(
-        items, query=text, chats_only=st["chats_only"]
+        items, query=text, chats_only=st.get("chats_only", True)
     ):
         await context.bot.edit_message_text(
             chat_id=st["chat_id"],

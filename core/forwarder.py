@@ -1204,8 +1204,10 @@ async def _one_attributed(job: ForwardJob, client, source, dest, msg):
         await client.send_message(dest, header)
         try:
             await client.forward_messages(dest, [msg], from_peer=source)
-        except Exception:
-            pass
+        except FloodWaitError:
+            raise
+        except Exception as fwd_err:
+            logger.debug(f"Job {job.id} fallback forward msg {getattr(msg, 'id', '?')} skipped: {fwd_err}")
         job.sent += 1
         job.copied += 1
 
@@ -1251,8 +1253,8 @@ async def _one(job: ForwardJob, client, source, dest, msg, force_copy: bool = Fa
             return
         except FloodWaitError:
             raise                  # حلقه اصلی مدیریت می‌کند
-        except Exception:
-            pass
+        except Exception as fwd_err:
+            logger.debug(f"Job {job.id} direct forward fallback to copy: {fwd_err}")
 
     # کپی بدون نام منبع — روی کانال‌های محافظت‌شده هم کار می‌کند
     try:
@@ -1265,8 +1267,10 @@ async def _one(job: ForwardJob, client, source, dest, msg, force_copy: bool = Fa
                 job.sent += 1
                 job.copied += 1
                 return
-            except Exception:
-                pass
+            except FloodWaitError:
+                raise
+            except Exception as media_err:
+                logger.debug(f"Job {job.id} copy media msg {getattr(msg, 'id', '?')} failed: {media_err}")
 
         if msg.text:
             await client.send_message(dest, msg.text)
@@ -1276,9 +1280,8 @@ async def _one(job: ForwardJob, client, source, dest, msg, force_copy: bool = Fa
 
         job.skipped += 1
 
-    except FloodWaitError as e:
-        await asyncio.sleep(e.seconds + 1)
-        job.failed += 1
+    except FloodWaitError:
+        raise                      # حلقه اصلی صبر می‌کند و پیام را دوباره می‌فرستد
     except Exception as e:
         logger.warning(
             f"Job {job.id} msg {getattr(msg, 'id', '?')} failed: "

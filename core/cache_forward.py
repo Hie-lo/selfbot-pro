@@ -657,8 +657,8 @@ async def _row_from_message(job: CacheForwardJob, client, source, msg) -> dict:
             row["media_path"] = path
             try:
                 row["media_size"] = os.path.getsize(path)
-            except Exception:
-                pass
+            except OSError as sz_err:
+                logger.debug(f"getsize failed ({path}): {sz_err}")
     except FloodWaitError:
         raise
     except Exception as e:
@@ -792,8 +792,8 @@ async def _send(job: CacheForwardJob, client, dest):
                     await asyncio.shield(
                         db.mark_cache_sent(list(done_ids))
                     )
-                except Exception:
-                    pass
+                except Exception as mark_err:
+                    logger.warning(f"mark_cache_sent flush failed: {mark_err}")
         # پایان این دسته‌ی کش → آزادسازی دسته‌ی بعدی
         if not retry_pass and FORWARD_CACHE_PAUSE > 0 and not job.cancel_requested:
             await asyncio.sleep(min(FORWARD_CACHE_PAUSE, pacer.pause if pacer.pause else 0))

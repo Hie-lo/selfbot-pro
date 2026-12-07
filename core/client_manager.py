@@ -85,17 +85,11 @@ async def request_login_code(user_db_id: int, phone: str) -> str:
         result = await client.send_code_request(phone)
 
     except FloodWaitError as e:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
         raise ValueError(f"محدودیت تلگرام. {e.seconds} ثانیه صبر کنید.")
 
     except Exception as e:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
 
         logger.error(
             f"send_code failed user_db_id={user_db_id}: {type(e).__name__}: {e}"
