@@ -8,7 +8,12 @@
 import os
 from datetime import datetime, timezone
 from telethon import events
-from plugins.base import BasePlugin, resolve_display_name, resolve_storage_peer
+from plugins.base import (
+    BasePlugin,
+    resolve_display_name,
+    resolve_storage_peer,
+    send_with_peer_fallback,
+)
 from database import db
 from config import DOWNLOADS_DIR
 
@@ -128,12 +133,21 @@ class TimedSaverPlugin(BasePlugin):
                 caption += f"\n{text}"
 
             try:
-                if media_path and os.path.exists(media_path):
-                    await self.client.send_file(
-                        dest_peer, media_path, caption=caption, supports_streaming=True
-                    )
-                else:
-                    await self.client.send_message(dest_peer, caption)
+                async def _do_send(peer):
+                    if media_path and os.path.exists(media_path):
+                        return await self.client.send_file(
+                            peer, media_path, caption=caption, supports_streaming=True
+                        )
+                    return await self.client.send_message(peer, caption)
+
+                await send_with_peer_fallback(
+                    dest_peer,
+                    my_id,
+                    self.logger,
+                    _do_send,
+                    cache=self._storage_cache,
+                    feature_name="timed_saver",
+                )
             except Exception as e:
                 self.logger.error(f"Timed forward failed: {e}")
                 return

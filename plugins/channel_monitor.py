@@ -7,7 +7,7 @@
 """
 
 from telethon import events, types, utils
-from plugins.base import BasePlugin
+from plugins.base import BasePlugin, resolve_entity_safe
 from core.media import send_media_clean
 from database import db
 
@@ -65,6 +65,7 @@ class ChannelMonitorPlugin(BasePlugin):
 
             route = self._routes[source_id]
             dest_id = route["dest_id"]
+            dest_peer = await resolve_entity_safe(self.client, dest_id, self.logger) or dest_id
 
             self.logger.info(f"Monitor hit: {source_id} -> {dest_id}")
 
@@ -72,13 +73,13 @@ class ChannelMonitorPlugin(BasePlugin):
                 if event.message.media:
                     await send_media_clean(
                         self.client,
-                        dest_id,
+                        dest_peer,
                         event.message.media,
                         caption=event.message.text or "",
                     )
                 else:
                     await self.client.send_message(
-                        dest_id,
+                        dest_peer,
                         event.message.text or "",
                     )
                 self.logger.info("✅ Forwarded OK")
@@ -141,8 +142,10 @@ class ChannelMonitorPlugin(BasePlugin):
         self.logger.info(f"Adding monitor: src={src_ref}, dst={dst_ref}")
 
         try:
-            src_entity = await self.client.get_entity(src_ref)
-            dst_entity = await self.client.get_entity(dst_ref)
+            src_entity = await resolve_entity_safe(self.client, src_ref, self.logger)
+            dst_entity = await resolve_entity_safe(self.client, dst_ref, self.logger)
+            if not src_entity or not dst_entity:
+                raise ValueError("Channel not found")
 
             src_id = utils.get_peer_id(src_entity)
             dst_id = utils.get_peer_id(dst_entity)
@@ -199,10 +202,11 @@ class ChannelMonitorPlugin(BasePlugin):
             return
 
         try:
-            src_entity = await self.client.get_entity(src_ref)
+            src_entity = await resolve_entity_safe(self.client, src_ref, self.logger)
+            if not src_entity:
+                raise ValueError("Channel not found")
             src_id = utils.get_peer_id(src_entity)
             norm_src_id = self._normalize_channel_id(src_id)
-            
             await db.delete_channel_route(self.user_id, src_id)
             self._routes.pop(norm_src_id, None)
             

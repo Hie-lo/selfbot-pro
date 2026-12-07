@@ -391,6 +391,14 @@ async def cb_storage_target_saved(update: Update, context: ContextTypes.DEFAULT_
         return
     user = await get_or_create_user(update)
     me_id = update.effective_user.id
+    client = await client_manager.get_client(user["id"])
+    if client:
+        try:
+            sb_me = await client.get_me()
+            if sb_me and getattr(sb_me, "id", None):
+                me_id = sb_me.id
+        except Exception:
+            pass
     await db.set_storage_target(user["id"], feature_name, "saved", me_id, "Saved Messages")
     from core.plugin_manager import get_active_plugins
     for p in get_active_plugins(user["id"]).values():
@@ -607,7 +615,11 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
 
     try:
         from telethon import utils
-        entity = await client.get_entity(text)
+        from plugins.base import resolve_entity_safe
+        ref = int(text) if is_numeric else text
+        entity = await resolve_entity_safe(client, ref, logger)
+        if not entity:
+            raise ValueError("Entity not found or incomplete")
         target_id = utils.get_peer_id(entity)
 
         if hasattr(entity, "title") and entity.title:
@@ -642,6 +654,10 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
             user["id"], feature_name, "custom",
             target_id, target_title,
         )
+        from core.plugin_manager import get_active_plugins
+        for p in get_active_plugins(user["id"]).values():
+            if hasattr(p, "invalidate_storage_cache"):
+                p.invalidate_storage_cache(feature_name)
         await db.audit_log(
             user["id"], "storage_set",
             f"{feature_name} -> {target_title} ({target_id})",

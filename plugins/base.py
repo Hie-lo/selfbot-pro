@@ -51,6 +51,68 @@ def resolve_display_name(entity, fallback: str = "") -> str:
     return full or fallback
 
 
+def _is_peer_error(exc: Exception) -> bool:
+    """تشخیص خطاهای مربوط به Peer نامعتبر یا غیرقابل‌دسترسی در Telethon/Telegram."""
+    name = type(exc).__name__
+    if name in (
+        "PeerIdInvalidError",
+        "ChannelInvalidError",
+        "ChannelPrivateError",
+        "ChatWriteForbiddenError",
+        "UserIsBlockedError",
+        "InputUserDeactivatedError",
+    ):
+        return True
+    msg = str(exc).lower()
+    return (
+        "invalid peer" in msg
+        or "input entity" in msg
+        or "peer_id_invalid" in msg
+    )
+
+
+async def resolve_entity_safe(client, ref, logger: logging.Logger | None = None):
+    """
+    تبدیل امن شناسه/یوزرنیم به Entity واقعی.
+    - پس از ری‌استارت با StringSession کش دیالوگ‌ها خالی است؛ در صورت خطا یا min=True یک بار get_dialogs می‌زند.
+    - آیدی مثبت کاربر/ربات را ابتدا مستقیم بررسی می‌کند و فقط پس از خطا fallback به -100 می‌زند.
+    """
+    if isinstance(ref, str) and ref.lstrip("-").isdigit():
+        ref = int(ref)
+
+    async def _try_get(target):
+        try:
+            ent = await client.get_entity(target)
+            if getattr(ent, "min", False):
+                return None
+            return ent
+        except Exception:
+            return None
+
+    ent = await _try_get(ref)
+    if ent is not None:
+        return ent
+
+    # اگر کش خالی است (StringSession)، دیالوگ‌ها را گرم کن و دوباره تلاش کن
+    if hasattr(client, "get_dialogs"):
+        try:
+            await client.get_dialogs(limit=200)
+        except Exception as e:
+            if logger:
+                logger.debug(f"Warm dialogs failed: {e}")
+
+        ent = await _try_get(ref)
+        if ent is not None:
+            return ent
+
+    if isinstance(ref, int) and 0 < ref < 10_000_000_000:
+        ent = await _try_get(int(f"-100{ref}"))
+        if ent is not None:
+            return ent
+
+    return None
+
+
 async def resolve_storage_peer(
     client,
     user_id: int,
@@ -62,8 +124,7 @@ async def resolve_storage_peer(
     ttl: float = 300.0,
 ):
     """
-    یافتن مقصد ذخیره‌سازی بدون تبدیل اشتباه آیدی مثبت کاربر/ربات به -100...
-    ابتدا dest_id مستقیماً resolve می‌شود و فقط در صورت خطا برای کانال‌های قدیمی fallback می‌زند.
+    یافتن مقصد ذخیره‌سازی معتبر با پشتیبانی از حالت saved و fallback امن به Saved Messages.
     """
     from database import db
 
@@ -74,32 +135,69 @@ async def resolve_storage_peer(
             return cached_peer
 
     target = await db.get_storage_target(user_id, feature_name)
-    dest_id = my_id
-    if target and target.get("target_id"):
-        dest_id = target["target_id"]
+    default_peer = my_id if my_id is not None else "me"
 
-    if dest_id == my_id:
+    if (
+        not target
+        or target.get("target_type") == "saved"
+        or not target.get("target_id")
+        or target.get("target_id") == my_id
+    ):
         if cache is not None:
-            cache[feature_name] = (dest_id, my_id, now)
-        return my_id
+            cache[feature_name] = (my_id, default_peer, now)
+        return default_peer
 
-    peer = dest_id
-    try:
-        peer = await client.get_entity(dest_id)
-    except Exception:
-        # تنها در صورت شکست مستقیم روی آیدی‌های مثبت، فرمت کانال قدیمی (-100) را امتحان کن
-        if isinstance(dest_id, int) and 0 < dest_id < 10_000_000_000:
-            try:
-                peer = await client.get_entity(int(f"-100{dest_id}"))
-            except Exception as e:
-                logger.warning(f"Failed to resolve dest {dest_id}: {e}")
-                peer = dest_id
-        else:
-            peer = dest_id
+    dest_id = target["target_id"]
+    peer = await resolve_entity_safe(client, dest_id, logger)
+    if peer is None:
+        logger.warning(
+            f"Unresolvable storage peer {dest_id} for {feature_name}; falling back to Saved Messages"
+        )
+        # مقصد خراب را موقت کش نکن تا با اصلاح بعدی سریع عمل کند، ولی همین لحظه امن بفرست
+        return default_peer
 
     if cache is not None:
         cache[feature_name] = (dest_id, peer, now)
     return peer
+
+
+async def send_with_peer_fallback(
+    dest_peer,
+    my_id: int | None,
+    logger: logging.Logger,
+    send_fn,
+    *,
+    cache: dict | None = None,
+    feature_name: str | None = None,
+):
+    """
+    اجرای ارسال روی dest_peer و در صورت خطای Peer نامعتبر/مسدود، fallback خودکار به Saved Messages («me»).
+    """
+    try:
+        return await send_fn(dest_peer)
+    except Exception as e:
+        if not _is_peer_error(e):
+            raise
+
+        if cache is not None and feature_name:
+            cache.pop(feature_name, None)
+
+        fallback = my_id if (my_id is not None and dest_peer not in (my_id, "me")) else "me"
+        if dest_peer == "me":
+            raise
+
+        logger.warning(
+            f"Peer error ({type(e).__name__}) on {dest_peer!r}; retrying on {fallback!r}"
+        )
+        try:
+            return await send_fn(fallback)
+        except Exception as e2:
+            if fallback != "me" and _is_peer_error(e2):
+                logger.warning(
+                    f"Peer fallback {fallback!r} also failed ({type(e2).__name__}); retrying on 'me'"
+                )
+                return await send_fn("me")
+            raise
 
 
 class BasePlugin:

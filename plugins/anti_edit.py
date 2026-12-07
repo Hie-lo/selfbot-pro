@@ -10,6 +10,7 @@ from plugins.base import (
     LRUMessageCache,
     resolve_display_name,
     resolve_storage_peer,
+    send_with_peer_fallback,
 )
 
 
@@ -126,7 +127,14 @@ class AntiEditPlugin(BasePlugin):
             )
 
             try:
-                await self.client.send_message(dest_peer, text)
+                await send_with_peer_fallback(
+                    dest_peer,
+                    self._my_id,
+                    self.logger,
+                    lambda peer: self.client.send_message(peer, text),
+                    cache=self._storage_cache,
+                    feature_name="anti_edit",
+                )
                 self.logger.info(f"✅ Edited msg saved | {sender_name} | {chat_name}")
             except Exception as e:
                 self.logger.error(f"❌ Send edit failed: {type(e).__name__}: {e}")

@@ -12,6 +12,7 @@ from plugins.base import (
     LRUMessageCache,
     resolve_display_name,
     resolve_storage_peer,
+    send_with_peer_fallback,
 )
 from core import runtime
 from core.media import media_kind, send_media_clean, unsave_by_reference
@@ -290,7 +291,14 @@ class AntiDeletePlugin(BasePlugin):
                 from core.forwarder import clip as _clip, CAPTION_LIMIT
 
                 body = _clip(f"{header}\n\n📝 متن:\n{text}", CAPTION_LIMIT) if text else header
-                await send_media_clean(self.client, dest_peer, media, caption=body)
+                await send_with_peer_fallback(
+                    dest_peer,
+                    self._my_id,
+                    self.logger,
+                    lambda peer: send_media_clean(self.client, peer, media, caption=body),
+                    cache=self._storage_cache,
+                    feature_name="anti_delete",
+                )
                 orig_kind = cached.get("orig_kind") or ""
                 doc_ref = cached.get("doc_ref")
                 if orig_kind and doc_ref and CLEAN_RECENTS_MODE != "off":
@@ -299,7 +307,14 @@ class AntiDeletePlugin(BasePlugin):
                 from core.forwarder import clip as _clip, TEXT_LIMIT
 
                 body = _clip(f"{header}\n\n📝 متن:\n{text}", TEXT_LIMIT) if text else header
-                await self.client.send_message(dest_peer, body)
+                await send_with_peer_fallback(
+                    dest_peer,
+                    self._my_id,
+                    self.logger,
+                    lambda peer: self.client.send_message(peer, body),
+                    cache=self._storage_cache,
+                    feature_name="anti_delete",
+                )
             self.logger.info(f"✅ Deleted msg saved | {sender} | {chat_name} | id={msg_id}")
         except Exception as e:
             self.logger.error(f"❌ Send failed: {type(e).__name__}: {e}", exc_info=True)

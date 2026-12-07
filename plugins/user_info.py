@@ -1047,18 +1047,16 @@ class UserInfoPlugin(BasePlugin):
         """چتی که گزارش‌های ضدحذف در آن ذخیره می‌شوند (پیش‌فرض: پیام‌های ذخیره‌شده)"""
         try:
             from database import db
+            from plugins.base import resolve_entity_safe
             tgt = await db.get_storage_target(self.user_id, "anti_delete")
-            tid = (tgt or {}).get("target_id")
+            if not tgt or tgt.get("target_type") == "saved":
+                return "me"
+            tid = tgt.get("target_id")
         except Exception:                          # noqa: BLE001
             tid = None
         if not tid or tid == self._me_id:
             return "me"
-        for cand in (tid, int(f"-100{tid}") if isinstance(tid, int) and tid > 0 else tid):
-            try:
-                return await self.client.get_entity(cand)
-            except Exception:                      # noqa: BLE001
-                continue
-        return "me"
+        return await resolve_entity_safe(self.client, tid, self.logger) or "me"
 
     @classmethod
     def parse_report(cls, text: str) -> dict | None:
