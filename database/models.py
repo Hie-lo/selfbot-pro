@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
-    DateTime,
     ForeignKey,
     Index,
     Integer,
@@ -20,7 +19,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     desc,
-    text,
+    text as sa_text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -331,7 +330,7 @@ class SubscriptionRequest(Base):
             "uniq_subreq_pending",
             "user_id",
             unique=True,
-            sqlite_where=text("status = 'pending'"),
+            sqlite_where=sa_text("status = 'pending'"),
         ),
     )
 
@@ -383,7 +382,7 @@ class ForwardJob(Base):
             "uniq_fwj_running",
             "user_id",
             unique=True,
-            sqlite_where=text("status IN ('running', 'paused')"),
+            sqlite_where=sa_text("status IN ('running', 'paused')"),
         ),
     )
 
@@ -419,7 +418,7 @@ class ForwardCache(Base):
             "idx_fwc_pending",
             "job_id",
             "src_msg_id",
-            sqlite_where=text("sent_at IS NULL"),
+            sqlite_where=sa_text("sent_at IS NULL"),
         ),
     )
 
@@ -504,7 +503,7 @@ class AiMemory(Base):
             "idx_ai_mem_pinned",
             "user_id",
             "target_id",
-            sqlite_where=text("pinned = 1"),
+            sqlite_where=sa_text("pinned = 1"),
         ),
         Index(
             "uniq_ai_msg",
@@ -512,6 +511,6 @@ class AiMemory(Base):
             "target_id",
             "msg_id",
             unique=True,
-            sqlite_where=text("kind = 'msg' AND msg_id IS NOT NULL"),
+            sqlite_where=sa_text("kind = 'msg' AND msg_id IS NOT NULL"),
         ),
     )
