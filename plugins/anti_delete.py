@@ -339,16 +339,16 @@ class AntiDeletePlugin(BasePlugin):
                         d = d.replace(tzinfo=timezone.utc)
                     if (datetime.now(timezone.utc) - d).total_seconds() > CARD_MAX_AGE:
                         return
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.logger.debug(f"Date age calc skipped: {e}")
 
             try:
                 rows = {f["feature_name"]: f for f in await db.get_features(self.user_id)}
                 cfg = dict((rows.get("anti_delete") or {}).get("config_json") or {})
                 if cfg.get("quick_buttons", True) is False:
                     return
-            except Exception:
-                pass
+            except Exception as e:
+                self.logger.debug(f"Read anti_delete quick_buttons config failed: {e}")
 
             try:
                 await db.remember_user(
@@ -386,8 +386,8 @@ class AntiDeletePlugin(BasePlugin):
                     plugin = get_active_plugins(self.user_id).get("user_info")
                     if plugin is not None:
                         name = await plugin.display_name(uid)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.logger.debug(f"Display name lookup failed ({uid}): {e}")
             if not name:
                 name = str(uid)
 

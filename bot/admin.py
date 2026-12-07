@@ -172,6 +172,9 @@ async def cb_admin_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user = await db.get_user(req["telegram_id"])
+    if not user:
+        await query.answer("❌ کاربر پیدا نشد", show_alert=True)
+        return
     expires = await _grant_subscription(user, req["days"])
 
     await db.audit_log(

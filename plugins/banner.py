@@ -141,12 +141,15 @@ class BannerPlugin(BasePlugin):
                 except Exception as e:
                     self.logger.error(f"Banner send error: {e}")
         except asyncio.CancelledError:
-            pass
+            raise
         finally:
             self._tasks.pop(task_key, None)
 
     async def stop(self):
-        for task in self._tasks.values():
+        tasks = list(self._tasks.values())
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         await super().stop()

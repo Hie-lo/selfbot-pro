@@ -162,8 +162,8 @@ async def _teardown(user_db_id: int) -> None:
     try:
         from core.forwarder import clear_cache
         clear_cache(user_db_id)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"clear_cache user={user_db_id}: {e}")
 
 
 async def suspend_user(user_db_id: int, reason: str, notify: bool = True) -> bool:

@@ -464,8 +464,8 @@ class AutoResponsePlugin(BasePlugin):
             try:
                 entity = await self.client.get_entity(arg)
                 target_id = entity.id
-            except Exception:
-                pass
+            except Exception as e:
+                self.logger.debug(f"Enemy remove resolve failed ({arg}): {e}")
 
         if target_id and target_id in self._enemies:
             name = self._enemies.pop(target_id, {}).get("name", str(target_id))
@@ -537,8 +537,11 @@ class AutoResponsePlugin(BasePlugin):
             self.logger.info(f"loaded {len(self._enemies)} enemies")
 
     async def stop(self):
-        for task in self._spam_tasks.values():
+        tasks = list(self._spam_tasks.values())
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._spam_tasks.clear()
         self._spam_bags.clear()
         self._reply_bags.clear()

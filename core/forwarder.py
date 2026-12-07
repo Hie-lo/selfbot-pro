@@ -595,9 +595,26 @@ async def wait_job(job: ForwardJob) -> ForwardJob:
     if job.task:
         try:
             await job.task
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"wait_job({job.id}): {e}")
     return job
+
+
+async def shutdown_jobs(timeout: float = 8.0) -> None:
+    """توقف و انتظار اتمام تمیز همه جاب‌های فعال هنگام خاموشی."""
+    tasks = []
+    for job in list(_active_jobs.values()):
+        job.cancel_requested = True
+        if job.task and not job.task.done():
+            job.task.cancel()
+            tasks.append(job.task)
+    if tasks:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), timeout=timeout
+            )
+        except Exception as e:
+            logger.debug(f"forwarder shutdown_jobs timeout: {e}")
 
 
 async def start_job(
@@ -677,8 +694,8 @@ async def _flood_sleep(job: ForwardJob, seconds: int):
     """خواب FloodWait + عقب‌نشینی خودکار سرعت"""
     try:
         job.pacer.flood(seconds)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"pacer.flood skipped: {e}")
     """
     خواب FloodWait — قابل توقف و همراه با نمایش شمارش معکوس.
     هیچ‌وقت job را به‌خاطر محدودیت تلگرام رها نمی‌کنیم.
@@ -827,7 +844,7 @@ async def _run(job: ForwardJob, client, source, dest, on_progress):
         # صف پاکسازی Recents را خالی کن
         if job.guard is not None:
             try:
-                await job.guard.close()
+                await job.guard.close(wait=(job.state != "paused"))
             except Exception as e:
                 logger.debug(f"recents guard close failed: {e}")
 
@@ -1381,7 +1398,7 @@ async def free_job_cache(job_id: int) -> None:
         return
     try:
         from core import cache_forward
-        cache_forward._delete_files(files, job_id)
+        await asyncio.to_thread(cache_forward._delete_files, files, job_id)
     except Exception as e:
         logger.debug(f"delete cache files of job {job_id} skipped: {e}")
 

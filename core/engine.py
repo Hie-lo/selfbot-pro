@@ -95,6 +95,12 @@ async def shutdown():
     """خاموش کردن تمیز"""
     logger.info("Shutting down...")
     await access.stop_watchdog()
+    try:
+        from core import forwarder, cache_forward
+        await forwarder.shutdown_jobs()
+        await cache_forward.shutdown_jobs()
+    except Exception as e:
+        logger.warning(f"Shutdown forward jobs warning: {e}")
     await unload_all()
     await disconnect_all()
     await db.close_db()

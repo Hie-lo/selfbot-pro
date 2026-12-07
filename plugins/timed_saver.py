@@ -99,23 +99,23 @@ class TimedSaverPlugin(BasePlugin):
                 if media_path and os.path.exists(media_path):
                     try:
                         os.remove(media_path)
-                    except Exception:
-                        pass
+                    except OSError as rm_err:
+                        self.logger.debug(f"Timed cleanup failed ({media_path}): {rm_err}")
                 try:
                     await self.client.send_message(
                         my_id,
                         f"⚠️ ذخیره پیام تایم‌دار ناموفق بود:\n{str(e)[:150]}",
                     )
-                except Exception:
-                    pass
+                except Exception as notify_err:
+                    self.logger.debug(f"Timed error notice failed: {notify_err}")
                 return
 
             if not inserted:
                 if media_path and os.path.exists(media_path):
                     try:
                         os.remove(media_path)
-                    except Exception:
-                        pass
+                    except OSError as rm_err:
+                        self.logger.debug(f"Timed dup cleanup failed ({media_path}): {rm_err}")
                 self.logger.info(f"Duplicate timed msg skipped: chat={chat_id} msg={msg_id}")
                 return
 

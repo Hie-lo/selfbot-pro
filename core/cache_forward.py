@@ -273,9 +273,26 @@ async def wait_job(job: CacheForwardJob) -> CacheForwardJob:
     if job.task:
         try:
             await job.task
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"wait_job({job.id}): {e}")
     return job
+
+
+async def shutdown_jobs(timeout: float = 8.0) -> None:
+    """توقف و انتظار اتمام تمیز همه جاب‌های کش هنگام خاموشی."""
+    tasks = []
+    for job in list(_active_jobs.values()):
+        job.cancel_requested = True
+        if job.task and not job.task.done():
+            job.task.cancel()
+            tasks.append(job.task)
+    if tasks:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), timeout=timeout
+            )
+        except Exception as e:
+            logger.debug(f"cache_forward shutdown_jobs timeout: {e}")
 
 
 _jobs: dict[int, CacheForwardJob] = {}
@@ -423,7 +440,7 @@ async def _run(job: CacheForwardJob, client, source, dest, on_progress):
         # صف پاکسازی Recents را خالی کن (پاکسازی پس‌زمینه بود)
         if getattr(job, "guard", None) is not None:
             try:
-                await job.guard.close()
+                await job.guard.close(wait=(job.state != "paused"))
             except Exception as e:
                 logger.debug(f"recents guard close failed: {e}")
 
@@ -446,11 +463,11 @@ async def _run(job: CacheForwardJob, client, source, dest, on_progress):
             except Exception as e:
                 logger.warning(f"Cache job {job.id} final save failed: {e}")
 
-            # کش دیگر لازم نیست → آزادسازی فضا
+            # کش دیگر لازم نیست → آزادسازی فضا بدون مسدود کردن event loop
             if job.state == "done":
                 try:
                     files = await db.clear_job_cache(job.db_id)
-                    _delete_files(files, job.db_id)
+                    await asyncio.to_thread(_delete_files, files, job.db_id)
                     logger.info(f"Cache job {job.id} cache cleared")
                 except Exception as e:
                     logger.warning(f"cache cleanup failed: {e}")

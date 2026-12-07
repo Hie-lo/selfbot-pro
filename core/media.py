@@ -21,6 +21,7 @@ force_document واقعاً کار می‌کند.
 
 import asyncio
 import logging
+import time
 
 from telethon import utils
 from telethon.errors import FloodWaitError, RPCError
@@ -288,30 +289,33 @@ class RecentsGuard:
 
     # ── کارگر ──
     async def _worker(self) -> None:
-        while True:
-            item = await self._q.get()
-            if item is None:
-                self._q.task_done()
-                return
-            group = [item]
-            while len(group) < self.GROUP:
-                try:
-                    nxt = self._q.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if nxt is None:
+        try:
+            while True:
+                item = await self._q.get()
+                if item is None:
                     self._q.task_done()
-                    self._closed = True
-                    break
-                group.append(nxt)
+                    return
+                group = [item]
+                while len(group) < self.GROUP:
+                    try:
+                        nxt = self._q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if nxt is None:
+                        self._q.task_done()
+                        self._closed = True
+                        break
+                    group.append(nxt)
 
-            # مهلت ثبت سمت سرور (یک‌بار برای کل گروه)
-            await asyncio.sleep(self.FIRST_DELAY)
+                # مهلت ثبت سمت سرور (یک‌بار برای کل گروه)
+                await asyncio.sleep(self.FIRST_DELAY)
 
-            await asyncio.gather(*[self._clean(*it) for it in group],
-                                 return_exceptions=True)
-            for _ in group:
-                self._q.task_done()
+                await asyncio.gather(*[self._clean(*it) for it in group],
+                                     return_exceptions=True)
+                for _ in group:
+                    self._q.task_done()
+        except asyncio.CancelledError:
+            return
 
     def _pending(self) -> int:
         if self._q is None:
@@ -375,9 +379,9 @@ class RecentsGuard:
         """صبر تا خالی شدن صف پاکسازی (با سقف زمانی)"""
         if self._q is None:
             return True
-        deadline = asyncio.get_event_loop().time() + timeout
+        deadline = time.monotonic() + timeout
         while self._pending() > 0 or (self.cleaned + self.failed) < self.queued:
-            if asyncio.get_event_loop().time() > deadline:
+            if time.monotonic() > deadline:
                 logger.warning(
                     f"recents guard: {self._pending()} مورد در صف، {self.queued - self.cleaned - self.failed} در پردازش (مهلت تمام شد)"
                 )
@@ -385,16 +389,18 @@ class RecentsGuard:
             await asyncio.sleep(0.2)
         return True
 
-    async def close(self) -> None:
+    async def close(self, wait: bool = True) -> None:
         if self._q is None:
             return
-        await self.flush()
+        if wait:
+            await self.flush()
         self._q.put_nowait(None)
         if self._task is not None:
             try:
-                await asyncio.wait_for(self._task, timeout=self.CLOSE_TIMEOUT)
+                await asyncio.wait_for(self._task, timeout=self.CLOSE_TIMEOUT if wait else 1.0)
             except Exception:
                 self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
 
     def stats_text(self) -> str:
         if not self.queued:

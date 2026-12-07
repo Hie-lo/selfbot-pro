@@ -22,6 +22,12 @@ from core import runtime
 from database import db
 from plugins.base import BasePlugin
 
+try:
+    _PROC = psutil.Process(os.getpid())
+    _PROC.cpu_percent()
+except Exception:
+    _PROC = None
+
 # نام‌های فارسی قابلیت‌ها
 FEATURE_NAMES = {
     "dice": "🎲 تاس",
@@ -336,7 +342,7 @@ class PanelPlugin(BasePlugin):
             if not event.out:
                 return
 
-            process = psutil.Process(os.getpid())
+            process = _PROC or psutil.Process(os.getpid())
             ram = process.memory_info().rss / 1024 / 1024
             cpu = process.cpu_percent()
 

@@ -24,7 +24,7 @@ def code_version() -> str:
         out = subprocess.run(
             ["git", "-C", _ROOT, "log", "-1", "--format=%h (%cd)",
              "--date=format:%Y-%m-%d %H:%M"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=2,
         )
         _cache = (out.stdout or "").strip() or "unknown"
     except Exception as e:

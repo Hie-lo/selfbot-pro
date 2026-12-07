@@ -260,8 +260,11 @@ class AiReplyPlugin(BasePlugin):
 
     async def stop(self):
         """خاموش‌کردن پلاگین: هیچ تسک پس‌زمینه‌ای نباید زنده بماند"""
-        for task in list(self._tasks):
+        tasks = list(self._tasks)
+        for task in tasks:
             task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._paused.clear()
         self._busy.clear()

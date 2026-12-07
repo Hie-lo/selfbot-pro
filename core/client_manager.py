@@ -4,6 +4,7 @@
 - session به صورت رمزنگاری شده در DB ذخیره می‌شود
 """
 
+import asyncio
 import logging
 import time
 from telethon import TelegramClient
@@ -243,32 +244,34 @@ async def reconnect_client(
 
     except SESSION_DEAD_ERRORS as e:
         logger.warning(f"Session dead user_db_id={user_db_id}: {type(e).__name__}")
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
         return None
 
     except Exception as e:
         logger.error(f"Reconnect failed user_db_id={user_db_id}: {e}")
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
         raise
 
 
 # ═══════ Disconnect ═══════
 
 
+async def _safe_disconnect(client: TelegramClient | None, timeout: float = 5.0) -> None:
+    """قطع ایمن کلاینت با مهلت زمانی (در برابر سوکت نیمه‌باز یا کلاینت از قبل بسته‌شده)."""
+    if client is None:
+        return
+    try:
+        if client.is_connected():
+            await asyncio.wait_for(client.disconnect(), timeout=timeout)
+    except Exception as e:
+        logger.debug(f"Safe disconnect ignored ({type(e).__name__}): {e}")
+
+
 async def disconnect_client(user_db_id: int):
     """قطع یک کلاینت فعال"""
     client = active_clients.pop(user_db_id, None)
     if client:
-        try:
-            await client.disconnect()
-        except Exception as e:
-            logger.error(f"Disconnect error: {e}")
+        await _safe_disconnect(client)
         logger.info(f"Disconnected user_db_id={user_db_id}")
 
 
@@ -343,10 +346,7 @@ async def logout_session(user_db_id: int, session_string: str | None = None) -> 
     except Exception as e:
         logger.warning(f"log_out failed user_db_id={user_db_id}: {type(e).__name__}: {e}")
     finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(client)
 
     logger.info(
         f"Logout user_db_id={user_db_id} ok={ok}{' (temp client)' if temp else ''}"
@@ -378,10 +378,7 @@ async def cleanup_pending(user_db_id: int):
     """پاکسازی login ناتمام"""
     info = _pending.pop(user_db_id, None)
     if info and info.get("client"):
-        try:
-            await info["client"].disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(info["client"])
         logger.info(f"Pending cleaned for user_db_id={user_db_id}")
 
 

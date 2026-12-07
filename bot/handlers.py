@@ -728,8 +728,8 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     try:
         await update.message.delete()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"ban_gate notice skipped: {e}")
 
     phone = validate_phone(raw_phone)
     if not phone:
@@ -973,8 +973,8 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         await update.message.delete()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"ban_gate notice skipped: {e}")
 
     password = validate_2fa_password(raw_password)
     if not password:
@@ -1032,16 +1032,16 @@ async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE):
         from core.plugin_manager import unload_all_for_user
         try:
             await unload_all_for_user(user["id"])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"Rollback unload plugins failed: {e}")
         try:
             await client_manager.disconnect_client(user["id"])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"Rollback disconnect failed: {e}")
         try:
             await db.delete_session(user["id"])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"Rollback delete_session failed: {e}")
         context.user_data.clear()
         raise
 
@@ -1114,8 +1114,8 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # پاکسازی pending login
     try:
         await client_manager.cleanup_pending(user["id"])
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"ban_gate notice skipped: {e}")
 
     # پاکسازی همه stateها
     context.user_data.clear()
@@ -1530,8 +1530,8 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update.effective_chat.type == "private" and \
                 check_rate_limit(tg_user.id, "ban_notice", 1, 3600):
             await update.effective_message.reply_text("⛔ حساب شما مسدود است.")
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"ban_gate notice skipped: {e}")
     raise ApplicationHandlerStop
 
 

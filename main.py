@@ -58,6 +58,9 @@ async def post_init(app: Application):
     # خلاصه‌ی وضعیت — یک خط، برای این‌که در journalctl سریع بشود فهمید
     # همه‌چیز سالم بالا آمده یا نه.
     try:
+        import asyncio as _asyncio
+        from core.version import code_version
+        await _asyncio.to_thread(code_version)
         from core.plugin_manager import ALWAYS_ON_PLUGINS, TOGGLEABLE_PLUGINS
         from core import ai_providers
         n_providers = len(ai_providers.load_providers())
@@ -86,8 +89,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
                 chat_id=update.effective_chat.id,
                 text="❌ خطای غیرمنتظره‌ای رخ داد. لطفاً دوباره تلاش کنید.",
             )
-        except Exception:
-            pass
+        except Exception as send_err:
+            logger.debug(f"Failed to send error notice to chat: {send_err}")
 
 
 def main():
