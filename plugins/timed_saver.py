@@ -14,6 +14,7 @@ from plugins.base import (
     resolve_storage_peer,
     send_with_peer_fallback,
 )
+from core.media import fast_download_media, fast_send_file
 from database import db
 from config import DOWNLOADS_DIR
 
@@ -71,7 +72,7 @@ class TimedSaverPlugin(BasePlugin):
             media_path = None
             try:
                 ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-                fp = await event.message.download_media(file=folder)
+                fp = await fast_download_media(self.client, event.message, folder)
                 if fp:
                     ext = os.path.splitext(fp)[1]
                     new_path = os.path.join(folder, f"{ts}_{msg_id}{ext}")
@@ -135,8 +136,12 @@ class TimedSaverPlugin(BasePlugin):
             try:
                 async def _do_send(peer):
                     if media_path and os.path.exists(media_path):
-                        return await self.client.send_file(
-                            peer, media_path, caption=caption, supports_streaming=True
+                        return await fast_send_file(
+                            self.client,
+                            peer,
+                            media_path,
+                            caption=caption,
+                            supports_streaming=True,
                         )
                     return await self.client.send_message(peer, caption)
 

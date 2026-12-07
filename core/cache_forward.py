@@ -40,7 +40,13 @@ from config import (
 )
 from core import forwarder as F
 from core.client_manager import get_client
-from core.media import cleanup_recents, make_guard, unsave_by_reference
+from core.media import (
+    cleanup_recents,
+    fast_download_media,
+    fast_send_file,
+    make_guard,
+    unsave_by_reference,
+)
 from core.pacing import Pacer
 from database import db
 
@@ -652,7 +658,7 @@ async def _row_from_message(job: CacheForwardJob, client, source, msg) -> dict:
     folder = os.path.join(CACHE_DOWNLOADS, str(job.db_id))
     os.makedirs(folder, exist_ok=True)
     try:
-        path = await msg.download_media(file=folder)
+        path = await fast_download_media(client, msg, folder)
         if path:
             row["media_path"] = path
             try:
@@ -846,7 +852,7 @@ async def _send_row(job: CacheForwardJob, client, dest, row: dict):
         elif media_kind in ("ویدیو", "گیف"):
             kwargs["supports_streaming"] = True
 
-        sent = await client.send_file(dest, path, **kwargs)
+        sent = await fast_send_file(client, dest, path, **kwargs)
         await _maybe_clean_recents(job, client, media_kind, sent, row=row)
         return
 

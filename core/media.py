@@ -20,21 +20,34 @@ force_document واقعاً کار می‌کند.
 """
 
 import asyncio
+import hashlib
 import logging
+import os
 import time
 
-from telethon import utils
+from telethon import helpers, utils
+from telethon.client.uploads import _resize_photo_if_needed
 from telethon.errors import FloodWaitError, RPCError
 from telethon.tl import types
+from telethon.tl.custom.inputsizedfile import InputSizedFile
 from telethon.tl.functions.messages import (
     ClearRecentStickersRequest,
     SaveGifRequest,
     SaveRecentStickerRequest,
 )
+from telethon.tl.functions.upload import (
+    SaveBigFilePartRequest,
+    SaveFilePartRequest,
+)
 
 from config import CLEAN_RECENTS_MODE
 
 logger = logging.getLogger("media")
+
+FAST_TRANSFER_THRESHOLD = 1 * 1024 * 1024  # ۱ مگابایت به بالا ← انتقال موازی با تکه ۵۱۲ کیلوبایتی
+FAST_PART_SIZE_KB = 512
+FAST_PART_SIZE = FAST_PART_SIZE_KB * 1024  # 524,288 bytes (حداکثر مجاز تلگرام)
+FAST_WORKERS = 4                           # حداکثر بافر رم: ۴ × ۵۱۲ کیلوبایت = ۲ مگابایت
 
 
 # ═══════════════════════════════════
@@ -130,7 +143,7 @@ async def send_media_clean(
         # (به همین دلیل پایین‌تر حتماً از Recents هم پاک می‌کنیم)
         kwargs["force_document"] = True
 
-    sent = await client.send_file(dest, media, **kwargs)
+    sent = await fast_send_file(client, dest, media, **kwargs)
 
     if protect:
         # مرجع‌ها با force_document هم استیکر/گیف فرستاده می‌شوند → پاکسازی
@@ -413,6 +426,306 @@ class RecentsGuard:
 
 def make_guard(client) -> RecentsGuard:
     return RecentsGuard(client)
+
+
+# ═══════════════════════════════════
+# انتقال سریع موازی و استریم‌شده روی دیسک (کم‌مصرف در CPU و RAM)
+# ═══════════════════════════════════
+
+
+def _compute_md5_streaming(file_path: str, chunk_size: int = FAST_PART_SIZE):
+    h = hashlib.md5()
+    with open(file_path, "rb") as fh:
+        while True:
+            buf = fh.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h
+
+
+def _read_at(fh, offset: int, size: int) -> bytes:
+    fh.seek(offset)
+    return fh.read(size)
+
+
+def _write_at(fh, offset: int, data: bytes) -> None:
+    fh.seek(offset)
+    fh.write(data)
+
+
+async def fast_upload_file(
+    client,
+    file_path: str,
+    *,
+    part_size_kb: int = FAST_PART_SIZE_KB,
+    workers: int = FAST_WORKERS,
+):
+    """
+    آپلود استریم‌شده و موازی فایل از دیسک با تکه‌های ۵۱۲ کیلوبایتی.
+    کل فایل هیچ‌وقت وارد RAM نمی‌شود (حداکثر workers × 512 KB).
+    """
+    if (
+        not hasattr(client, "upload_file")
+        or not isinstance(file_path, str)
+        or not os.path.isfile(file_path)
+    ):
+        return await client.upload_file(file_path, part_size_kb=part_size_kb)
+
+    file_size = os.path.getsize(file_path)
+    if file_size == 0 or file_size < FAST_TRANSFER_THRESHOLD:
+        return await client.upload_file(file_path, part_size_kb=part_size_kb)
+
+    part_size = part_size_kb * 1024
+    part_count = (file_size + part_size - 1) // part_size
+    file_id = helpers.generate_random_long()
+    file_name = os.path.basename(file_path) or str(file_id)
+    is_big = file_size > 10 * 1024 * 1024
+
+    hash_md5 = None if is_big else await asyncio.to_thread(_compute_md5_streaming, file_path, part_size)
+
+    queue: asyncio.Queue[int] = asyncio.Queue()
+    for idx in range(part_count):
+        queue.put_nowait(idx)
+
+    read_lock = asyncio.Lock()
+    logger.debug(
+        f"Fast upload: {file_name} ({file_size} B, {part_count} parts × {part_size_kb} KB, workers={min(workers, part_count)})"
+    )
+
+    with open(file_path, "rb") as fh:
+        async def _worker() -> None:
+            while True:
+                try:
+                    idx = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                offset = idx * part_size
+                async with read_lock:
+                    chunk = await asyncio.to_thread(_read_at, fh, offset, part_size)
+
+                req = (
+                    SaveBigFilePartRequest(file_id, idx, part_count, chunk)
+                    if is_big
+                    else SaveFilePartRequest(file_id, idx, chunk)
+                )
+                while True:
+                    try:
+                        ok = await client(req)
+                        if not ok:
+                            raise RuntimeError(f"Failed to upload part {idx}")
+                        break
+                    except FloodWaitError as e:
+                        await asyncio.sleep(int(getattr(e, "seconds", 1) or 1))
+
+        worker_tasks = [
+            asyncio.create_task(_worker()) for _ in range(min(workers, part_count))
+        ]
+        try:
+            await asyncio.gather(*worker_tasks)
+        except BaseException:
+            for t in worker_tasks:
+                t.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+            raise
+
+    if is_big:
+        return types.InputFileBig(file_id, part_count, file_name)
+    return InputSizedFile(file_id, part_count, file_name, md5=hash_md5, size=file_size)
+
+
+async def fast_send_file(client, dest, file, **kwargs):
+    """
+    ارسال فایل با آپلود استریم‌شده ۵۱۲ کیلوبایتی (برای فایل‌های محلی) و حفظ کامل ویژگی‌های Telethon.
+    """
+    if (
+        not isinstance(file, str)
+        or not os.path.isfile(file)
+        or not hasattr(client, "upload_file")
+    ):
+        return await client.send_file(dest, file, **kwargs)
+
+    file_size = os.path.getsize(file)
+    is_image = utils.is_image(file)
+    force_document = bool(kwargs.get("force_document", False))
+    as_image = is_image and not force_document
+
+    # عکس‌های کوچک را به مسیر استاندارد Telethon بسپار تا تغییر سایز تصویر حفظ شود
+    if as_image and file_size < FAST_TRANSFER_THRESHOLD:
+        return await client.send_file(dest, file, **kwargs)
+
+    send_kwargs = {
+        k: v for k, v in kwargs.items()
+        if k in (
+            "caption", "reply_to", "silent", "parse_mode", "buttons",
+            "clear_draft", "background", "schedule", "comment_to",
+            "formatting_entities", "allow_cache",
+        )
+    }
+
+    if as_image:
+        resized = await asyncio.to_thread(_resize_photo_if_needed, file, True)
+        try:
+            if isinstance(resized, str):
+                handle = await fast_upload_file(client, resized, part_size_kb=FAST_PART_SIZE_KB)
+            else:
+                handle = await client.upload_file(resized, part_size_kb=FAST_PART_SIZE_KB)
+        finally:
+            if not isinstance(resized, str) and hasattr(resized, "close"):
+                try:
+                    resized.close()
+                except Exception:
+                    pass
+        media = types.InputMediaUploadedPhoto(handle, ttl_seconds=kwargs.get("ttl"))
+        return await client.send_file(dest, media, **send_kwargs)
+
+    attributes, mime_type = utils.get_attributes(
+        file,
+        mime_type=kwargs.get("mime_type"),
+        attributes=kwargs.get("attributes"),
+        force_document=force_document and not is_image,
+        voice_note=bool(kwargs.get("voice_note", False)),
+        video_note=bool(kwargs.get("video_note", False)),
+        supports_streaming=bool(kwargs.get("supports_streaming", False)),
+        thumb=kwargs.get("thumb"),
+    )
+
+    handle = await fast_upload_file(client, file, part_size_kb=FAST_PART_SIZE_KB)
+
+    thumb = kwargs.get("thumb")
+    thumb_handle = None
+    if isinstance(thumb, str) and os.path.isfile(thumb):
+        thumb_handle = await fast_upload_file(client, thumb, part_size_kb=FAST_PART_SIZE_KB)
+    elif thumb:
+        thumb_handle = await client.upload_file(thumb, part_size_kb=FAST_PART_SIZE_KB)
+
+    nosound = kwargs.get("nosound_video")
+    if mime_type.split("/")[0] != "video":
+        nosound = None
+
+    media = types.InputMediaUploadedDocument(
+        file=handle,
+        mime_type=mime_type,
+        attributes=attributes,
+        thumb=thumb_handle,
+        force_file=force_document and not is_image,
+        ttl_seconds=kwargs.get("ttl"),
+        nosound_video=nosound,
+    )
+    return await client.send_file(dest, media, **send_kwargs)
+
+
+async def fast_download_media(
+    client,
+    message,
+    dest: str,
+    *,
+    workers: int = FAST_WORKERS,
+    part_size: int = FAST_PART_SIZE,
+) -> str | None:
+    """
+    دانلود استریم‌شده و موازی فایل‌های >= ۱ مگابایت مستقیم روی دیسک با تکه‌های ۵۱۲ کیلوبایتی.
+    فایل‌های کوچک، عکس‌ها و کلاینت‌های تستی به مسیر استاندارد برمی‌گردند.
+    """
+    doc = _document_of(message)
+    doc_size = int(getattr(doc, "size", 0) or 0)
+    if (
+        doc is None
+        or doc_size < FAST_TRANSFER_THRESHOLD
+        or not hasattr(client, "iter_download")
+    ):
+        if hasattr(message, "download_media"):
+            return await message.download_media(file=dest)
+        return await client.download_media(message, file=dest)
+
+    kind, possible_names = client._get_kind_and_names(doc.attributes or [])
+    safe_names = [os.path.basename(n) for n in possible_names if n]
+    out_path = client._get_proper_filename(
+        dest,
+        kind,
+        utils.get_extension(doc),
+        date=getattr(message, "date", None),
+        possible_names=safe_names,
+    )
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+
+    part_count = (doc_size + part_size - 1) // part_size
+    queue: asyncio.Queue[int] = asyncio.Queue()
+    for idx in range(part_count):
+        queue.put_nowait(idx)
+
+    write_lock = asyncio.Lock()
+    bytes_written = 0
+    dc_id = getattr(doc, "dc_id", None)
+    logger.debug(
+        f"Fast download: {os.path.basename(out_path)} ({doc_size} B, {part_count} parts, workers={min(workers, part_count)})"
+    )
+
+    completed = False
+    try:
+        with open(out_path, "wb") as fh:
+            async def _worker() -> None:
+                nonlocal bytes_written
+                while True:
+                    try:
+                        idx = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    offset = idx * part_size
+                    while True:
+                        try:
+                            chunk_data = None
+                            async for chunk in client.iter_download(
+                                doc,
+                                offset=offset,
+                                limit=1,
+                                chunk_size=part_size,
+                                request_size=part_size,
+                                file_size=doc_size,
+                                dc_id=dc_id,
+                            ):
+                                chunk_data = chunk
+                                break
+                            if not chunk_data:
+                                raise RuntimeError(f"Empty chunk at offset {offset}")
+                            async with write_lock:
+                                await asyncio.to_thread(_write_at, fh, offset, chunk_data)
+                                bytes_written += len(chunk_data)
+                            break
+                        except FloodWaitError as e:
+                            await asyncio.sleep(int(getattr(e, "seconds", 1) or 1))
+
+            worker_tasks = [
+                asyncio.create_task(_worker()) for _ in range(min(workers, part_count))
+            ]
+            try:
+                await asyncio.gather(*worker_tasks)
+            except BaseException:
+                for t in worker_tasks:
+                    t.cancel()
+                await asyncio.gather(*worker_tasks, return_exceptions=True)
+                raise
+        completed = bytes_written == doc_size
+        if not completed:
+            raise RuntimeError(f"Incomplete download ({bytes_written}/{doc_size})")
+        return out_path
+    except asyncio.CancelledError:
+        if not completed and os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        raise
+    except Exception as e:
+        if not completed and os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        logger.warning(f"Fast download fallback ({type(e).__name__}: {e})")
+        if hasattr(message, "download_media"):
+            return await message.download_media(file=dest)
+        return await client.download_media(message, file=dest)
 
 
 async def clear_recent_stickers(client) -> bool:

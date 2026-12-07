@@ -8,6 +8,7 @@ import os
 import subprocess
 from telethon import events
 from plugins.base import BasePlugin
+from core.media import fast_download_media, fast_send_file
 from config import DOWNLOADS_DIR
 
 
@@ -66,7 +67,7 @@ class StickerConvertPlugin(BasePlugin):
             temp_files: list[str] = []
 
             try:
-                fp = await reply.download_media(file=folder)
+                fp = await fast_download_media(self.client, reply, folder)
                 if not fp:
                     await self.client.send_message(event.chat_id, "❌ دانلود ناموفق.")
                     return
@@ -79,7 +80,8 @@ class StickerConvertPlugin(BasePlugin):
                     png_path = f"{stem}.png"
                     temp_files.append(png_path)
                     await asyncio.to_thread(_convert_webp_to_png, fp, png_path)
-                    await self.client.send_file(
+                    await fast_send_file(
+                        self.client,
                         event.chat_id,
                         png_path,
                         caption="🖼 تبدیل شد",
@@ -98,7 +100,8 @@ class StickerConvertPlugin(BasePlugin):
                         gif_path,
                     ])
                     if ok and os.path.exists(gif_path) and os.path.getsize(gif_path) > 0:
-                        await self.client.send_file(
+                        await fast_send_file(
+                            self.client,
                             event.chat_id,
                             gif_path,
                             caption="🎬 تبدیل شد",
@@ -118,7 +121,8 @@ class StickerConvertPlugin(BasePlugin):
                             mp4_path,
                         ])
                         if ok_mp4 and os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
-                            await self.client.send_file(
+                            await fast_send_file(
+                                self.client,
                                 event.chat_id,
                                 mp4_path,
                                 caption="🎬 تبدیل شد",
@@ -127,7 +131,8 @@ class StickerConvertPlugin(BasePlugin):
                                 reply_to=reply.id,
                             )
                         else:
-                            await self.client.send_file(
+                            await fast_send_file(
+                                self.client,
                                 event.chat_id,
                                 fp,
                                 caption="📎 فایل استیکر (ffmpeg نصب نیست)",
@@ -136,7 +141,8 @@ class StickerConvertPlugin(BasePlugin):
                             )
 
                 elif ext == ".tgs":
-                    await self.client.send_file(
+                    await fast_send_file(
+                        self.client,
                         event.chat_id,
                         fp,
                         caption="📦 استیکر متحرک TGS",
@@ -145,7 +151,8 @@ class StickerConvertPlugin(BasePlugin):
                     )
 
                 else:
-                    await self.client.send_file(
+                    await fast_send_file(
+                        self.client,
                         event.chat_id,
                         fp,
                         caption="📎 فایل استیکر",
