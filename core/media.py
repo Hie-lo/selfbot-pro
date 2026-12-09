@@ -76,9 +76,17 @@ def is_sticker(item) -> bool:
 
 
 def is_animation(item) -> bool:
-    """گیف (animation) — نه ویدیوی معمولی"""
+    """گیف (animation یا ویدیوی بی‌صدا)"""
     return any(
-        isinstance(a, types.DocumentAttributeAnimated) for a in _attr_names(item)
+        isinstance(a, types.DocumentAttributeAnimated)
+        or (isinstance(a, types.DocumentAttributeVideo) and getattr(a, "nosound", False))
+        for a in _attr_names(item)
+    )
+
+
+def _has_video_attr(item) -> bool:
+    return any(
+        isinstance(a, types.DocumentAttributeVideo) for a in _attr_names(item)
     )
 
 
@@ -122,15 +130,16 @@ async def send_media_clean(
     reply_to=None,
     mode: str = None,
     guard: "RecentsGuard" = None,
+    orig_kind: str = "",
 ):
     """
-    ارسال مدیا با محافظت از Recents.
+    ارسال مدیا با محافظت از Recents (استیکر و گیف/ویدیوی متحرک).
     خروجی: پیام ارسال‌شده
-
-    media می‌تواند Message / MessageMediaDocument / Document / مسیر فایل باشد.
     """
     mode = (mode or CLEAN_RECENTS_MODE or "document").lower()
-    protect = mode != "off" and needs_recents_protection(media)
+    protect = mode != "off" and (
+        needs_recents_protection(media) or orig_kind in ("استیکر", "گیف")
+    )
 
     kwargs = {}
     if caption:
@@ -145,24 +154,34 @@ async def send_media_clean(
 
     sent = await fast_send_file(client, dest, media, **kwargs)
 
-    if protect:
-        # مرجع‌ها با force_document هم استیکر/گیف فرستاده می‌شوند → پاکسازی
-        # sent ممکن است فایلِ generic باشد (force_document)، پس kind را از مدیای اصلی می‌گیریم
+    if mode != "off":
         sent_media = getattr(sent, "media", None)
-        orig_kind = media_kind(media)
-        if guard is not None:
-            # اگر sent قابل تشخیص نیست، با kindِ اصلی و با mediaِ اصلی fallback کن
-            guard.submit(sent_media, kind=orig_kind, row=None)
-            if not orig_kind:
-                # fallback: اگر اصلی هم تشخیص نشد، خود sent را هم امتحان کن
-                guard.submit(sent_media or media)
-            elif sent_media is not None and media_kind(sent_media) != orig_kind:
-                # sent generic شده → حتماً با مرجعِ اصلی هم تلاش کن
-                guard.submit(media, kind=orig_kind)
-        else:
-            cleaned = await cleanup_recents(client, sent_media) if sent_media is not None else False
-            if not cleaned:
-                await cleanup_recents(client, media)
+        detected_kind = orig_kind or media_kind(media) or (
+            media_kind(sent_media) if sent_media is not None else ""
+        )
+        should_clean = protect or (
+            sent_media is not None
+            and (is_sticker(sent_media) or is_animation(sent_media) or _has_video_attr(sent_media))
+        )
+        if should_clean:
+            if guard is not None:
+                guard.submit(sent_media, kind=detected_kind, row=None)
+                if not detected_kind:
+                    guard.submit(sent_media or media)
+                elif sent_media is not None and media_kind(sent_media) != detected_kind:
+                    guard.submit(media, kind=detected_kind)
+            else:
+                cleaned = False
+                if sent_media is not None:
+                    cleaned = await cleanup_recents(client, sent_media, raise_on_flood=False)
+                if not cleaned and needs_recents_protection(media):
+                    await cleanup_recents(client, media, raise_on_flood=False)
+                if sent_media is not None and (
+                    detected_kind in ("استیکر", "گیف")
+                    or is_sticker(sent_media)
+                    or is_animation(sent_media)
+                ):
+                    _schedule_delayed_unsave(client, sent_media)
 
     return sent
 
@@ -171,42 +190,81 @@ async def send_media_clean(
 # پاکسازی Recents
 # ═══════════════════════════════════
 
+_delayed_unsave_tasks: set[asyncio.Task] = set()
 
-async def _unsave(client, input_doc, sticker: bool, gif: bool) -> bool:
-    """حذف یک داکیومنت از لیست‌های Recents"""
+
+def _schedule_delayed_unsave(client, item, delay: float = 1.0) -> None:
+    """تلاش مجدد غیرمسدودکننده برای رفع race ثبت شدن استیکر/گیف در Recents تلگرام."""
+    if not item or not hasattr(client, "__call__"):
+        return
+
+    async def _delayed():
+        try:
+            await asyncio.sleep(delay)
+            await cleanup_recents(client, item, raise_on_flood=False)
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logger.debug(f"Delayed recents unsave skipped: {e}")
+
+    try:
+        task = asyncio.create_task(_delayed())
+        _delayed_unsave_tasks.add(task)
+        task.add_done_callback(_delayed_unsave_tasks.discard)
+    except RuntimeError:
+        pass
+
+
+async def _unsave(
+    client,
+    input_doc,
+    sticker: bool,
+    gif: bool,
+    *,
+    raise_on_flood: bool = False,
+) -> bool:
+    """حذف ایمن استیکر/گیف از لیست‌های Recents با Raw API."""
     done = False
 
-    if isinstance(input_doc, types.InputDocumentEmpty):
+    if input_doc is None or isinstance(input_doc, types.InputDocumentEmpty):
         return False
 
     if gif:
         try:
             await client(SaveGifRequest(id=input_doc, unsave=True))
             done = True
-        except FloodWaitError:
-            raise                  # نگهبان صبر می‌کند و دوباره تلاش می‌کند
-        except RPCError as e:
+        except FloodWaitError as e:
+            if raise_on_flood:
+                raise
+            logger.debug(f"SaveGif(unsave) flood-wait skipped ({e.seconds}s)")
+        except Exception as e:
             logger.debug(f"SaveGif(unsave) skipped: {e}")
 
     if sticker:
         try:
-            await client(SaveRecentStickerRequest(id=input_doc, unsave=True))
+            await client(SaveRecentStickerRequest(id=input_doc, unsave=True, attached=False))
             done = True
-        except FloodWaitError:
-            raise
-        except RPCError as e:
+        except FloodWaitError as e:
+            if raise_on_flood:
+                raise
+            logger.debug(f"SaveRecentSticker(unsave) flood-wait skipped ({e.seconds}s)")
+        except Exception as e:
             logger.debug(f"SaveRecentSticker(unsave) skipped: {e}")
 
     return done
 
 
-async def unsave_by_reference(client, doc_id, access_hash, file_reference,
-                              kind: str) -> bool:
+async def unsave_by_reference(
+    client,
+    doc_id,
+    access_hash,
+    file_reference,
+    kind: str,
+    *,
+    raise_on_flood: bool = False,
+) -> bool:
     """
     پاکسازی Recents با «مرجع ذخیره‌شده» — وقتی attributes مدیا در دست نیست.
-
-    لازم است چون در ارسال مرجع (بدون دانلود) ممکن است پاسخ تلگرام فایل را
-    بدون attributes برگرداند و cleanup_recents نتواند نوع را تشخیص دهد.
     """
     if kind not in ("استیکر", "گیف"):
         return False
@@ -214,21 +272,28 @@ async def unsave_by_reference(client, doc_id, access_hash, file_reference,
         return False
     try:
         ref = bytes(file_reference)
+        input_doc = types.InputDocument(
+            id=int(doc_id), access_hash=int(access_hash), file_reference=ref,
+        )
     except Exception:
         return False
 
-    input_doc = types.InputDocument(
-        id=int(doc_id), access_hash=int(access_hash), file_reference=ref,
+    return await _unsave(
+        client,
+        input_doc,
+        sticker=(kind == "استیکر"),
+        gif=(kind == "گیف"),
+        raise_on_flood=raise_on_flood,
     )
-    return await _unsave(client, input_doc, sticker=(kind == "استیکر"),
-                         gif=(kind == "گیف"))
 
 
-async def cleanup_recents(client, *items) -> bool:
+async def cleanup_recents(
+    client,
+    *items,
+    raise_on_flood: bool = False,
+) -> bool:
     """
-    حذف استیکر/گیف از لیست‌های Recents (best-effort).
-
-    items می‌تواند Message / Document / MessageMediaDocument باشد.
+    حذف استیکر/گیف/ویدیوی متحرک از لیست‌های Recents بلافاصله پس از ارسال (best-effort).
     """
     done = False
 
@@ -237,16 +302,22 @@ async def cleanup_recents(client, *items) -> bool:
             continue
 
         kind_sticker = is_sticker(item)
-        kind_gif = is_animation(item)
+        kind_gif = is_animation(item) or _has_video_attr(item)
         if not (kind_sticker or kind_gif):
             continue
 
         try:
             input_doc = utils.get_input_document(item)
-        except (TypeError, ValueError, AttributeError):
+        except Exception:
             continue
 
-        if await _unsave(client, input_doc, kind_sticker, kind_gif):
+        if await _unsave(
+            client,
+            input_doc,
+            kind_sticker,
+            kind_gif,
+            raise_on_flood=raise_on_flood,
+        ):
             done = True
 
     return done
@@ -357,11 +428,11 @@ class RecentsGuard:
             try:
                 ok = False
                 if media is not None:
-                    ok = await cleanup_recents(self.client, media)
+                    ok = await cleanup_recents(self.client, media, raise_on_flood=True)
                 if not ok and row:
                     ok = await unsave_by_reference(
                         self.client, row.get("doc_id"), row.get("doc_hash"),
-                        row.get("file_ref"), kind,
+                        row.get("file_ref"), kind, raise_on_flood=True,
                     )
                 if ok:
                     self.cleaned += 1

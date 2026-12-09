@@ -1,9 +1,9 @@
 """
-تست واحد برای انتقال موازی و استریم‌شده روی دیسک (core/media.py):
-  • fast_upload_file برای فایل < 1MB (part_size_kb=512)، فایل 1..10MB (InputSizedFile + MD5)
-    و فایل > 10MB (InputFileBig بدون نگه‌داشتن کل فایل در RAM)
-  • fast_download_media با ۴ کارگر موازی و جمع‌آوری بایت‌به‌بایت روی دیسک
-  • پاکسازی فایل نیمه‌کاره در صورت خطا و fallback به مسیر استاندارد
+تست واحد برای انتقال موازی و پاکسازی Recents (core/media.py):
+  • fast_upload_file (<1MB / 1..10MB MD5 / >10MB Big) و fast_download_media (4 کارگر)
+  • cleanup_recents برای استیکر (SaveRecentStickerRequest با attached=False)،
+    گیف (DocumentAttributeAnimated) و ویدیوی متحرک (DocumentAttributeVideo)
+  • مقاومت cleanup_recents و unsave_by_reference در برابر خطاهای خام تلگرام
 """
 
 import asyncio
@@ -23,23 +23,36 @@ os.environ.setdefault("ENCRYPTION_KEY", "pX3q1n2ZfJm6c0Yw4tY9sQk0gk8e3m3yF6Qe9m0
 
 from telethon import types
 from telethon.client.downloads import DownloadMethods
-from core.media import fast_download_media, fast_upload_file
+from telethon.tl.functions.messages import SaveGifRequest, SaveRecentStickerRequest
+from core.media import (
+    cleanup_recents,
+    fast_download_media,
+    fast_upload_file,
+    unsave_by_reference,
+)
 
 
 class _FakeTransferClient:
     _get_kind_and_names = staticmethod(DownloadMethods._get_kind_and_names)
     _get_proper_filename = staticmethod(DownloadMethods._get_proper_filename)
 
-    def __init__(self, remote_blob: bytes = b""):
+    def __init__(self, remote_blob: bytes = b"", raise_on_unsave: bool = False):
         self.remote_blob = remote_blob
         self.uploaded_parts: dict[int, bytes] = {}
         self.upload_calls = []
+        self.requests = []
+        self.raise_on_unsave = raise_on_unsave
 
     async def upload_file(self, file_path, *, part_size_kb=None, **kwargs):
         self.upload_calls.append((file_path, part_size_kb))
         return types.InputFile(1, 1, os.path.basename(file_path), "d41d8cd98f00b204e9800998ecf8427e")
 
     async def __call__(self, req):
+        if isinstance(req, (SaveGifRequest, SaveRecentStickerRequest)):
+            self.requests.append(req)
+            if self.raise_on_unsave:
+                raise RuntimeError("Telegram rejected unsave")
+            return True
         self.uploaded_parts[req.file_part] = req.bytes
         return True
 
@@ -47,9 +60,23 @@ class _FakeTransferClient:
         yield self.remote_blob[offset : offset + request_size]
 
 
+def _make_doc_media(doc_id: int, attrs: list):
+    return types.MessageMediaDocument(
+        document=types.Document(
+            id=doc_id,
+            access_hash=doc_id * 10,
+            file_reference=b"ref",
+            date=None,
+            mime_type="application/octet-stream",
+            size=1024,
+            dc_id=2,
+            attributes=attrs,
+        )
+    )
+
+
 async def main():
     with tempfile.TemporaryDirectory() as tmp:
-        # 1) فایل کوچک (< 1MB) → client.upload_file با part_size_kb=512
         small = os.path.join(tmp, "small.bin")
         with open(small, "wb") as f:
             f.write(b"abc" * 100)
@@ -57,7 +84,6 @@ async def main():
         await fast_upload_file(c1, small)
         assert c1.upload_calls and c1.upload_calls[0][1] == 512
 
-        # 2) فایل بین 1MB تا 10MB → InputSizedFile + MD5 + تکه‌های 512KB
         mid_data = os.urandom(1_300_000)
         mid = os.path.join(tmp, "mid.bin")
         with open(mid, "wb") as f:
@@ -66,10 +92,8 @@ async def main():
         res_mid = await fast_upload_file(c2, mid)
         assert res_mid.parts == 3
         assert res_mid.md5_checksum == hashlib.md5(mid_data).hexdigest()
-        reassembled_mid = b"".join(c2.uploaded_parts[i] for i in range(res_mid.parts))
-        assert reassembled_mid == mid_data
+        assert b"".join(c2.uploaded_parts[i] for i in range(res_mid.parts)) == mid_data
 
-        # 3) فایل > 10MB → InputFileBig + آپلود موازی بدون MD5
         big_data = (b"SELFBOTPRO-CHUNK" * ((11 * 1024 * 1024) // 16 + 1))[: 10_600_000]
         big = os.path.join(tmp, "big.bin")
         with open(big, "wb") as f:
@@ -77,11 +101,8 @@ async def main():
         c3 = _FakeTransferClient()
         res_big = await fast_upload_file(c3, big)
         assert isinstance(res_big, types.InputFileBig)
-        assert len(c3.uploaded_parts) == res_big.parts
-        reassembled_big = b"".join(c3.uploaded_parts[i] for i in range(res_big.parts))
-        assert reassembled_big == big_data
+        assert b"".join(c3.uploaded_parts[i] for i in range(res_big.parts)) == big_data
 
-        # 4) دانلود موازی با ۴ کارگر مستقیم روی دیسک
         doc = types.Document(
             id=12345,
             access_hash=67890,
@@ -101,7 +122,28 @@ async def main():
         with open(out_path, "rb") as f:
             assert f.read() == mid_data
 
-    print("Fast transfer unit tests passed OK")
+    # 5) Recents cleanup برای استیکر، گیف و ویدیو (با attached=False و unsave=True)
+    rc = _FakeTransferClient()
+    sticker_media = _make_doc_media(101, [types.DocumentAttributeSticker("", types.InputStickerSetEmpty())])
+    gif_media = _make_doc_media(102, [types.DocumentAttributeAnimated()])
+    vid_media = _make_doc_media(103, [types.DocumentAttributeVideo(1.0, 320, 240, nosound=True)])
+
+    assert await cleanup_recents(rc, sticker_media) is True
+    assert isinstance(rc.requests[-1], SaveRecentStickerRequest)
+    assert rc.requests[-1].unsave is True and rc.requests[-1].attached is False
+
+    assert await cleanup_recents(rc, gif_media) is True
+    assert isinstance(rc.requests[-1], SaveGifRequest) and rc.requests[-1].unsave is True
+
+    assert await cleanup_recents(rc, vid_media) is True
+    assert isinstance(rc.requests[-1], SaveGifRequest) and rc.requests[-1].unsave is True
+
+    # 6) در صورت خطای Raw API نباید کرش کند
+    rc_err = _FakeTransferClient(raise_on_unsave=True)
+    assert await cleanup_recents(rc_err, sticker_media, gif_media) is False
+    assert await unsave_by_reference(rc_err, 99, 88, b"ref", "استیکر") is False
+
+    print("Fast transfer & recents cleanup unit tests passed OK")
 
 
 if __name__ == "__main__":

@@ -290,19 +290,23 @@ class AntiDeletePlugin(BasePlugin):
             if media:
                 from core.forwarder import clip as _clip, CAPTION_LIMIT
 
+                orig_kind = cached.get("orig_kind") or ""
+                doc_ref = cached.get("doc_ref")
                 body = _clip(f"{header}\n\n📝 متن:\n{text}", CAPTION_LIMIT) if text else header
                 await send_with_peer_fallback(
                     dest_peer,
                     self._my_id,
                     self.logger,
-                    lambda peer: send_media_clean(self.client, peer, media, caption=body),
+                    lambda peer: send_media_clean(
+                        self.client, peer, media, caption=body, orig_kind=orig_kind
+                    ),
                     cache=self._storage_cache,
                     feature_name="anti_delete",
                 )
-                orig_kind = cached.get("orig_kind") or ""
-                doc_ref = cached.get("doc_ref")
                 if orig_kind and doc_ref and CLEAN_RECENTS_MODE != "off":
-                    await unsave_by_reference(self.client, *doc_ref, orig_kind)
+                    await unsave_by_reference(
+                        self.client, *doc_ref, orig_kind, raise_on_flood=False
+                    )
             else:
                 from core.forwarder import clip as _clip, TEXT_LIMIT
 

@@ -7,9 +7,9 @@
 import os
 from telethon import events
 from plugins.base import BasePlugin
-from core.media import fast_download_media, fast_send_file, send_media_clean
+from config import CLEAN_RECENTS_MODE, DOWNLOADS_DIR
+from core.media import cleanup_recents, fast_download_media, fast_send_file, send_media_clean
 from core.security import validate_telegram_link
-from config import DOWNLOADS_DIR
 
 
 class SaveFromLinkPlugin(BasePlugin):
@@ -99,7 +99,7 @@ class SaveFromLinkPlugin(BasePlugin):
                 file_path = await fast_download_media(self.client, msg, temp_dir)
                 if file_path:
                     try:
-                        await fast_send_file(
+                        sent = await fast_send_file(
                             self.client,
                             dest_id,
                             file_path,
@@ -107,6 +107,8 @@ class SaveFromLinkPlugin(BasePlugin):
                             force_document=False,
                             supports_streaming=True,
                         )
+                        if CLEAN_RECENTS_MODE != "off":
+                            await cleanup_recents(self.client, getattr(sent, "media", None))
                     finally:
                         if os.path.exists(file_path):
                             os.remove(file_path)

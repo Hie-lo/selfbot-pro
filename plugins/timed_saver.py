@@ -14,9 +14,9 @@ from plugins.base import (
     resolve_storage_peer,
     send_with_peer_fallback,
 )
-from core.media import fast_download_media, fast_send_file
+from core.media import cleanup_recents, fast_download_media, fast_send_file
 from database import db
-from config import DOWNLOADS_DIR
+from config import CLEAN_RECENTS_MODE, DOWNLOADS_DIR
 
 
 class TimedSaverPlugin(BasePlugin):
@@ -145,7 +145,7 @@ class TimedSaverPlugin(BasePlugin):
                         )
                     return await self.client.send_message(peer, caption)
 
-                await send_with_peer_fallback(
+                sent = await send_with_peer_fallback(
                     dest_peer,
                     my_id,
                     self.logger,
@@ -153,6 +153,8 @@ class TimedSaverPlugin(BasePlugin):
                     cache=self._storage_cache,
                     feature_name="timed_saver",
                 )
+                if CLEAN_RECENTS_MODE != "off":
+                    await cleanup_recents(self.client, getattr(sent, "media", None))
             except Exception as e:
                 self.logger.error(f"Timed forward failed: {e}")
                 return
