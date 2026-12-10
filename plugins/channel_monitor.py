@@ -43,24 +43,69 @@ class ChannelMonitorPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.(مانیتور|لیست مانیتور)", outgoing=True),
         )
 
-        async def monitor_listener(event):
-            if event.out or event.is_private:
-                return
-
+        def _extract_source_id(event):
             source_id = event.chat_id
             if source_id is None and getattr(event, "message", None):
                 peer = event.message.peer_id
                 if isinstance(peer, types.PeerChannel):
                     source_id = utils.get_peer_id(peer)
+            elif source_id is None and getattr(event, "messages", None):
+                peer = event.messages[0].peer_id
+                if isinstance(peer, types.PeerChannel):
+                    source_id = utils.get_peer_id(peer)
+            if source_id is None or (isinstance(source_id, int) and source_id > 0):
+                return None
+            return source_id
 
-            if source_id is None:
+        async def album_listener(event):
+            msgs = list(getattr(event, "messages", None) or [])
+            if not msgs or getattr(msgs[0], "out", False) or event.is_private:
                 return
 
-            # آیدی مثبت (مثل پی‌وی کاربر یا ربات) هرگز نباید به -100 تبدیل شود
-            if isinstance(source_id, int) and source_id > 0:
+            source_id = _extract_source_id(event)
+            if source_id is None or source_id not in self._routes:
                 return
 
-            if source_id not in self._routes:
+            route = self._routes[source_id]
+            dest_id = route["dest_id"]
+            dest_peer = await resolve_entity_safe(self.client, dest_id, self.logger) or dest_id
+            self.logger.info(f"Monitor album hit: {source_id} -> {dest_id} ({len(msgs)} items)")
+
+            media_msgs = [m for m in msgs if getattr(m, "media", None)]
+            if not media_msgs:
+                texts = "\n\n".join(m.text for m in msgs if getattr(m, "text", None))
+                if texts:
+                    try:
+                        await self.client.send_message(dest_peer, texts)
+                    except Exception as e:
+                        self.logger.error(f"❌ Forward album text error: {type(e).__name__}: {e}")
+                return
+
+            media_list = [m.media for m in media_msgs]
+            captions = [getattr(m, "text", None) or "" for m in media_msgs]
+            try:
+                await send_media_clean(
+                    self.client,
+                    dest_peer,
+                    media_list,
+                    caption=captions,
+                    source_msg=media_msgs,
+                    source_chat=source_id,
+                )
+                self.logger.info("✅ Forwarded album OK")
+            except Exception as e:
+                self.logger.error(f"❌ Forward album error: {type(e).__name__}: {e}")
+
+        self._add_handler(album_listener, events.Album)
+
+        async def monitor_listener(event):
+            if event.out or event.is_private:
+                return
+            if getattr(event.message, "grouped_id", None):
+                return  # آلبوم‌ها توسط album_listener یکجا ارسال می‌شوند
+
+            source_id = _extract_source_id(event)
+            if source_id is None or source_id not in self._routes:
                 return
 
             route = self._routes[source_id]
@@ -77,6 +122,8 @@ class ChannelMonitorPlugin(BasePlugin):
                         dest_peer,
                         clean_media,
                         caption=event.message.text or "",
+                        source_msg=event.message,
+                        source_chat=source_id,
                     )
                 elif event.message.text:
                     await self.client.send_message(

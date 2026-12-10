@@ -169,6 +169,7 @@ class AntiDeletePlugin(BasePlugin):
                     "time_str": time_str,
                     "date": msg.date,
                     "msg_id": msg.id,
+                    "grouped_id": getattr(msg, "grouped_id", None),
                     "msg_link": msg_link,
                 },
             )
@@ -212,12 +213,31 @@ class AntiDeletePlugin(BasePlugin):
             batch.sort(key=lambda x: x[0])
             self.logger.info(f"Delete batch: {len(batch)} پیام مرتب شد")
 
-            for _, cached, found_chat_id in batch:
-                self.logger.info(
-                    f"Found cached deleted msg {cached.get('msg_id')} from "
-                    f"{cached.get('sender_name')} in chat {found_chat_id}"
-                )
-                await self._send_deleted(cached)
+            # گروه‌بندی آیتم‌های آلبوم حذف‌شده (دارای grouped_id مشترک) برای ارسال به‌صورت اسلاید
+            groups: list[list[tuple]] = []
+            by_gid: dict[tuple, list[tuple]] = {}
+            for item in batch:
+                _, c_data, cid = item
+                gid = c_data.get("grouped_id")
+                if gid is not None and c_data.get("media") is not None:
+                    key = (cid, gid)
+                    if key not in by_gid:
+                        by_gid[key] = []
+                        groups.append(by_gid[key])
+                    by_gid[key].append(item)
+                else:
+                    groups.append([item])
+
+            for grp in groups:
+                if len(grp) > 1:
+                    await self._send_deleted_album([c for _, c, _ in grp])
+                else:
+                    _, cached, found_chat_id = grp[0]
+                    self.logger.info(
+                        f"Found cached deleted msg {cached.get('msg_id')} from "
+                        f"{cached.get('sender_name')} in chat {found_chat_id}"
+                    )
+                    await self._send_deleted(cached)
 
         self._add_handler(on_delete, events.MessageDeleted)
         self.logger.info("AntiDelete loaded")
@@ -232,11 +252,7 @@ class AntiDeletePlugin(BasePlugin):
             cache=self._storage_cache,
         )
 
-    async def _send_deleted(self, cached):
-        self.logger.info("Sending deleted message to storage")
-
-        dest_peer = await self._get_dest_peer()
-
+    def _build_delete_header(self, cached: dict, *, album_count: int = 0) -> str:
         sender = cached.get("sender_name", "نامشخص")
         sender_label = cached.get("sender_label") or str(cached.get("sender_id") or "")
         sender_id = cached.get("sender_id")
@@ -244,7 +260,6 @@ class AntiDeletePlugin(BasePlugin):
         chat_name = cached.get("chat_name", "نامشخص")
         chat_label = cached.get("chat_label") or str(cached.get("chat_id") or "")
         chat_username = cached.get("chat_username")
-        text = cached.get("text", "")
         time_str = cached.get("time_str", "")
         orig_date = cached.get("date")
         msg_id = cached.get("msg_id")
@@ -266,7 +281,12 @@ class AntiDeletePlugin(BasePlugin):
         elif msg_id:
             link_line = f"🆔 پیام: {msg_id}"
 
-        header_parts = ["🗑 **پیام حذف شده (ضدحذف)**"]
+        title = (
+            f"🗑 **آلبوم حذف شده ({album_count} آیتم — ضدحذف)**"
+            if album_count > 1
+            else "🗑 **پیام حذف شده (ضدحذف)**"
+        )
+        header_parts = [title]
         if chat_username:
             header_parts.append(f"📥 از: {chat_name} (@{chat_username})")
         else:
@@ -284,7 +304,51 @@ class AntiDeletePlugin(BasePlugin):
             "📌 پیامِ خودت حذف شد" if is_me else "📌 پیامِ طرف مقابل حذف شد"
         )
         header_parts.append("──────────────")
-        header = "\n".join(header_parts)
+        return "\n".join(header_parts)
+
+    async def _send_deleted_album(self, items: list[dict]):
+        dest_peer = await self._get_dest_peer()
+        first = items[0]
+        header = self._build_delete_header(first, album_count=len(items))
+        texts = [c.get("text", "") for c in items if c.get("text")]
+        from core.forwarder import clip as _clip, CAPTION_LIMIT
+
+        combined_text = "\n\n".join(texts)
+        body = _clip(f"{header}\n\n📝 متن:\n{combined_text}", CAPTION_LIMIT) if combined_text else header
+        media_list = [c["media"] for c in items if c.get("media") is not None]
+        captions = [body] + [""] * max(0, len(media_list) - 1)
+
+        try:
+            await send_with_peer_fallback(
+                dest_peer,
+                self._my_id,
+                self.logger,
+                lambda peer: send_media_clean(self.client, peer, media_list, caption=captions),
+                cache=self._storage_cache,
+                feature_name="anti_delete",
+            )
+            if CLEAN_RECENTS_MODE != "off":
+                for c in items:
+                    okind, dref = c.get("orig_kind") or "", c.get("doc_ref")
+                    if okind and dref:
+                        await unsave_by_reference(self.client, *dref, okind, raise_on_flood=False)
+            self.logger.info(
+                f"✅ Deleted album ({len(items)} items) saved | {first.get('sender_name')}"
+            )
+        except Exception as e:
+            self.logger.error(f"❌ Album send failed: {type(e).__name__}: {e}", exc_info=True)
+
+        await self._quick_actions(items[-1])
+
+    async def _send_deleted(self, cached):
+        self.logger.info("Sending deleted message to storage")
+
+        dest_peer = await self._get_dest_peer()
+        sender = cached.get("sender_name", "نامشخص")
+        chat_name = cached.get("chat_name", "نامشخص")
+        text = cached.get("text", "")
+        msg_id = cached.get("msg_id")
+        header = self._build_delete_header(cached)
 
         try:
             media = cached.get("media")

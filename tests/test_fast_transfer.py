@@ -40,15 +40,17 @@ class _FakeTransferClient:
     _get_proper_filename = staticmethod(DownloadMethods._get_proper_filename)
 
     def __init__(self, remote_blob: bytes = b"", raise_on_unsave: bool = False,
-                 raise_media_invalid: bool = False):
+                 raise_media_invalid: bool = False, raise_on_forward: bool = False):
         self.remote_blob = remote_blob
         self.uploaded_parts: dict[int, bytes] = {}
         self.upload_calls = []
         self.requests = []
         self.sent_messages = []
         self.sent_files = []
+        self.forwarded_messages = []
         self.raise_on_unsave = raise_on_unsave
         self.raise_media_invalid = raise_media_invalid
+        self.raise_on_forward = raise_on_forward
 
     async def send_message(self, dest, text, **kwargs):
         self.sent_messages.append((dest, text))
@@ -57,7 +59,15 @@ class _FakeTransferClient:
     async def send_file(self, dest, media, **kwargs):
         if self.raise_media_invalid:
             raise MediaInvalidError(None)
-        self.sent_files.append((dest, media))
+        self.sent_files.append((dest, media, kwargs.get("caption")))
+        if isinstance(media, list):
+            return [type("_M", (), {"id": i + 1, "media": None})() for i in range(len(media))]
+        return True
+
+    async def forward_messages(self, dest, messages=None, from_peer=None, **kwargs):
+        if self.raise_on_forward:
+            raise MediaInvalidError(None)
+        self.forwarded_messages.append((dest, messages, from_peer))
         return True
 
     async def upload_file(self, file_path, *, part_size_kb=None, **kwargs):
@@ -179,6 +189,91 @@ async def main():
     mc = _FakeTransferClient(raise_media_invalid=True)
     await send_media_clean(mc, 42, sticker_media, caption="fallback body")
     assert mc.sent_messages == [(42, "fallback body")]
+
+    # 8) استخراج امن Photo/Document از MessageMediaWebPage
+    from datetime import datetime, timezone
+    wp_photo = types.Photo(
+        id=9001, access_hash=1, file_reference=b"p", date=datetime.now(timezone.utc),
+        sizes=[], dc_id=2,
+    )
+    wp_with_photo = types.MessageMediaWebPage(
+        types.WebPage(id=1, url="https://example.com", display_url="example.com", hash=0, photo=wp_photo)
+    )
+    extracted_photo = sanitize_media(wp_with_photo)
+    assert isinstance(extracted_photo, types.MessageMediaPhoto) and extracted_photo.photo.id == 9001
+
+    wp_with_doc = types.MessageMediaWebPage(
+        types.WebPage(id=2, url="https://example.com/a.mp4", display_url="example.com", hash=0, document=gif_media.document)
+    )
+    extracted_doc = sanitize_media(wp_with_doc)
+    assert isinstance(extracted_doc, types.MessageMediaDocument) and extracted_doc.document.id == gif_media.document.id
+
+    # 9) ارسال آلبوم (لیست مدیا) در یک تماس + دسته‌بندی بیش از 10 آیتم
+    from core.media import fast_send_file
+    ac = _FakeTransferClient()
+    album_items = [sticker_media, gif_media]
+    await send_media_clean(ac, 42, album_items, caption=["cap1", "cap2"])
+    assert len(ac.sent_files) == 1
+    assert ac.sent_files[0][0] == 42 and isinstance(ac.sent_files[0][1], list) and len(ac.sent_files[0][1]) == 2
+    assert ac.sent_files[0][2] == ["cap1", "cap2"]
+
+    ac12 = _FakeTransferClient()
+    await fast_send_file(ac12, 42, [sticker_media] * 12, caption=[f"c{i}" for i in range(12)])
+    assert len(ac12.sent_files) == 2
+    assert len(ac12.sent_files[0][1]) == 10 and len(ac12.sent_files[1][1]) == 2
+    assert ac12.sent_files[0][2] == [f"c{i}" for i in range(10)]
+    assert ac12.sent_files[1][2] == ["c10", "c11"]
+
+    # 10) Story / MediaInvalidError -> forward_messages fallback -> text fallback
+    story_media = types.MessageMediaStory(peer=types.PeerUser(10), id=77)
+    assert sanitize_media(story_media) is story_media
+    fc = _FakeTransferClient(raise_media_invalid=True, raise_on_forward=False)
+    fake_msg = type("Msg", (), {"id": 77, "media": story_media})()
+    await send_media_clean(fc, 42, story_media, caption="story cap", source_msg=fake_msg, source_chat=10)
+    assert len(fc.forwarded_messages) == 1 and fc.forwarded_messages[0] == (42, [fake_msg], 10)
+    assert fc.sent_messages == []
+
+    fc_fail = _FakeTransferClient(raise_media_invalid=True, raise_on_forward=True)
+    await send_media_clean(fc_fail, 42, story_media, caption="story fallback text", source_msg=fake_msg, source_chat=10)
+    assert fc_fail.sent_messages == [(42, "story fallback text")]
+
+    # 11) ارسال آلبوم در AntiDeletePlugin._send_deleted_album
+    from plugins.anti_delete import AntiDeletePlugin, _extract_light_media
+    import plugins.anti_delete as ad_mod
+
+    ad_client = _FakeTransferClient()
+    ad = AntiDeletePlugin(ad_client, 1)
+    ad.my_id = 999
+    orig_resolve = ad_mod.resolve_storage_peer
+
+    async def _fake_resolve(*_args, **_kwargs):
+        return "me"
+
+    ad_mod.resolve_storage_peer = _fake_resolve
+    try:
+        lm1, kind1, _ = _extract_light_media(sticker_media)
+        lm2, kind2, _ = _extract_light_media(gif_media)
+        items = [
+            {
+                "id": 101, "chat_id": 555, "sender_id": 555, "sender_name": "Test",
+                "username": "testu", "phone": "", "is_private": True,
+                "text": "slide 1", "has_media": True, "media": lm1,
+                "media_kind": kind1, "orig_kind": "", "media_row": None,
+                "grouped_id": 7777,
+            },
+            {
+                "id": 102, "chat_id": 555, "sender_id": 555, "sender_name": "Test",
+                "username": "testu", "phone": "", "is_private": True,
+                "text": "", "has_media": True, "media": lm2,
+                "media_kind": kind2, "orig_kind": "", "media_row": None,
+                "grouped_id": 7777,
+            },
+        ]
+        await ad._send_deleted_album(items)
+        assert len(ad_client.sent_files) == 1 and isinstance(ad_client.sent_files[0][1], list)
+        assert len(ad_client.sent_files[0][1]) == 2
+    finally:
+        ad_mod.resolve_storage_peer = orig_resolve
 
     print("Fast transfer & recents cleanup unit tests passed OK")
 

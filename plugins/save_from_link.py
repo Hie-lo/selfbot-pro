@@ -61,22 +61,28 @@ class SaveFromLinkPlugin(BasePlugin):
                 if msg.text:
                     caption += f"\n\n{msg.text}"
 
-                if msg.media:
-                    await self._send_media_safely(dest_id, msg, caption)
-                else:
-                    await self.client.send_message(dest_id, caption)
-
-                # آلبوم
                 if msg.grouped_id:
                     around = list(range(max(1, msg_id - 10), msg_id + 11))
                     messages = await self.client.get_messages(entity, ids=around)
-                    album = [
-                        m for m in messages
-                        if m and m.grouped_id == msg.grouped_id and m.id != msg_id
-                    ]
-                    for m in album:
-                        if m.media:
-                            await self._send_media_safely(dest_id, m, None)
+                    album = sorted(
+                        (
+                            m for m in messages
+                            if m and getattr(m, "grouped_id", None) == msg.grouped_id
+                        ),
+                        key=lambda m: m.id,
+                    )
+                    if len(album) > 1:
+                        await self._send_album_safely(
+                            dest_id, album, header=f"🔗 ذخیره از: {url}", source_chat=entity
+                        )
+                    elif msg.media:
+                        await self._send_media_safely(dest_id, msg, caption, source_chat=entity)
+                    else:
+                        await self.client.send_message(dest_id, caption)
+                elif msg.media:
+                    await self._send_media_safely(dest_id, msg, caption, source_chat=entity)
+                else:
+                    await self.client.send_message(dest_id, caption)
 
                 self.logger.info(f"Saved from link: {url} -> chat {dest_id}")
 
@@ -91,8 +97,82 @@ class SaveFromLinkPlugin(BasePlugin):
 
         self.logger.info("loaded")
 
-    async def _send_media_safely(self, dest_id, msg, caption=None):
-        """ارسال با حذف مدیای غیرقابل‌ارسال، دور زدن کانال‌های محافظت‌شده و fallback متنی."""
+    async def _send_album_safely(self, dest_id, album: list, header: str, source_chat=None):
+        """ارسال یک آلبوم/اسلاید به‌صورت یکجا (همراه با دور زدن کانال‌های محافظت‌شده)."""
+        media_msgs = [m for m in album if getattr(m, "media", None)]
+        if not media_msgs:
+            texts = [m.text for m in album if getattr(m, "text", None)]
+            body = f"{header}\n\n" + "\n\n".join(texts) if texts else header
+            await self.client.send_message(dest_id, body)
+            return
+
+        captions = []
+        for idx, m in enumerate(media_msgs):
+            t_txt = getattr(m, "text", None) or ""
+            if idx == 0:
+                captions.append(f"{header}\n\n{t_txt}" if t_txt else header)
+            else:
+                captions.append(t_txt)
+
+        media_list = [m.media for m in media_msgs]
+        try:
+            await send_media_clean(
+                self.client,
+                dest_id,
+                media_list,
+                caption=captions,
+                source_msg=media_msgs,
+                source_chat=source_chat,
+            )
+        except Exception as e:
+            err_msg = str(e).lower()
+            if any(kw in err_msg for kw in ("protected", "forward", "restrict", "copy")):
+                self.logger.info(f"Protected album, downloading {len(media_msgs)} items")
+                temp_dir = os.path.join(DOWNLOADS_DIR, "temp")
+                os.makedirs(temp_dir, exist_ok=True)
+                temp_files: list[str] = []
+                valid_caps: list[str] = []
+                try:
+                    for m, cap in zip(media_msgs, captions):
+                        fp = await fast_download_media(self.client, m, temp_dir)
+                        if fp:
+                            temp_files.append(fp)
+                            valid_caps.append(cap)
+                    if not temp_files:
+                        raise ValueError("دانلود آلبوم ناموفق")
+                    sent = await fast_send_file(
+                        self.client,
+                        dest_id,
+                        temp_files,
+                        caption=valid_caps,
+                        supports_streaming=True,
+                    )
+                    if CLEAN_RECENTS_MODE != "off" and sent:
+                        sent_items = sent if isinstance(sent, list) else [sent]
+                        for s_msg in sent_items:
+                            await cleanup_recents(self.client, getattr(s_msg, "media", None))
+                except MediaInvalidError as me:
+                    self.logger.warning(f"Downloaded album media invalid: {me}")
+                    fallback_text = "\n\n".join(c for c in captions if c)
+                    if fallback_text:
+                        await self.client.send_message(dest_id, fallback_text)
+                finally:
+                    for fp in temp_files:
+                        if fp and os.path.exists(fp):
+                            try:
+                                os.remove(fp)
+                            except OSError:
+                                pass
+            else:
+                fallback_text = "\n\n".join(c for c in captions if c)
+                if fallback_text:
+                    self.logger.warning(f"Album send failed ({type(e).__name__}: {e}); falling back to text")
+                    await self.client.send_message(dest_id, fallback_text)
+                else:
+                    raise
+
+    async def _send_media_safely(self, dest_id, msg, caption=None, source_chat=None):
+        """ارسال با حذف مدیای غیرقابل‌ارسال، دور زدن کانال‌های محافظت‌شده و fallback فوروارد/متنی."""
         fallback_text = caption or (getattr(msg, "text", None) or "")
         clean_media = sanitize_media(getattr(msg, "media", None))
         if clean_media is None:
@@ -101,7 +181,14 @@ class SaveFromLinkPlugin(BasePlugin):
             return
 
         try:
-            await send_media_clean(self.client, dest_id, clean_media, caption=caption)
+            await send_media_clean(
+                self.client,
+                dest_id,
+                clean_media,
+                caption=caption,
+                source_msg=msg,
+                source_chat=source_chat,
+            )
         except MediaInvalidError as e:
             self.logger.warning(f"MediaInvalidError msg_id={getattr(msg, 'id', '?')}: {e}")
             if fallback_text:

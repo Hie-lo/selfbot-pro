@@ -57,7 +57,6 @@ FAST_WORKERS = 4                           # حداکثر بافر رم: ۴ × �
 
 UNSENDABLE_MEDIA_TYPES = (
     types.MessageMediaEmpty,
-    types.MessageMediaWebPage,
     types.MessageMediaGame,
     types.MessageMediaInvoice,
     types.MessageMediaUnsupported,
@@ -66,10 +65,23 @@ UNSENDABLE_MEDIA_TYPES = (
 
 def sanitize_media(media):
     """
-    حذف انواع مدیای غیرقابل‌ارسال برای اکانت کاربری (WebPage/Game/Invoice/Unsupported)
-    تا Telethon با MediaInvalidError کرش نکند و به‌جای آن فقط متن/لینک ارسال شود.
+    پاکسازی مدیا قبل از ارسال:
+      - از MessageMediaWebPage در صورت وجود Photo/Document معتبر استخراج می‌کند؛ وگرنه None.
+      - مدیاهای غیرقابل‌ارسال (Game/Invoice/Unsupported/Empty) را None برمی‌گرداند.
+      - MessageMediaStory را برای تلاش ارسال/فوروارد نگه می‌دارد.
     """
-    if media is None or isinstance(media, UNSENDABLE_MEDIA_TYPES):
+    if media is None:
+        return None
+    if isinstance(media, types.MessageMediaWebPage):
+        wp = getattr(media, "webpage", None)
+        doc = getattr(wp, "document", None)
+        photo = getattr(wp, "photo", None)
+        if isinstance(doc, types.Document):
+            return types.MessageMediaDocument(document=doc)
+        if isinstance(photo, types.Photo):
+            return types.MessageMediaPhoto(photo=photo)
+        return None
+    if isinstance(media, UNSENDABLE_MEDIA_TYPES):
         return None
     return media
 
@@ -145,26 +157,50 @@ async def send_media_clean(
     client,
     dest,
     media,
-    caption: str = None,
+    caption: str | list | None = None,
     reply_to=None,
     mode: str = None,
     guard: "RecentsGuard" = None,
     orig_kind: str = "",
+    source_msg=None,
+    source_chat=None,
 ):
     """
-    ارسال مدیا با فیلتر مدیای غیرقابل‌ارسال، fallback متنی روی MediaInvalidError و پاکسازی Recents.
-    خروجی: پیام ارسال‌شده (یا None اگر نه مدیا معتبر بود و نه متن)
+    ارسال مدیا (تکی یا آلبوم/اسلاید) با پاکسازی مدیای غیرقابل‌ارسال،
+    fallback ثانویه با forward_messages (برای استوری و انواع پیچیده)، fallback متنی و پاکسازی Recents.
     """
-    media = sanitize_media(media)
-    if media is None:
-        if caption:
-            msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
-            return await client.send_message(dest, caption, **msg_kwargs)
-        return None
+    is_album = isinstance(media, (list, tuple))
+    if is_album:
+        cleaned_list = [sanitize_media(m) for m in media]
+        media = [m for m in cleaned_list if m is not None]
+        if not media:
+            text_fallback = (
+                "\n".join(c for c in caption if c).strip()
+                if isinstance(caption, (list, tuple))
+                else (caption or "")
+            )
+            if text_fallback:
+                msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+                return await client.send_message(dest, text_fallback, **msg_kwargs)
+            return None
+        if len(media) == 1:
+            media = media[0]
+            is_album = False
+            if isinstance(caption, (list, tuple)):
+                caption = next((c for c in caption if c), None) or (caption[0] if caption else None)
+    else:
+        media = sanitize_media(media)
+        if media is None:
+            if caption:
+                msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+                return await client.send_message(dest, caption, **msg_kwargs)
+            return None
 
     mode = (mode or CLEAN_RECENTS_MODE or "document").lower()
+    sample_items = media if is_album else [media]
     protect = mode != "off" and (
-        needs_recents_protection(media) or orig_kind in ("استیکر", "گیف")
+        any(needs_recents_protection(m) for m in sample_items)
+        or orig_kind in ("استیکر", "گیف")
     )
 
     kwargs = {}
@@ -183,34 +219,63 @@ async def send_media_clean(
     except (MediaInvalidError, TypeError, ValueError) as e:
         if isinstance(e, ValueError) and "input entity" in str(e).lower():
             raise
-        logger.warning(f"Media invalid/unsendable ({type(e).__name__}: {e}); falling back to text")
-        if caption:
+        logger.warning(f"Media send failed ({type(e).__name__}: {e}); trying secondary fallback")
+
+        # ۲) Fallback ثانویه: فوروارد مستقیم (برای Story و مدیاهای پیچیده)
+        if source_msg is not None and hasattr(client, "forward_messages"):
+            try:
+                msgs_arg = source_msg if isinstance(source_msg, (list, tuple)) else [source_msg]
+                fwd_kwargs = {"from_peer": source_chat} if source_chat is not None else {}
+                return await client.forward_messages(dest, messages=msgs_arg, **fwd_kwargs)
+            except FloodWaitError:
+                raise
+            except ValueError as ve:
+                if "input entity" in str(ve).lower():
+                    raise
+                logger.debug(f"forward_messages fallback failed: {ve}")
+            except Exception as fe:
+                logger.debug(f"forward_messages fallback skipped: {type(fe).__name__}: {fe}")
+
+        # ۳) Fallback نهایی: ارسال فقط متن/کپشن بدون فایل
+        text_fallback = (
+            "\n".join(c for c in caption if c).strip()
+            if isinstance(caption, (list, tuple))
+            else (caption or "")
+        )
+        if not text_fallback and source_msg is not None:
+            first_src = source_msg[0] if isinstance(source_msg, (list, tuple)) else source_msg
+            text_fallback = getattr(first_src, "text", None) or ""
+        if text_fallback:
             msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
-            return await client.send_message(dest, caption, **msg_kwargs)
+            return await client.send_message(dest, text_fallback, **msg_kwargs)
         return None
 
     if mode != "off":
-        sent_media = getattr(sent, "media", None)
-        detected_kind = orig_kind or media_kind(media) or (
-            media_kind(sent_media) if sent_media is not None else ""
-        )
-        should_clean = protect or (
-            sent_media is not None
-            and (is_sticker(sent_media) or is_animation(sent_media) or _has_video_attr(sent_media))
-        )
-        if should_clean:
+        sent_list = sent if isinstance(sent, (list, tuple)) else ([sent] if sent is not None else [])
+        for idx, s_msg in enumerate(sent_list):
+            sent_media = getattr(s_msg, "media", None)
+            src_item = sample_items[idx] if idx < len(sample_items) else sample_items[0]
+            detected_kind = orig_kind or media_kind(src_item) or (
+                media_kind(sent_media) if sent_media is not None else ""
+            )
+            should_clean = protect or (
+                sent_media is not None
+                and (is_sticker(sent_media) or is_animation(sent_media) or _has_video_attr(sent_media))
+            )
+            if not should_clean:
+                continue
             if guard is not None:
                 guard.submit(sent_media, kind=detected_kind, row=None)
                 if not detected_kind:
-                    guard.submit(sent_media or media)
+                    guard.submit(sent_media or src_item)
                 elif sent_media is not None and media_kind(sent_media) != detected_kind:
-                    guard.submit(media, kind=detected_kind)
+                    guard.submit(src_item, kind=detected_kind)
             else:
                 cleaned = False
                 if sent_media is not None:
                     cleaned = await cleanup_recents(client, sent_media, raise_on_flood=False)
-                if not cleaned and needs_recents_protection(media):
-                    await cleanup_recents(client, media, raise_on_flood=False)
+                if not cleaned and needs_recents_protection(src_item):
+                    await cleanup_recents(client, src_item, raise_on_flood=False)
                 if sent_media is not None and (
                     detected_kind in ("استیکر", "گیف")
                     or is_sticker(sent_media)
@@ -640,34 +705,18 @@ async def fast_upload_file(
     return InputSizedFile(file_id, part_count, file_name, md5=hash_md5, size=file_size)
 
 
-async def fast_send_file(client, dest, file, **kwargs):
-    """
-    ارسال فایل با آپلود استریم‌شده ۵۱۲ کیلوبایتی (برای فایل‌های محلی) و حفظ کامل ویژگی‌های Telethon.
-    """
-    if (
-        not isinstance(file, str)
-        or not os.path.isfile(file)
-        or not hasattr(client, "upload_file")
-    ):
-        return await client.send_file(dest, file, **kwargs)
+async def _prepare_upload_item(client, file, **kwargs):
+    """آماده‌سازی یک فایل محلی یا مدیا با آپلود موازی ۵۱۲ کیلوبایتی بدون تغییر رفتار برای فایل کوچک/مرجع."""
+    if not isinstance(file, str) or not os.path.isfile(file) or not hasattr(client, "upload_file"):
+        return file
 
     file_size = os.path.getsize(file)
     is_image = utils.is_image(file)
     force_document = bool(kwargs.get("force_document", False))
     as_image = is_image and not force_document
 
-    # عکس‌های کوچک را به مسیر استاندارد Telethon بسپار تا تغییر سایز تصویر حفظ شود
-    if as_image and file_size < FAST_TRANSFER_THRESHOLD:
-        return await client.send_file(dest, file, **kwargs)
-
-    send_kwargs = {
-        k: v for k, v in kwargs.items()
-        if k in (
-            "caption", "reply_to", "silent", "parse_mode", "buttons",
-            "clear_draft", "background", "schedule", "comment_to",
-            "formatting_entities", "allow_cache",
-        )
-    }
+    if as_image and file_size < FAST_TRANSFER_THRESHOLD and not kwargs.get("_force_album_item"):
+        return file
 
     if as_image:
         resized = await asyncio.to_thread(_resize_photo_if_needed, file, True)
@@ -682,8 +731,7 @@ async def fast_send_file(client, dest, file, **kwargs):
                     resized.close()
                 except Exception:
                     pass
-        media = types.InputMediaUploadedPhoto(handle, ttl_seconds=kwargs.get("ttl"))
-        return await client.send_file(dest, media, **send_kwargs)
+        return types.InputMediaUploadedPhoto(handle, ttl_seconds=kwargs.get("ttl"))
 
     attributes, mime_type = utils.get_attributes(
         file,
@@ -709,7 +757,7 @@ async def fast_send_file(client, dest, file, **kwargs):
     if mime_type.split("/")[0] != "video":
         nosound = None
 
-    media = types.InputMediaUploadedDocument(
+    return types.InputMediaUploadedDocument(
         file=handle,
         mime_type=mime_type,
         attributes=attributes,
@@ -718,7 +766,73 @@ async def fast_send_file(client, dest, file, **kwargs):
         ttl_seconds=kwargs.get("ttl"),
         nosound_video=nosound,
     )
-    return await client.send_file(dest, media, **send_kwargs)
+
+
+async def fast_send_file(client, dest, file, **kwargs):
+    """
+    ارسال فایل تکی یا لیست مدیا (آلبوم/اسلاید) با آپلود استریم‌شده ۵۱۲ کیلوبایتی.
+    """
+    send_kwargs = {
+        k: v for k, v in kwargs.items()
+        if k in (
+            "caption", "reply_to", "silent", "parse_mode", "buttons",
+            "clear_draft", "background", "schedule", "comment_to",
+            "formatting_entities", "allow_cache",
+            "force_document", "supports_streaming", "ttl",
+        )
+    }
+
+    if isinstance(file, (list, tuple)):
+        if not file:
+            return None
+        album_prep_kwargs = dict(kwargs, _force_album_item=True)
+        prepared = []
+        for item in file:
+            if item is None:
+                continue
+            prepared.append(await _prepare_upload_item(client, item, **album_prep_kwargs))
+        if not prepared:
+            return None
+        # تلگرام در هر SendMultiMediaRequest حداکثر ۱۰ آیتم می‌پذیرد
+        cap = kwargs.get("caption")
+        results = []
+        for idx in range(0, len(prepared), 10):
+            chunk = prepared[idx : idx + 10]
+            chunk_kwargs = dict(send_kwargs)
+            if isinstance(cap, (list, tuple)):
+                chunk_kwargs["caption"] = list(cap[idx : idx + 10])
+            elif idx > 0:
+                chunk_kwargs.pop("caption", None)
+            arg = chunk[0] if len(chunk) == 1 else chunk
+            res = await client.send_file(dest, arg, **chunk_kwargs)
+            if isinstance(res, list):
+                results.extend(res)
+            elif res is not None:
+                results.append(res)
+        return results
+
+    if (
+        not isinstance(file, str)
+        or not os.path.isfile(file)
+        or not hasattr(client, "upload_file")
+    ):
+        return await client.send_file(dest, file, **kwargs)
+
+    file_size = os.path.getsize(file)
+    is_image = utils.is_image(file)
+    force_document = bool(kwargs.get("force_document", False))
+    as_image = is_image and not force_document
+
+    # عکس‌های کوچک را به مسیر استاندارد Telethon بسپار تا تغییر سایز تصویر حفظ شود
+    if as_image and file_size < FAST_TRANSFER_THRESHOLD:
+        return await client.send_file(dest, file, **kwargs)
+
+    media = await _prepare_upload_item(client, file, **kwargs)
+    single_send_kwargs = {
+        k: v for k, v in send_kwargs.items()
+        if k not in ("force_document", "supports_streaming", "ttl")
+    }
+    return await client.send_file(dest, media, **single_send_kwargs)
 
 
 async def fast_download_media(
