@@ -97,6 +97,10 @@ def row_to_dict(obj) -> dict | None:
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index("idx_users_tgid", "telegram_id"),
+        Index("idx_users_phone", "phone_hash"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
@@ -108,14 +112,10 @@ class User(Base):
     plan_expires_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
+    has_ai_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
-
-    __table_args__ = (
-        Index("idx_users_tgid", "telegram_id"),
-        Index("idx_users_phone", "phone_hash"),
-    )
 
 
 class AccountSession(Base):

@@ -365,7 +365,11 @@ async def render_admin_user(query, db_user_id: int):
             features=enabled,
         ),
         reply_markup=admin_user_kb(
-            user["telegram_id"], bool(user.get("is_banned")), PLANS
+            user["telegram_id"],
+            bool(user.get("is_banned")),
+            PLANS,
+            has_ai_access=bool(user.get("has_ai_access")),
+            user_id=user["id"],
         ),
         parse_mode="HTML",
     )
@@ -486,6 +490,38 @@ async def cb_admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer(
         "🚫 مسدود شد" if new_state else "✅ رفع مسدودی شد",
+        show_alert=True,
+    )
+    await render_admin_user(query, user["id"])
+
+
+async def cb_admin_ai_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تغییر وضعیت دسترسی AI یک کاربر از پنل ادمین"""
+    query = update.callback_query
+
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+
+    try:
+        target_id = int((query.data or "").replace("admai_", "", 1))
+    except ValueError:
+        await query.answer("❌ شناسه نامعتبر", show_alert=True)
+        return
+
+    user = await db.get_user_by_db_id(target_id) or await db.get_user(target_id)
+    if not user:
+        await query.answer("❌ کاربر پیدا نشد", show_alert=True)
+        return
+
+    new_state = await db.toggle_ai_access(user["id"])
+    await db.audit_log(
+        user["id"],
+        "admin_ai_access",
+        f"has_ai_access={new_state} by {update.effective_user.id}",
+    )
+    await query.answer(
+        "🟢 دسترسی AI فعال شد" if new_state else "🔴 دسترسی AI غیرفعال شد",
         show_alert=True,
     )
     await render_admin_user(query, user["id"])

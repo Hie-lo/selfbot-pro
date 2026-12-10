@@ -20,6 +20,7 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    text as sa_text,
     update,
 )
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -30,7 +31,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from config import DB_DSN
+from config import ADMIN_TELEGRAM_ID, DB_DSN
 from database.models import (
     AccountSession,
     AiMemory,
@@ -89,6 +90,14 @@ async def init_db() -> None:
     )
     async with _engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    # مهاجرت امن برای دیتابیس‌های موجود بدون پاک شدن داده‌ها
+    try:
+        async with _engine.begin() as conn:
+            await conn.execute(
+                sa_text("ALTER TABLE users ADD COLUMN has_ai_access BOOLEAN DEFAULT 0")
+            )
+    except Exception:
+        pass
     logger.info("Database ready")
 
 
@@ -133,6 +142,7 @@ async def create_user(
     telegram_id: int, first_name: str = "", username: str = ""
 ) -> dict:
     now = utcnow()
+    default_ai = bool(ADMIN_TELEGRAM_ID and int(telegram_id) == int(ADMIN_TELEGRAM_ID))
     async with _session() as s:
         stmt = (
             sqlite_insert(User)
@@ -140,6 +150,7 @@ async def create_user(
                 telegram_id=telegram_id,
                 first_name=first_name,
                 username=username,
+                has_ai_access=default_ai,
                 created_at=now,
                 last_seen_at=now,
             )
@@ -165,7 +176,7 @@ async def get_user(telegram_id: int) -> dict | None:
 
 _USER_COLUMNS = {
     "first_name", "username", "plan", "plan_expires_at",
-    "is_active", "is_banned", "language", "last_seen_at", "phone_hash",
+    "is_active", "is_banned", "has_ai_access", "language", "last_seen_at", "phone_hash",
 }
 
 
@@ -260,6 +271,19 @@ async def set_user_banned(telegram_id: int, banned: bool) -> None:
         await s.execute(
             update(User).where(User.telegram_id == telegram_id).values(is_banned=banned)
         )
+
+
+async def toggle_ai_access(user_id: int) -> bool:
+    """تغییر وضعیت دسترسی AI کاربر بر اساس شناسه دیتابیس و برگرداندن مقدار جدید."""
+    async with _session() as s:
+        res = await s.execute(select(User).where(User.id == user_id))
+        user = res.scalar_one_or_none()
+        if user is None:
+            return False
+        new_val = not bool(user.has_ai_access)
+        user.has_ai_access = new_val
+        await s.flush()
+        return new_val
 
 
 async def set_user_plan(

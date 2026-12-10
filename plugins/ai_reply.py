@@ -482,6 +482,9 @@ class AiReplyPlugin(BasePlugin):
             return
         if not event.sender_id or event.sender_id == self._my_id:
             return
+        user = await db.get_user_by_db_id(self.user_id)
+        if not user or not user.get("has_ai_access"):
+            return
 
         chat_id = event.chat_id
         sender_id = event.sender_id

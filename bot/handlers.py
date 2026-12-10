@@ -81,6 +81,7 @@ from bot.admin import (
     cb_admin_grant,
     cb_admin_cancel_sub,
     cb_admin_ban,
+    cb_admin_ai_access,
     handle_reject_reason,
 )
 from core.security import (
@@ -1717,6 +1718,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_grant, pattern=r"^admsub_"))
     app.add_handler(CallbackQueryHandler(cb_admin_cancel_sub, pattern=r"^admcancel_"))
     app.add_handler(CallbackQueryHandler(cb_admin_ban, pattern=r"^admban_"))
+    app.add_handler(CallbackQueryHandler(cb_admin_ai_access, pattern=r"^admai_\d+$"))
 
     # ── 5. فوروارد محتوا ──
     app.add_handler(CallbackQueryHandler(cb_fwd_start, pattern="^fwd_start$"))

@@ -388,7 +388,13 @@ def admin_users_kb(users: list, page: int, per_page: int, total: int) -> InlineK
     return InlineKeyboardMarkup(buttons)
 
 
-def admin_user_kb(telegram_id: int, is_banned: bool, plans: dict) -> InlineKeyboardMarkup:
+def admin_user_kb(
+    telegram_id: int,
+    is_banned: bool,
+    plans: dict,
+    has_ai_access: bool = False,
+    user_id: int | None = None,
+) -> InlineKeyboardMarkup:
     """دکمه‌های مدیریت یک مشتری"""
     buttons = []
     for key, plan in plans.items():
@@ -398,6 +404,11 @@ def admin_user_kb(telegram_id: int, is_banned: bool, plans: dict) -> InlineKeybo
                 callback_data=f"admsub_{telegram_id}_{key}",
             )
         ])
+    ai_text = "🟢 AI Access: ON" if has_ai_access else "🔴 AI Access: OFF"
+    ai_target = user_id if user_id is not None else telegram_id
+    buttons.append([
+        InlineKeyboardButton(ai_text, callback_data=f"admai_{ai_target}"),
+    ])
     buttons.append([
         InlineKeyboardButton("➖ لغو اشتراک", callback_data=f"admcancel_{telegram_id}"),
     ])
@@ -405,8 +416,9 @@ def admin_user_kb(telegram_id: int, is_banned: bool, plans: dict) -> InlineKeybo
     buttons.append([
         InlineKeyboardButton(ban_text, callback_data=f"admban_{telegram_id}"),
     ])
+    refresh_target = user_id if user_id is not None else telegram_id
     buttons.append([
-        InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"admin_user_{telegram_id}"),
+        InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"admin_user_{refresh_target}"),
         InlineKeyboardButton("🔙 بازگشت", callback_data="admin_users_0"),
     ])
     return InlineKeyboardMarkup(buttons)
