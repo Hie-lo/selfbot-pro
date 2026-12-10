@@ -275,6 +275,19 @@ async def main():
     finally:
         ad_mod.resolve_storage_peer = orig_resolve
 
+    # 12) اعتبارسنجی لینک‌های تلگرام با پارامتر کوئری (?single, ?thread=89) و تاپیک
+    from core.security import validate_telegram_link, validate_telegram_chat_link, extract_invite_hash
+    assert validate_telegram_link("https://t.me/pishiiii_nia/259?single") == ("pishiiii_nia", 259)
+    assert validate_telegram_link("https://t.me/username/123?single") == ("username", 123)
+    assert validate_telegram_link("https://t.me/c/12345/67?thread=89") == ("12345", 67)
+    assert validate_telegram_link("https://t.me/c/12345/10/67?single") == ("12345", 67)
+    assert validate_telegram_link("t.me/pishiiii_nia/259/?single#frag") == ("pishiiii_nia", 259)
+    assert validate_telegram_link("https://t.me/c/12345") is None
+    assert validate_telegram_link("https://t.me/joinchat/123456") is None
+    assert validate_telegram_chat_link("https://t.me/pishiiii_nia/259?single") == "pishiiii_nia"
+    assert validate_telegram_chat_link("https://t.me/c/12345/67?thread=89") == "12345"
+    assert extract_invite_hash("https://t.me/+AbCdEfGhIj?single") == "AbCdEfGhIj"
+
     print("Fast transfer & recents cleanup unit tests passed OK")
 
 

@@ -106,16 +106,27 @@ def validate_url(url: str) -> str | None:
     return None
 
 
+def _strip_url_query_and_fragment(url: str) -> str:
+    """حذف پارامترهای کوئری (?...)، فرگمنت (#...) و اسلش‌های انتهایی لینک."""
+    cleaned = (url or "").strip()
+    cleaned = re.split(r"[?#]", cleaned, maxsplit=1)[0]
+    return cleaned.rstrip("/")
+
+
 def validate_telegram_link(url: str):
-    cleaned = url.strip()
-    # https://t.me/channel/123
+    cleaned = _strip_url_query_and_fragment(url)
+    # https://t.me/channel/123  یا  https://t.me/channel/topic/123
     m = re.match(
-        r"^https?://t\.me/([a-zA-Z]\w{3,})/(\d+)$", cleaned
+        r"^(?:https?://)?(?:t|telegram)\.me/([a-zA-Z]\w{3,})(?:/\d+)?/(\d+)$",
+        cleaned,
     )
-    if m:
+    if m and m.group(1).lower() != "joinchat":
         return m.group(1), int(m.group(2))
-    # https://t.me/c/123456/789
-    m = re.match(r"^https?://t\.me/c/(\d+)/(\d+)$", cleaned)
+    # https://t.me/c/123456/789  یا  https://t.me/c/123456/topic/789
+    m = re.match(
+        r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)(?:/\d+)?/(\d+)$",
+        cleaned,
+    )
     if m:
         return m.group(1), int(m.group(2))
     return None
@@ -127,9 +138,9 @@ def extract_invite_hash(text: str) -> str | None:
 
     پشتیبانی: t.me/+AbCdEf، t.me/joinchat/AbCdEf و خودِ هش خام.
     """
-    cleaned = (text or "").strip().rstrip("/")
+    cleaned = _strip_url_query_and_fragment(text)
 
-    m = re.match(r"^(?:https?://)?t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]{8,})$", cleaned)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/(?:\+|joinchat/)([A-Za-z0-9_-]{8,})$", cleaned)
     if m:
         return m.group(1)
 
@@ -151,19 +162,19 @@ def validate_telegram_chat_link(url: str) -> str | None:
     پشتیبانی: t.me/name · t.me/name/123 · t.me/c/123/456 ·
               t.me/+hash · t.me/joinchat/hash
     """
-    cleaned = (url or "").strip().rstrip("/")
+    cleaned = _strip_url_query_and_fragment(url)
 
     invite = extract_invite_hash(cleaned)
     if invite:
         return f"+{invite}"
 
     # https://t.me/channel  یا  https://t.me/channel/123
-    m = re.match(r"^https?://t\.me/([a-zA-Z]\w{3,})(?:/\d+)?$", cleaned)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/([a-zA-Z]\w{3,})(?:/\d+)*$", cleaned)
     if m:
         return m.group(1)
 
     # https://t.me/c/123456  یا  https://t.me/c/123456/789
-    m = re.match(r"^https?://t\.me/c/(\d+)(?:/\d+)?$", cleaned)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d+)(?:/\d+)*$", cleaned)
     if m:
         return m.group(1)
 

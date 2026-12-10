@@ -92,7 +92,10 @@ class SaveFromLinkPlugin(BasePlugin):
 
         self._add_handler(
             save_cmd,
-            events.NewMessage(pattern=r"^\.ذخیره\s+(https?://t\.me/.+)$", outgoing=True),
+            events.NewMessage(
+                pattern=r"^\.ذخیره\s+((?:https?://)?(?:t|telegram)\.me/\S+)\s*$",
+                outgoing=True,
+            ),
         )
 
         self.logger.info("loaded")
