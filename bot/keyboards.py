@@ -350,11 +350,16 @@ def admin_review_kb(req_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
-def admin_menu_kb(pending: int = 0) -> InlineKeyboardMarkup:
+def admin_menu_kb(pending: int = 0, trans_engine: str = "library") -> InlineKeyboardMarkup:
     pend_text = f"📥 درخواست‌های اشتراک ({pending})" if pending else "📥 درخواست‌های اشتراک"
+    engine_label = "AI" if trans_engine == "ai" else "Library"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(pend_text, callback_data="admin_requests")],
         [InlineKeyboardButton("👥 مدیریت مشتریان", callback_data="admin_users_0")],
+        [InlineKeyboardButton(
+            f"🔄 موتور ترجمه: {engine_label}",
+            callback_data="admin_toggle_trans_engine",
+        )],
         [InlineKeyboardButton("📊 آمار", callback_data="admin_stats")],
         [InlineKeyboardButton("🔙 بازگشت", callback_data="back_main")],
     ])

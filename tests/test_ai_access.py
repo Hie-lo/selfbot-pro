@@ -158,6 +158,23 @@ async def main():
             assert prof_calls == []
         finally:
             db.get_ai_profile = orig_get_prof
+
+        # 6) موتور ترجمه‌ی سراسری در FeatureToggle و تاگل پنل ادمین
+        assert await db.get_translation_engine() == "library"
+        assert await db.toggle_translation_engine() == "ai"
+        assert await db.get_translation_engine() == "ai"
+
+        q_eng = _FakeQuery("admin_toggle_trans_engine", 42)
+        upd_eng = type("Upd", (), {"callback_query": q_eng, "effective_user": q_eng.from_user})()
+        await admin_mod.cb_admin_toggle_trans_engine(upd_eng, None)
+        assert await db.get_translation_engine() == "library"
+        assert "🔄 موتور ترجمه: Library" in str(q_eng.edits[0][1])
+
+        q_eng2 = _FakeQuery("admin_toggle_trans_engine", 42)
+        upd_eng2 = type("Upd", (), {"callback_query": q_eng2, "effective_user": q_eng2.from_user})()
+        await admin_mod.cb_admin_toggle_trans_engine(upd_eng2, None)
+        assert await db.get_translation_engine() == "ai"
+        assert "🔄 موتور ترجمه: AI" in str(q_eng2.edits[0][1])
     finally:
         await db.close_db()
         try:

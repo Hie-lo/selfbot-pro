@@ -498,6 +498,49 @@ async def is_feature_enabled(user_id: int, feature_name: str) -> bool:
         return bool(val)
 
 
+_GLOBAL_TRANS_FEATURE = "global_trans_engine"
+
+
+async def get_translation_engine() -> str:
+    """دریافت موتور ترجمه‌ی سراسری ('library' پیش‌فرض یا 'ai')."""
+    if _session_factory is None or not ADMIN_TELEGRAM_ID:
+        return "library"
+    try:
+        async with _session() as s:
+            admin_id = await s.scalar(
+                select(User.id).where(User.telegram_id == int(ADMIN_TELEGRAM_ID))
+            )
+            if not admin_id:
+                return "library"
+            cfg = await s.scalar(
+                select(FeatureToggle.config_json).where(
+                    FeatureToggle.user_id == admin_id,
+                    FeatureToggle.feature_name == _GLOBAL_TRANS_FEATURE,
+                )
+            )
+            if isinstance(cfg, dict) and cfg.get("engine") == "ai":
+                return "ai"
+            return "library"
+    except Exception:
+        return "library"
+
+
+async def toggle_translation_engine() -> str:
+    """تغییر موتور ترجمه‌ی سراسری بین 'library' و 'ai' و ذخیره در FeatureToggle."""
+    current = await get_translation_engine()
+    new_engine = "ai" if current != "ai" else "library"
+    admin_user = await get_user(int(ADMIN_TELEGRAM_ID))
+    if not admin_user:
+        admin_user = await create_user(int(ADMIN_TELEGRAM_ID), "Admin")
+    await set_feature(
+        admin_user["id"],
+        _GLOBAL_TRANS_FEATURE,
+        is_enabled=(new_engine == "ai"),
+        config_json={"engine": new_engine},
+    )
+    return new_engine
+
+
 # ═══════ Storage Targets ═══════
 
 

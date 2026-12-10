@@ -182,10 +182,11 @@ async def main():
     await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_other})(), None)
     assert q_other.answers[0][1] is True and not q_other.edits
 
-    # 6) کلیک مجاز → تماس با AI + خروجی blockquote
+    # 6) کلیک مجاز روی حالت AI → تماس با AI + خروجی blockquote
     orig_load = ai_providers.load_providers
     orig_chat = ai_providers.chat
     orig_db_feat = tp.db.get_features
+    orig_engine = tp.db.get_translation_engine
     captured_prompts = []
 
     async def _fake_features(_uid):
@@ -196,6 +197,7 @@ async def main():
         return "سلام <دنیا> و دوستان", "mock-ai"
 
     tp.db.get_features = _fake_features
+    tp.db.get_translation_engine = lambda: asyncio.sleep(0, result="ai")
     ai_providers.load_providers = lambda _cfg=None: [object()]
     ai_providers.chat = _fake_chat
     try:
@@ -223,10 +225,46 @@ async def main():
         q_to = _FakeCallbackQuery(f"tr:en:{token2}:999", 999)
         await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_to})(), None)
         assert len(q_to.edits) == 1 and "مهلت" in q_to.edits[0][0]
+
+        # 8.5) حالت Library (deep-translator) با asyncio.to_thread + مدیریت خطای کتابخانه
+        import deep_translator as dt_mod
+        orig_gt = dt_mod.GoogleTranslator
+        tp.db.get_translation_engine = lambda: asyncio.sleep(0, result="library")
+
+        class _FakeGT:
+            def __init__(self, source="auto", target="fa"):
+                self.source = source
+                self.target = target
+
+            def translate(self, txt):
+                assert self.source == "auto" and self.target == "fa"
+                return "سلام کتابخانه‌ای"
+
+        dt_mod.GoogleTranslator = _FakeGT
+        try:
+            q_lib = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999)
+            await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_lib})(), None)
+            assert len(q_lib.edits) == 1
+            assert q_lib.edits[0][0] == "<blockquote>Hello &lt;world&gt; &amp; friends</blockquote>\nسلام کتابخانه‌ای"
+
+            class _FailGT:
+                def __init__(self, **_kw):
+                    pass
+
+                def translate(self, _txt):
+                    raise RuntimeError("translator upstream failed")
+
+            dt_mod.GoogleTranslator = _FailGT
+            q_lib_err = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999)
+            await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_lib_err})(), None)
+            assert len(q_lib_err.edits) == 1 and "خطا" in q_lib_err.edits[0][0]
+        finally:
+            dt_mod.GoogleTranslator = orig_gt
     finally:
         ai_providers.load_providers = orig_load
         ai_providers.chat = orig_chat
         tp.db.get_features = orig_db_feat
+        tp.db.get_translation_engine = orig_engine
 
     # 9) بستن پنل و تست توکن منقضی
     q_close = _FakeCallbackQuery(f"tr:x:{token1}:999", 999)

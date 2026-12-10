@@ -46,19 +46,34 @@ def _display_name(user: dict) -> str:
 # ═══════════════════════════════════
 
 
+async def _render_admin_menu(query) -> None:
+    pending = await db.count_pending_requests()
+    engine = await db.get_translation_engine()
+    await query.edit_message_text(
+        t("admin_panel", pending=pending),
+        reply_markup=admin_menu_kb(pending, engine),
+        parse_mode="HTML",
+    )
+
+
 async def cb_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
     await query.answer()
+    await _render_admin_menu(query)
 
-    pending = await db.count_pending_requests()
-    await query.edit_message_text(
-        t("admin_panel", pending=pending),
-        reply_markup=admin_menu_kb(pending),
-        parse_mode="HTML",
-    )
+
+async def cb_admin_toggle_trans_engine(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    new_engine = await db.toggle_translation_engine()
+    label = "AI" if new_engine == "ai" else "Library"
+    await query.answer(f"🔄 موتور ترجمه: {label}", show_alert=True)
+    await _render_admin_menu(query)
 
 
 async def cb_admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):

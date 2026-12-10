@@ -82,6 +82,7 @@ from bot.admin import (
     cb_admin_cancel_sub,
     cb_admin_ban,
     cb_admin_ai_access,
+    cb_admin_toggle_trans_engine,
     handle_reject_reason,
 )
 from core.security import (
@@ -1709,6 +1710,7 @@ def register_handlers(app: Application):
 
     # ── 4. پنل ادمین ──
     app.add_handler(CallbackQueryHandler(cb_admin, pattern="^admin$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_toggle_trans_engine, pattern="^admin_toggle_trans_engine$"))
     app.add_handler(CallbackQueryHandler(cb_admin_stats, pattern="^admin_stats$"))
     app.add_handler(CallbackQueryHandler(cb_admin_requests, pattern="^admin_requests$"))
     app.add_handler(CallbackQueryHandler(cb_admin_users, pattern=r"^admin_users_\d+$"))

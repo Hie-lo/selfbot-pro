@@ -170,6 +170,30 @@ async def _load_user_ai_config(user_db_id: int | None, owner_tg_id: int) -> dict
     return None
 
 
+async def translate_with_library(text: str, target_lang_code: str) -> tuple[str | None, str]:
+    """ترجمه رایگان و غیرمسدودکننده با کتابخانه deep-translator (در ترد جدا)."""
+    try:
+        from deep_translator import GoogleTranslator
+    except ImportError:
+        return None, "کتابخانه deep-translator نصب نیست."
+
+    def _run() -> str | None:
+        return GoogleTranslator(source="auto", target=target_lang_code).translate(text)
+
+    try:
+        result = await asyncio.wait_for(asyncio.to_thread(_run), timeout=AI_TRANSLATE_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.warning(f"Translation library request timed out after {AI_TRANSLATE_TIMEOUT}s")
+        return None, "مهلت پاسخ سرویس ترجمه تمام شد؛ دوباره امتحان کن."
+    except Exception as e:
+        logger.warning(f"Translation library error: {type(e).__name__}: {e}")
+        return None, f"خطا در سرویس ترجمه ({type(e).__name__})."
+
+    if not result or not str(result).strip():
+        return None, "سرویس ترجمه پاسخی برنگرداند؛ دوباره امتحان کن."
+    return str(result).strip(), ""
+
+
 async def translate_with_ai(
     user_db_id: int | None,
     owner_tg_id: int,
@@ -285,12 +309,16 @@ async def cb_translate_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-        translated, err_msg = await translate_with_ai(
-            entry.get("user_db_id"),
-            owner,
-            entry["text"],
-            lang_name,
-        )
+        engine = await db.get_translation_engine()
+        if engine == "library":
+            translated, err_msg = await translate_with_library(entry["text"], lang_code)
+        else:
+            translated, err_msg = await translate_with_ai(
+                entry.get("user_db_id"),
+                owner,
+                entry["text"],
+                lang_name,
+            )
         if not translated:
             snippet = html.escape(_snippet(entry["text"]))
             err_html = (
