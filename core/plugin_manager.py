@@ -40,6 +40,7 @@ _PLUGIN_IMPORTS = {
     "ChannelMonitorPlugin": ("plugins.channel_monitor", "ChannelMonitorPlugin"),
     "UserInfoPlugin": ("plugins.user_info", "UserInfoPlugin"),
     "TranslatePlugin": ("plugins.translate", "TranslatePlugin"),
+    "SpamPlugin": ("plugins.spam", "SpamPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -55,6 +56,7 @@ ALWAYS_ON_PLUGINS = {
     "typing_animation": TypingPlugin,
     "user_info": UserInfoPlugin,
     "translate": TranslatePlugin,
+    "spam": SpamPlugin,
 }
 
 

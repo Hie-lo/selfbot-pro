@@ -37,29 +37,39 @@ class DicePlugin(BasePlugin):
             if reply_msg:
                 reply_to = reply_msg.id
 
-        await event.delete()
+        try:
+            await event.delete()
+        except Exception:
+            pass
 
         for _ in range(max_attempts):
             try:
                 kwargs = {"file": InputMediaDice(emoji)}
                 if reply_to:
                     kwargs["reply_to"] = reply_to
-                msg = await self.client.send_message(event.chat_id, **kwargs)
+                sent_msg = await self.client.send_message(event.chat_id, **kwargs)
             except FloodWaitError as e:
                 if e.seconds > 60:
                     self.logger.warning(f"Dice stopped due to FloodWait {e.seconds}s")
                     return
-                await asyncio.sleep(e.seconds)
+                await asyncio.sleep(e.seconds + 1)
                 continue
             except Exception as e:
                 self.logger.error(f"Dice send error: {e}")
                 return
 
-            if hasattr(msg.media, "value") and msg.media.value == target:
+            rolled = getattr(getattr(sent_msg, "media", None), "value", None)
+            if rolled == target:
                 break
 
             try:
-                await msg.delete()
+                await sent_msg.delete()
+            except FloodWaitError as e:
+                await asyncio.sleep(min(e.seconds + 1, 30))
+                try:
+                    await sent_msg.delete()
+                except Exception:
+                    pass
             except Exception:
                 pass
             await asyncio.sleep(delay)

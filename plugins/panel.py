@@ -44,13 +44,15 @@ FEATURE_NAMES = {
     "ai_reply": "🧠 پاسخ هوشمند",
     "channel_monitor": "📡 مانیتور",
     "translate": "🌐 ترجمه هوشمند",
+    "spam": "🔁 اسپم متن",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
 # باید با core.plugin_manager.ALWAYS_ON_PLUGINS یکی باشد (پنل خودش نمایش
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
-             "forward_channel", "typing_animation", "user_info", "translate"}
+             "forward_channel", "typing_animation", "user_info", "translate",
+             "spam"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -75,6 +77,7 @@ _MANUAL_NAMES = {
     "پاسخ هوشمند": "ai_reply",
     "مانیتور": "channel_monitor",
     "ترجمه": "translate",
+    "اسپم": "spam",
 }
 
 
