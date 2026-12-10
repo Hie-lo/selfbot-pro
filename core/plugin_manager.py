@@ -39,6 +39,7 @@ _PLUGIN_IMPORTS = {
     "AutoResponsePlugin": ("plugins.auto_response", "AutoResponsePlugin"),
     "ChannelMonitorPlugin": ("plugins.channel_monitor", "ChannelMonitorPlugin"),
     "UserInfoPlugin": ("plugins.user_info", "UserInfoPlugin"),
+    "TranslatePlugin": ("plugins.translate", "TranslatePlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -53,6 +54,7 @@ ALWAYS_ON_PLUGINS = {
     "panel": PanelPlugin,
     "typing_animation": TypingPlugin,
     "user_info": UserInfoPlugin,
+    "translate": TranslatePlugin,
 }
 
 

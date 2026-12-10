@@ -90,6 +90,7 @@ from core.security import (
     hash_phone,
 )
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
+from bot.translate_panel import cb_translate_pick, inline_translate
 from core.crypto import encrypt, decrypt
 from core import client_manager, access
 
@@ -1695,6 +1696,10 @@ def register_handlers(app: Application):
 
     # راهنمای inline (پشتوانه‌ی `.راهنما` در همه‌ی چت‌ها)
     app.add_handler(InlineQueryHandler(inline_help, pattern=r"^help"))
+
+    # ترجمه هوشمند inline (پشتوانه‌ی `.ترجمه` و `.tr`)
+    app.add_handler(CallbackQueryHandler(cb_translate_pick, pattern=r"^tr:"))
+    app.add_handler(InlineQueryHandler(inline_translate, pattern=r"^tr(?:\s|$)"))
 
     # ── 3. خرید اشتراک ──
     app.add_handler(CallbackQueryHandler(cb_buy_plan, pattern=r"^buyplan_"))
