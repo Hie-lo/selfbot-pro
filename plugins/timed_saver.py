@@ -8,13 +8,14 @@
 import os
 from datetime import datetime, timezone
 from telethon import events
+from telethon.errors import MediaInvalidError
 from plugins.base import (
     BasePlugin,
     resolve_display_name,
     resolve_storage_peer,
     send_with_peer_fallback,
 )
-from core.media import cleanup_recents, fast_download_media, fast_send_file
+from core.media import cleanup_recents, fast_download_media, fast_send_file, sanitize_media
 from database import db
 from config import CLEAN_RECENTS_MODE, DOWNLOADS_DIR
 
@@ -70,16 +71,17 @@ class TimedSaverPlugin(BasePlugin):
             os.makedirs(folder, exist_ok=True)
 
             media_path = None
-            try:
-                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-                fp = await fast_download_media(self.client, event.message, folder)
-                if fp:
-                    ext = os.path.splitext(fp)[1]
-                    new_path = os.path.join(folder, f"{ts}_{msg_id}{ext}")
-                    os.replace(fp, new_path)
-                    media_path = new_path
-            except Exception as e:
-                self.logger.error(f"Timed download failed: {e}")
+            if sanitize_media(event.message.media) is not None:
+                try:
+                    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                    fp = await fast_download_media(self.client, event.message, folder)
+                    if fp:
+                        ext = os.path.splitext(fp)[1]
+                        new_path = os.path.join(folder, f"{ts}_{msg_id}{ext}")
+                        os.replace(fp, new_path)
+                        media_path = new_path
+                except Exception as e:
+                    self.logger.error(f"Timed download failed: {e}")
 
             try:
                 inserted = await db.save_message_record(
@@ -136,13 +138,17 @@ class TimedSaverPlugin(BasePlugin):
             try:
                 async def _do_send(peer):
                     if media_path and os.path.exists(media_path):
-                        return await fast_send_file(
-                            self.client,
-                            peer,
-                            media_path,
-                            caption=caption,
-                            supports_streaming=True,
-                        )
+                        try:
+                            return await fast_send_file(
+                                self.client,
+                                peer,
+                                media_path,
+                                caption=caption,
+                                supports_streaming=True,
+                            )
+                        except MediaInvalidError as me:
+                            self.logger.warning(f"Timed media invalid ({me}); falling back to text")
+                            return await self.client.send_message(peer, caption)
                     return await self.client.send_message(peer, caption)
 
                 sent = await send_with_peer_fallback(

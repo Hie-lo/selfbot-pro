@@ -23,11 +23,14 @@ os.environ.setdefault("ENCRYPTION_KEY", "pX3q1n2ZfJm6c0Yw4tY9sQk0gk8e3m3yF6Qe9m0
 
 from telethon import types
 from telethon.client.downloads import DownloadMethods
+from telethon.errors import MediaInvalidError
 from telethon.tl.functions.messages import SaveGifRequest, SaveRecentStickerRequest
 from core.media import (
     cleanup_recents,
     fast_download_media,
     fast_upload_file,
+    sanitize_media,
+    send_media_clean,
     unsave_by_reference,
 )
 
@@ -36,12 +39,26 @@ class _FakeTransferClient:
     _get_kind_and_names = staticmethod(DownloadMethods._get_kind_and_names)
     _get_proper_filename = staticmethod(DownloadMethods._get_proper_filename)
 
-    def __init__(self, remote_blob: bytes = b"", raise_on_unsave: bool = False):
+    def __init__(self, remote_blob: bytes = b"", raise_on_unsave: bool = False,
+                 raise_media_invalid: bool = False):
         self.remote_blob = remote_blob
         self.uploaded_parts: dict[int, bytes] = {}
         self.upload_calls = []
         self.requests = []
+        self.sent_messages = []
+        self.sent_files = []
         self.raise_on_unsave = raise_on_unsave
+        self.raise_media_invalid = raise_media_invalid
+
+    async def send_message(self, dest, text, **kwargs):
+        self.sent_messages.append((dest, text))
+        return True
+
+    async def send_file(self, dest, media, **kwargs):
+        if self.raise_media_invalid:
+            raise MediaInvalidError(None)
+        self.sent_files.append((dest, media))
+        return True
 
     async def upload_file(self, file_path, *, part_size_kb=None, **kwargs):
         self.upload_calls.append((file_path, part_size_kb))
@@ -142,6 +159,26 @@ async def main():
     rc_err = _FakeTransferClient(raise_on_unsave=True)
     assert await cleanup_recents(rc_err, sticker_media, gif_media) is False
     assert await unsave_by_reference(rc_err, 99, 88, b"ref", "استیکر") is False
+
+    # 7) فیلتر مدیای غیرقابل‌ارسال + fallback متنی روی MediaInvalidError
+    for bad in (
+        types.MessageMediaWebPage(types.WebPageEmpty(1)),
+        types.MessageMediaGame(types.Game(1, 2, "g", "t", "d", types.PhotoEmpty(1))),
+        types.MessageMediaInvoice("t", "d", types.Invoice("USD", []), 1, False),
+        types.MessageMediaUnsupported(),
+        types.MessageMediaEmpty(),
+    ):
+        assert sanitize_media(bad) is None
+        wc = _FakeTransferClient()
+        await send_media_clean(wc, 42, bad, caption="https://example.com")
+        assert len(wc.sent_files) == 0 and wc.sent_messages == [(42, "https://example.com")]
+
+    from plugins.anti_delete import _extract_light_media
+    assert _extract_light_media(types.MessageMediaWebPage(types.WebPageEmpty(1))) == (None, "", None)
+
+    mc = _FakeTransferClient(raise_media_invalid=True)
+    await send_media_clean(mc, 42, sticker_media, caption="fallback body")
+    assert mc.sent_messages == [(42, "fallback body")]
 
     print("Fast transfer & recents cleanup unit tests passed OK")
 

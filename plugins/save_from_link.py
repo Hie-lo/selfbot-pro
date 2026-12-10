@@ -6,9 +6,16 @@
 
 import os
 from telethon import events
+from telethon.errors import MediaInvalidError
 from plugins.base import BasePlugin
 from config import CLEAN_RECENTS_MODE, DOWNLOADS_DIR
-from core.media import cleanup_recents, fast_download_media, fast_send_file, send_media_clean
+from core.media import (
+    cleanup_recents,
+    fast_download_media,
+    fast_send_file,
+    sanitize_media,
+    send_media_clean,
+)
 from core.security import validate_telegram_link
 
 
@@ -85,9 +92,20 @@ class SaveFromLinkPlugin(BasePlugin):
         self.logger.info("loaded")
 
     async def _send_media_safely(self, dest_id, msg, caption=None):
-        """ارسال با دور زدن محدودیت کانال‌های محافظت شده"""
+        """ارسال با حذف مدیای غیرقابل‌ارسال، دور زدن کانال‌های محافظت‌شده و fallback متنی."""
+        fallback_text = caption or (getattr(msg, "text", None) or "")
+        clean_media = sanitize_media(getattr(msg, "media", None))
+        if clean_media is None:
+            if fallback_text:
+                await self.client.send_message(dest_id, fallback_text)
+            return
+
         try:
-            await send_media_clean(self.client, dest_id, msg.media, caption=caption)
+            await send_media_clean(self.client, dest_id, clean_media, caption=caption)
+        except MediaInvalidError as e:
+            self.logger.warning(f"MediaInvalidError msg_id={getattr(msg, 'id', '?')}: {e}")
+            if fallback_text:
+                await self.client.send_message(dest_id, fallback_text)
         except Exception as e:
             err_msg = str(e).lower()
             if any(kw in err_msg for kw in ("protected", "forward", "restrict", "copy")):
@@ -109,10 +127,17 @@ class SaveFromLinkPlugin(BasePlugin):
                         )
                         if CLEAN_RECENTS_MODE != "off":
                             await cleanup_recents(self.client, getattr(sent, "media", None))
+                    except MediaInvalidError as me:
+                        self.logger.warning(f"Downloaded media invalid msg_id={msg.id}: {me}")
+                        if fallback_text:
+                            await self.client.send_message(dest_id, fallback_text)
                     finally:
                         if os.path.exists(file_path):
                             os.remove(file_path)
                 else:
                     raise ValueError("دانلود ناموفق")
+            elif fallback_text:
+                self.logger.warning(f"Media send failed ({type(e).__name__}: {e}); falling back to text")
+                await self.client.send_message(dest_id, fallback_text)
             else:
                 raise

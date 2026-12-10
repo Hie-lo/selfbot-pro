@@ -27,7 +27,7 @@ import time
 
 from telethon import helpers, utils
 from telethon.client.uploads import _resize_photo_if_needed
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import FloodWaitError, MediaInvalidError, RPCError
 from telethon.tl import types
 from telethon.tl.custom.inputsizedfile import InputSizedFile
 from telethon.tl.functions.messages import (
@@ -53,6 +53,25 @@ FAST_WORKERS = 4                           # حداکثر بافر رم: ۴ × �
 # ═══════════════════════════════════
 # تشخیص نوع مدیا
 # ═══════════════════════════════════
+
+
+UNSENDABLE_MEDIA_TYPES = (
+    types.MessageMediaEmpty,
+    types.MessageMediaWebPage,
+    types.MessageMediaGame,
+    types.MessageMediaInvoice,
+    types.MessageMediaUnsupported,
+)
+
+
+def sanitize_media(media):
+    """
+    حذف انواع مدیای غیرقابل‌ارسال برای اکانت کاربری (WebPage/Game/Invoice/Unsupported)
+    تا Telethon با MediaInvalidError کرش نکند و به‌جای آن فقط متن/لینک ارسال شود.
+    """
+    if media is None or isinstance(media, UNSENDABLE_MEDIA_TYPES):
+        return None
+    return media
 
 
 def _document_of(item):
@@ -133,9 +152,16 @@ async def send_media_clean(
     orig_kind: str = "",
 ):
     """
-    ارسال مدیا با محافظت از Recents (استیکر و گیف/ویدیوی متحرک).
-    خروجی: پیام ارسال‌شده
+    ارسال مدیا با فیلتر مدیای غیرقابل‌ارسال، fallback متنی روی MediaInvalidError و پاکسازی Recents.
+    خروجی: پیام ارسال‌شده (یا None اگر نه مدیا معتبر بود و نه متن)
     """
+    media = sanitize_media(media)
+    if media is None:
+        if caption:
+            msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+            return await client.send_message(dest, caption, **msg_kwargs)
+        return None
+
     mode = (mode or CLEAN_RECENTS_MODE or "document").lower()
     protect = mode != "off" and (
         needs_recents_protection(media) or orig_kind in ("استیکر", "گیف")
@@ -152,7 +178,16 @@ async def send_media_clean(
         # (به همین دلیل پایین‌تر حتماً از Recents هم پاک می‌کنیم)
         kwargs["force_document"] = True
 
-    sent = await fast_send_file(client, dest, media, **kwargs)
+    try:
+        sent = await fast_send_file(client, dest, media, **kwargs)
+    except (MediaInvalidError, TypeError, ValueError) as e:
+        if isinstance(e, ValueError) and "input entity" in str(e).lower():
+            raise
+        logger.warning(f"Media invalid/unsendable ({type(e).__name__}: {e}); falling back to text")
+        if caption:
+            msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+            return await client.send_message(dest, caption, **msg_kwargs)
+        return None
 
     if mode != "off":
         sent_media = getattr(sent, "media", None)

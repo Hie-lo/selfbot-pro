@@ -15,7 +15,7 @@ from plugins.base import (
     send_with_peer_fallback,
 )
 from core import runtime
-from core.media import media_kind, send_media_clean, unsave_by_reference
+from core.media import media_kind, sanitize_media, send_media_clean, unsave_by_reference
 from database import db
 
 
@@ -26,6 +26,7 @@ CARD_MAX_AGE = 48 * 3600   # حذف قدیمی‌تر از این، کارت د�
 
 def _extract_light_media(raw_media):
     """Extract minimal InputMedia + (kind, doc_ref) so full TL trees are not held in RAM."""
+    raw_media = sanitize_media(raw_media)
     if raw_media is None:
         return None, "", None
     orig_kind = media_kind(raw_media)

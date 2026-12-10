@@ -9,8 +9,9 @@
 
 import asyncio
 from telethon import events
-from telethon.errors import FloodWaitError
+from telethon.errors import FloodWaitError, MediaInvalidError
 from plugins.base import BasePlugin
+from core.media import sanitize_media
 from database import db
 
 
@@ -130,10 +131,16 @@ class BannerPlugin(BasePlugin):
                         if banner_id is not None:
                             await db.deactivate_banner(banner_id)
                         break
-                    if msg.media:
-                        await self.client.send_file(chat_id, msg.media, caption=msg.text or "")
-                    else:
-                        await self.client.send_message(chat_id, msg.text or "")
+                    clean_media = sanitize_media(msg.media)
+                    if clean_media is not None:
+                        try:
+                            await self.client.send_file(chat_id, clean_media, caption=msg.text or "")
+                        except MediaInvalidError as me:
+                            self.logger.warning(f"Banner media invalid ({me}); falling back to text")
+                            if msg.text:
+                                await self.client.send_message(chat_id, msg.text)
+                    elif msg.text:
+                        await self.client.send_message(chat_id, msg.text)
                 except FloodWaitError as e:
                     wait = min(int(e.seconds), 3600)
                     self.logger.warning(f"Banner FloodWait {e.seconds}s (sleeping {wait}s)")

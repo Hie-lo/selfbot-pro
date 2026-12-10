@@ -8,7 +8,7 @@
 
 from telethon import events, types, utils
 from plugins.base import BasePlugin, resolve_entity_safe
-from core.media import send_media_clean
+from core.media import sanitize_media, send_media_clean
 from database import db
 
 
@@ -70,17 +70,18 @@ class ChannelMonitorPlugin(BasePlugin):
             self.logger.info(f"Monitor hit: {source_id} -> {dest_id}")
 
             try:
-                if event.message.media:
+                clean_media = sanitize_media(event.message.media)
+                if clean_media is not None:
                     await send_media_clean(
                         self.client,
                         dest_peer,
-                        event.message.media,
+                        clean_media,
                         caption=event.message.text or "",
                     )
-                else:
+                elif event.message.text:
                     await self.client.send_message(
                         dest_peer,
-                        event.message.text or "",
+                        event.message.text,
                     )
                 self.logger.info("✅ Forwarded OK")
             except Exception as e:
