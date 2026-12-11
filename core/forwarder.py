@@ -1229,9 +1229,6 @@ async def _clean_batch(job, client, batch):
     مرجع، هر دو سرور را وادار می‌کنند استیکر/گیف را به Recents اضافه کند
     (پارامتر force_document روی مدیای مرجع بی‌اثر است).
     """
-    if (CLEAN_RECENTS_MODE or "document").lower() == "off":
-        return
-
     guard = getattr(job, "guard", None)
     for msg in batch:
         try:

@@ -113,6 +113,7 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     has_ai_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    has_ai_prompt_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)

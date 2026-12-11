@@ -327,11 +327,10 @@ class AntiDeletePlugin(BasePlugin):
                 cache=self._storage_cache,
                 feature_name="anti_delete",
             )
-            if CLEAN_RECENTS_MODE != "off":
-                for c in items:
-                    okind, dref = c.get("orig_kind") or "", c.get("doc_ref")
-                    if okind and dref:
-                        await unsave_by_reference(self.client, *dref, okind, raise_on_flood=False)
+            for c in items:
+                okind, dref = c.get("orig_kind") or "", c.get("doc_ref")
+                if okind and dref:
+                    await unsave_by_reference(self.client, *dref, okind, raise_on_flood=False)
             self.logger.info(
                 f"✅ Deleted album ({len(items)} items) saved | {first.get('sender_name')}"
             )
@@ -368,7 +367,7 @@ class AntiDeletePlugin(BasePlugin):
                     cache=self._storage_cache,
                     feature_name="anti_delete",
                 )
-                if orig_kind and doc_ref and CLEAN_RECENTS_MODE != "off":
+                if orig_kind and doc_ref:
                     await unsave_by_reference(
                         self.client, *doc_ref, orig_kind, raise_on_flood=False
                     )

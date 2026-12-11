@@ -150,7 +150,7 @@ class SaveFromLinkPlugin(BasePlugin):
                         caption=valid_caps,
                         supports_streaming=True,
                     )
-                    if CLEAN_RECENTS_MODE != "off" and sent:
+                    if sent:
                         sent_items = sent if isinstance(sent, list) else [sent]
                         for s_msg in sent_items:
                             await cleanup_recents(self.client, getattr(s_msg, "media", None))
@@ -215,8 +215,7 @@ class SaveFromLinkPlugin(BasePlugin):
                             force_document=False,
                             supports_streaming=True,
                         )
-                        if CLEAN_RECENTS_MODE != "off":
-                            await cleanup_recents(self.client, getattr(sent, "media", None))
+                        await cleanup_recents(self.client, getattr(sent, "media", None))
                     except MediaInvalidError as me:
                         self.logger.warning(f"Downloaded media invalid msg_id={msg.id}: {me}")
                         if fallback_text:

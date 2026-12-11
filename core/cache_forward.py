@@ -925,9 +925,6 @@ async def _maybe_clean_recents(job, client, media_kind, sent, fallback=None,
     force_document در Telethon نادیده گرفته می‌شود و سرور همان استیکر/گیف
     را می‌فرستد → به Recents اضافه می‌شود.
     """
-    from config import CLEAN_RECENTS_MODE
-    if (CLEAN_RECENTS_MODE or "document").lower() == "off":
-        return
     if media_kind not in ("استیکر", "گیف"):
         return
     cleaned = False

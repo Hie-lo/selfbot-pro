@@ -181,21 +181,9 @@ def storage_menu_kb() -> InlineKeyboardMarkup:
         )
     ])
     buttons.append([
-        InlineKeyboardButton(
-            "🧹 پاکسازی استیکرهای Recent", callback_data="recents_clear"
-        ),
-    ])
-    buttons.append([
         InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
     ])
     return InlineKeyboardMarkup(buttons)
-
-
-def recents_clear_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ پاک کن", callback_data="recents_clear_ok")],
-        [InlineKeyboardButton("❌ انصراف", callback_data="storage")],
-    ])
 
 
 def storage_target_kb(feature_name: str) -> InlineKeyboardMarkup:
@@ -399,6 +387,7 @@ def admin_user_kb(
     plans: dict,
     has_ai_access: bool = False,
     user_id: int | None = None,
+    has_ai_prompt_access: bool = False,
 ) -> InlineKeyboardMarkup:
     """دکمه‌های مدیریت یک مشتری"""
     buttons = []
@@ -413,6 +402,13 @@ def admin_user_kb(
     ai_target = user_id if user_id is not None else telegram_id
     buttons.append([
         InlineKeyboardButton(ai_text, callback_data=f"admai_{ai_target}"),
+    ])
+    prompt_state = "🟢 فعال" if has_ai_prompt_access else "🔴 غیرفعال"
+    buttons.append([
+        InlineKeyboardButton(
+            f"✨ دسترسی پرامپت AI: {prompt_state}",
+            callback_data=f"adm_ai_prompt:{ai_target}",
+        ),
     ])
     buttons.append([
         InlineKeyboardButton("➖ لغو اشتراک", callback_data=f"admcancel_{telegram_id}"),

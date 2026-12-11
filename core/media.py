@@ -198,7 +198,7 @@ async def send_media_clean(
 
     mode = (mode or CLEAN_RECENTS_MODE or "document").lower()
     sample_items = media if is_album else [media]
-    protect = mode != "off" and (
+    protect = (
         any(needs_recents_protection(m) for m in sample_items)
         or orig_kind in ("استیکر", "گیف")
     )
@@ -250,38 +250,37 @@ async def send_media_clean(
             return await client.send_message(dest, text_fallback, **msg_kwargs)
         return None
 
-    if mode != "off":
-        sent_list = sent if isinstance(sent, (list, tuple)) else ([sent] if sent is not None else [])
-        for idx, s_msg in enumerate(sent_list):
-            sent_media = getattr(s_msg, "media", None)
-            src_item = sample_items[idx] if idx < len(sample_items) else sample_items[0]
-            detected_kind = orig_kind or media_kind(src_item) or (
-                media_kind(sent_media) if sent_media is not None else ""
-            )
-            should_clean = protect or (
-                sent_media is not None
-                and (is_sticker(sent_media) or is_animation(sent_media) or _has_video_attr(sent_media))
-            )
-            if not should_clean:
-                continue
-            if guard is not None:
-                guard.submit(sent_media, kind=detected_kind, row=None)
-                if not detected_kind:
-                    guard.submit(sent_media or src_item)
-                elif sent_media is not None and media_kind(sent_media) != detected_kind:
-                    guard.submit(src_item, kind=detected_kind)
-            else:
-                cleaned = False
-                if sent_media is not None:
-                    cleaned = await cleanup_recents(client, sent_media, raise_on_flood=False)
-                if not cleaned and needs_recents_protection(src_item):
-                    await cleanup_recents(client, src_item, raise_on_flood=False)
-                if sent_media is not None and (
-                    detected_kind in ("استیکر", "گیف")
-                    or is_sticker(sent_media)
-                    or is_animation(sent_media)
-                ):
-                    _schedule_delayed_unsave(client, sent_media)
+    sent_list = sent if isinstance(sent, (list, tuple)) else ([sent] if sent is not None else [])
+    for idx, s_msg in enumerate(sent_list):
+        sent_media = getattr(s_msg, "media", None)
+        src_item = sample_items[idx] if idx < len(sample_items) else sample_items[0]
+        detected_kind = orig_kind or media_kind(src_item) or (
+            media_kind(sent_media) if sent_media is not None else ""
+        )
+        should_clean = protect or (
+            sent_media is not None
+            and (is_sticker(sent_media) or is_animation(sent_media) or _has_video_attr(sent_media))
+        )
+        if not should_clean:
+            continue
+        if guard is not None:
+            guard.submit(sent_media, kind=detected_kind, row=None)
+            if not detected_kind:
+                guard.submit(sent_media or src_item)
+            elif sent_media is not None and media_kind(sent_media) != detected_kind:
+                guard.submit(src_item, kind=detected_kind)
+        else:
+            cleaned = False
+            if sent_media is not None:
+                cleaned = await cleanup_recents(client, sent_media, raise_on_flood=False)
+            if not cleaned and needs_recents_protection(src_item):
+                await cleanup_recents(client, src_item, raise_on_flood=False)
+            if sent_media is not None and (
+                detected_kind in ("استیکر", "گیف")
+                or is_sticker(sent_media)
+                or is_animation(sent_media)
+            ):
+                _schedule_delayed_unsave(client, sent_media)
 
     return sent
 

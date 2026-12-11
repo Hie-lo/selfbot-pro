@@ -91,13 +91,25 @@ async def init_db() -> None:
     async with _engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     # مهاجرت امن برای دیتابیس‌های موجود بدون پاک شدن داده‌ها
-    try:
-        async with _engine.begin() as conn:
-            await conn.execute(
-                sa_text("ALTER TABLE users ADD COLUMN has_ai_access BOOLEAN DEFAULT 0")
-            )
-    except Exception:
-        pass
+    for col_sql in (
+        "ALTER TABLE users ADD COLUMN has_ai_access BOOLEAN DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN has_ai_prompt_access BOOLEAN DEFAULT 0",
+    ):
+        try:
+            async with _engine.begin() as conn:
+                await conn.execute(sa_text(col_sql))
+        except Exception:
+            pass
+    if ADMIN_TELEGRAM_ID:
+        try:
+            async with _engine.begin() as conn:
+                await conn.execute(
+                    update(User)
+                    .where(User.telegram_id == int(ADMIN_TELEGRAM_ID))
+                    .values(has_ai_prompt_access=True)
+                )
+        except Exception:
+            pass
     logger.info("Database ready")
 
 
@@ -151,6 +163,7 @@ async def create_user(
                 first_name=first_name,
                 username=username,
                 has_ai_access=default_ai,
+                has_ai_prompt_access=default_ai,
                 created_at=now,
                 last_seen_at=now,
             )
@@ -176,7 +189,8 @@ async def get_user(telegram_id: int) -> dict | None:
 
 _USER_COLUMNS = {
     "first_name", "username", "plan", "plan_expires_at",
-    "is_active", "is_banned", "has_ai_access", "language", "last_seen_at", "phone_hash",
+    "is_active", "is_banned", "has_ai_access", "has_ai_prompt_access",
+    "language", "last_seen_at", "phone_hash",
 }
 
 
@@ -273,17 +287,27 @@ async def set_user_banned(telegram_id: int, banned: bool) -> None:
         )
 
 
-async def toggle_ai_access(user_id: int) -> bool:
-    """تغییر وضعیت دسترسی AI کاربر بر اساس شناسه دیتابیس و برگرداندن مقدار جدید."""
+async def _toggle_user_flag(user_id: int, attr: str) -> bool:
+    """تغییر وضعیت یک فیلد بولی کاربر بر اساس شناسه دیتابیس و برگرداندن مقدار جدید."""
     async with _session() as s:
         res = await s.execute(select(User).where(User.id == user_id))
         user = res.scalar_one_or_none()
         if user is None:
             return False
-        new_val = not bool(user.has_ai_access)
-        user.has_ai_access = new_val
+        new_val = not bool(getattr(user, attr))
+        setattr(user, attr, new_val)
         await s.flush()
         return new_val
+
+
+async def toggle_ai_access(user_id: int) -> bool:
+    """تغییر وضعیت دسترسی AI کاربر بر اساس شناسه دیتابیس و برگرداندن مقدار جدید."""
+    return await _toggle_user_flag(user_id, "has_ai_access")
+
+
+async def toggle_ai_prompt_access(user_id: int) -> bool:
+    """تغییر وضعیت دسترسی پرامپت مستقیم AI کاربر بر اساس شناسه دیتابیس."""
+    return await _toggle_user_flag(user_id, "has_ai_prompt_access")
 
 
 async def set_user_plan(

@@ -41,6 +41,7 @@ _PLUGIN_IMPORTS = {
     "UserInfoPlugin": ("plugins.user_info", "UserInfoPlugin"),
     "TranslatePlugin": ("plugins.translate", "TranslatePlugin"),
     "SpamPlugin": ("plugins.spam", "SpamPlugin"),
+    "AIPromptPlugin": ("plugins.ai_prompt", "AIPromptPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -57,6 +58,7 @@ ALWAYS_ON_PLUGINS = {
     "user_info": UserInfoPlugin,
     "translate": TranslatePlugin,
     "spam": SpamPlugin,
+    "ai_prompt": AIPromptPlugin,
 }
 
 

@@ -385,6 +385,7 @@ async def render_admin_user(query, db_user_id: int):
             PLANS,
             has_ai_access=bool(user.get("has_ai_access")),
             user_id=user["id"],
+            has_ai_prompt_access=bool(user.get("has_ai_prompt_access")),
         ),
         parse_mode="HTML",
     )
@@ -510,33 +511,56 @@ async def cb_admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await render_admin_user(query, user["id"])
 
 
-async def cb_admin_ai_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """تغییر وضعیت دسترسی AI یک کاربر از پنل ادمین"""
+async def _handle_admin_flag_toggle(
+    update: Update,
+    prefix: str,
+    toggle_fn,
+    audit_key: str,
+    on_alert: str,
+    off_alert: str,
+):
     query = update.callback_query
-
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
-
     try:
-        target_id = int((query.data or "").replace("admai_", "", 1))
+        target_id = int((query.data or "").replace(prefix, "", 1))
     except ValueError:
         await query.answer("❌ شناسه نامعتبر", show_alert=True)
         return
-
     user = await db.get_user_by_db_id(target_id) or await db.get_user(target_id)
     if not user:
         await query.answer("❌ کاربر پیدا نشد", show_alert=True)
         return
-
-    new_state = await db.toggle_ai_access(user["id"])
+    new_state = await toggle_fn(user["id"])
     await db.audit_log(
         user["id"],
-        "admin_ai_access",
-        f"has_ai_access={new_state} by {update.effective_user.id}",
+        audit_key,
+        f"new_state={new_state} by {update.effective_user.id}",
     )
-    await query.answer(
-        "🟢 دسترسی AI فعال شد" if new_state else "🔴 دسترسی AI غیرفعال شد",
-        show_alert=True,
-    )
+    await query.answer(on_alert if new_state else off_alert, show_alert=True)
     await render_admin_user(query, user["id"])
+
+
+async def cb_admin_ai_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تغییر وضعیت دسترسی AI یک کاربر از پنل ادمین"""
+    await _handle_admin_flag_toggle(
+        update,
+        "admai_",
+        db.toggle_ai_access,
+        "admin_ai_access",
+        "🟢 دسترسی AI فعال شد",
+        "🔴 دسترسی AI غیرفعال شد",
+    )
+
+
+async def cb_admin_ai_prompt_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تغییر وضعیت دسترسی پرامپت مستقیم AI (.ai / .پرامپت) از پنل ادمین"""
+    await _handle_admin_flag_toggle(
+        update,
+        "adm_ai_prompt:",
+        db.toggle_ai_prompt_access,
+        "admin_ai_prompt_access",
+        "✨ دسترسی پرامپت AI فعال شد",
+        "🔴 دسترسی پرامپت AI غیرفعال شد",
+    )

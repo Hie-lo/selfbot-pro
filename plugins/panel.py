@@ -7,7 +7,6 @@
   .روشن نام       — روشن کردن قابلیت (فقط با اشتراک فعال)
   .خاموش نام      — خاموش کردن قابلیت
   .وضعیت          — وضعیت اکانت و سرور
-  .recents        — پاکسازی استیکرهای اخیر
 """
 import asyncio
 
@@ -45,6 +44,7 @@ FEATURE_NAMES = {
     "channel_monitor": "📡 مانیتور",
     "translate": "🌐 ترجمه هوشمند",
     "spam": "🔁 اسپم متن",
+    "ai_prompt": "✨ پرامپت مستقیم AI",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -52,7 +52,7 @@ FEATURE_NAMES = {
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
              "forward_channel", "typing_animation", "user_info", "translate",
-             "spam"}
+             "spam", "ai_prompt"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -78,6 +78,7 @@ _MANUAL_NAMES = {
     "مانیتور": "channel_monitor",
     "ترجمه": "translate",
     "اسپم": "spam",
+    "پرامپت": "ai_prompt",
 }
 
 
@@ -372,23 +373,6 @@ class PanelPlugin(BasePlugin):
         self._add_handler(
             status_cmd,
             events.NewMessage(pattern=r"^\.وضعیت$", outgoing=True),
-        )
-
-        # ── .recents ──
-        async def recents_cmd(event):
-            if not event.out:
-                return
-
-            from core.media import clear_recent_stickers
-            ok = await clear_recent_stickers(self.client)
-            await event.edit(
-                "✅ لیست استیکرهای اخیر پاک شد."
-                if ok else "❌ پاکسازی ناموفق بود."
-            )
-
-        self._add_handler(
-            recents_cmd,
-            events.NewMessage(pattern=r"^\.recents$", outgoing=True),
         )
 
         self.logger.info("loaded")

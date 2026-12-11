@@ -123,6 +123,73 @@ COOLDOWN_AFTER_ERROR = 90       # ثانیه — چقدر یک کلید/سروی
 MAX_ATTEMPTS = 6                # سقف تلاش در یک فراخوانی (ضد حلقه)
 
 
+class MediaNotSupportedByAIError(Exception):
+    """مدل یا سرویس فعلی از پردازش این نوع مدیا پشتیبانی نمی‌کند."""
+
+    def __init__(self, media_type: str, detail: str = ""):
+        self.media_type = media_type
+        self.detail = detail
+        super().__init__(detail or f"Unsupported media type: {media_type}")
+
+
+_AUDIO_MIME_MAP = {
+    "ogg": "audio/ogg",
+    "oga": "audio/ogg",
+    "mp3": "audio/mp3",
+    "wav": "audio/wav",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+}
+
+_UNSUPPORTED_MEDIA_HINTS = (
+    "image",
+    "vision",
+    "multimodal",
+    "audio",
+    "video",
+    "media",
+    "modality",
+    "mime",
+    "content_type",
+    "content type",
+    "input_audio",
+    "image_url",
+    "does not support",
+    "not supported",
+    "unsupported",
+    "invalid_image",
+)
+
+
+def _detect_media_types(messages: list[dict]) -> list[str]:
+    found: list[str] = []
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url" and "عکس" not in found:
+                found.append("عکس")
+            elif ptype == "input_audio" and "ویس" not in found:
+                found.append("ویس")
+            elif ptype in ("video_url", "input_video") and "ویدیو" not in found:
+                found.append("ویدیو")
+    return found
+
+
+def _is_media_unsupported_error(status_code: int, body: str) -> bool:
+    if status_code not in (400, 415, 422):
+        return False
+    low = (body or "").lower()
+    if status_code == 415:
+        return True
+    return any(hint in low for hint in _UNSUPPORTED_MEDIA_HINTS)
+
+
 class Provider:
     """یک سرویس + کلیدهایش"""
 
@@ -356,18 +423,56 @@ def _api_error_text(data: dict) -> str:
     return ""
 
 
+def _to_gemini_parts(content) -> list[dict]:
+    if isinstance(content, str):
+        return [{"text": content}]
+    if not isinstance(content, list):
+        return [{"text": str(content or "")}]
+    parts: list[dict] = []
+    for item in content:
+        if not isinstance(item, dict):
+            parts.append({"text": str(item)})
+            continue
+        itype = item.get("type")
+        if itype == "text":
+            parts.append({"text": item.get("text", "")})
+        elif itype == "image_url":
+            url = ((item.get("image_url") or {}).get("url") or "").strip()
+            if url.startswith("data:") and ";base64," in url:
+                header, b64 = url.split(";base64,", 1)
+                mime = header[5:] or "image/jpeg"
+                parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+            else:
+                raise MediaNotSupportedByAIError("عکس", "Gemini requires base64 data URI")
+        elif itype == "input_audio":
+            aud = item.get("input_audio") or {}
+            b64 = aud.get("data") or ""
+            fmt = str(aud.get("format") or "ogg").lower()
+            mime = _AUDIO_MIME_MAP.get(fmt, f"audio/{fmt}")
+            parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        elif itype in ("video_url", "input_video"):
+            raise MediaNotSupportedByAIError("ویدیو")
+    return parts or [{"text": ""}]
+
+
 def _gemini_payload(p: Provider, messages: list[dict], max_tokens: int, temperature: float) -> dict:
     contents = []
     system_parts = []
     for m in messages:
         role = m.get("role")
-        text = m.get("content") or ""
+        content = m.get("content") or ""
         if role == "system":
-            system_parts.append(text)
+            if isinstance(content, str):
+                system_parts.append(content)
+            else:
+                system_parts.extend(
+                    item.get("text", "") for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                )
             continue
         contents.append({
             "role": "model" if role == "assistant" else "user",
-            "parts": [{"text": text}],
+            "parts": _to_gemini_parts(content),
         })
     payload = {
         "contents": contents or [{"role": "user", "parts": [{"text": "سلام"}]}],
@@ -419,6 +524,9 @@ async def _call_provider(p: Provider, key: str, messages: list[dict],
         p.last_error = f"HTTP {resp.status_code}: {body}"
         set_last_error(p.name, p.last_error)
         logger.error(f"{p.name} HTTP {resp.status_code}: {body}")
+        media_types = _detect_media_types(messages)
+        if media_types and _is_media_unsupported_error(resp.status_code, body):
+            raise MediaNotSupportedByAIError(media_types[0], body)
         # کلید اشتباه/مدل اشتباه → کول‌داون طولانی‌تر
         if resp.status_code in (401, 403, 404):
             p.cooldown(key, 600)
@@ -438,6 +546,9 @@ async def _call_provider(p: Provider, key: str, messages: list[dict],
         p.last_error = msg
         set_last_error(p.name, msg)
         logger.error(f"{p.name}: {msg}")
+        media_types = _detect_media_types(messages)
+        if media_types and _is_media_unsupported_error(400, api_err):
+            raise MediaNotSupportedByAIError(media_types[0], api_err)
         return None
 
     text = _gemini_text(data) if p.kind == "gemini" else _openai_text(data)
@@ -461,6 +572,8 @@ async def _call_provider(p: Provider, key: str, messages: list[dict],
                 retry_text = await _call_provider(p, key, nudge, bigger, temperature)
                 if retry_text:
                     return retry_text
+            except MediaNotSupportedByAIError:
+                raise
             except Exception as e:                       # noqa: BLE001
                 logger.error(f"{p.name}: retry after empty reply failed: {e}")
         msg = ("مدل فقط استدلال داد و متن نهایی خالی بود (سقف توکن کم است)"
@@ -484,6 +597,7 @@ async def _try_once(providers: list[Provider], messages: list[dict], *,
                     model: str | None) -> tuple[str | None, str | None]:
     """یک دور چرخش روی همه‌ی سرویس‌ها"""
     attempts = 0
+    last_media_err: MediaNotSupportedByAIError | None = None
     for p in providers:
         if model:
             p.model = model
@@ -500,6 +614,10 @@ async def _try_once(providers: list[Provider], messages: list[dict], *,
                 if text:
                     logger.info(f"AI reply via {p.name} ({p.model})")
                     return text, p.name
+            except MediaNotSupportedByAIError as me:
+                last_media_err = me
+                logger.warning(f"{p.name}: unsupported media ({me.media_type}): {me.detail[:120]}")
+                break
             except Exception as e:
                 hx = _http()
                 if hx and isinstance(e, (hx.TimeoutException, hx.TransportError)):
@@ -513,6 +631,8 @@ async def _try_once(providers: list[Provider], messages: list[dict], *,
                 set_last_error(p.name, msg)
         if attempts >= MAX_ATTEMPTS:
             break
+    if last_media_err is not None:
+        raise last_media_err
     return None, None
 
 

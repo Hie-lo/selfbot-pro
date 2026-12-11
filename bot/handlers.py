@@ -82,6 +82,7 @@ from bot.admin import (
     cb_admin_cancel_sub,
     cb_admin_ban,
     cb_admin_ai_access,
+    cb_admin_ai_prompt_access,
     cb_admin_toggle_trans_engine,
     handle_reject_reason,
 )
@@ -345,42 +346,6 @@ async def cb_storage_feature(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"📂 **{fname}**\n\nمسیر فعلی: {current}\n\nمقصد جدید:",
         reply_markup=storage_target_kb(feature_name),
         parse_mode="Markdown",
-    )
-
-
-async def cb_recents_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """تایید پاکسازی لیست استیکرهای Recent"""
-    query = update.callback_query
-    await query.answer()
-
-    from bot.keyboards import recents_clear_kb
-    await query.edit_message_text(
-        t("recents_ask"),
-        reply_markup=recents_clear_kb(),
-        parse_mode="HTML",
-    )
-
-
-async def cb_recents_clear_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """پاک کردن لیست استیکرهای اخیر اکانت"""
-    query = update.callback_query
-
-    user = await get_or_create_user(update)
-    client = await client_manager.get_client(user["id"])
-    if not client:
-        await query.answer(t("error_no_account"), show_alert=True)
-        return
-
-    from core.media import clear_recent_stickers
-    ok = await clear_recent_stickers(client)
-    await db.audit_log(user["id"], "recents_clear", "ok" if ok else "failed")
-
-    await query.answer(
-        t("recents_done") if ok else t("recents_failed"), show_alert=True
-    )
-    await query.edit_message_text(
-        t("recents_done") if ok else t("recents_failed"),
-        reply_markup=back_kb("storage"),
     )
 
 
@@ -1673,8 +1638,6 @@ def register_handlers(app: Application):
     # ذخیره‌سازی — ترتیب مهمه!
     app.add_handler(CallbackQueryHandler(cb_storage, pattern="^storage$"))
     app.add_handler(CallbackQueryHandler(cb_monitor_menu, pattern="^storage_monitor_menu$"))
-    app.add_handler(CallbackQueryHandler(cb_recents_clear, pattern="^recents_clear$"))
-    app.add_handler(CallbackQueryHandler(cb_recents_clear_ok, pattern="^recents_clear_ok$"))
     app.add_handler(CallbackQueryHandler(cb_storage_target_saved, pattern=r"^starget_.+_saved$"))
     app.add_handler(CallbackQueryHandler(cb_storage_target_custom, pattern=r"^starget_.+_custom$"))
     app.add_handler(CallbackQueryHandler(cb_storage_target_owned, pattern=r"^starget_.+_own$"))
@@ -1721,6 +1684,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_cancel_sub, pattern=r"^admcancel_"))
     app.add_handler(CallbackQueryHandler(cb_admin_ban, pattern=r"^admban_"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_access, pattern=r"^admai_\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
 
     # ── 5. فوروارد محتوا ──
     app.add_handler(CallbackQueryHandler(cb_fwd_start, pattern="^fwd_start$"))

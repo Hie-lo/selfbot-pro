@@ -288,6 +288,30 @@ async def main():
     assert validate_telegram_chat_link("https://t.me/c/12345/67?thread=89") == "12345"
     assert extract_invite_hash("https://t.me/+AbCdEfGhIj?single") == "AbCdEfGhIj"
 
+    # 13) پاکسازی Recents همیشه فعال است حتی اگر mode='off' پاس داده شود + حذف از پنل و راهنما
+    uncond_c = _FakeTransferClient()
+    sent_sticker = types.Message(
+        id=99,
+        peer_id=types.PeerUser(42),
+        date=datetime.now(timezone.utc),
+        message="",
+        media=sticker_media,
+    )
+
+    async def _send_sticker_ret(dest, media, **kwargs):
+        uncond_c.sent_files.append((dest, media, kwargs.get("caption")))
+        return sent_sticker
+
+    uncond_c.send_file = _send_sticker_ret
+    await send_media_clean(uncond_c, 42, sticker_media, mode="off")
+    assert any(isinstance(req, SaveRecentStickerRequest) and req.unsave for req in uncond_c.requests)
+
+    from bot import help_content as _H
+    from bot.keyboards import storage_menu_kb
+    assert "recents" not in _H.SECTIONS
+    assert ".recents" not in _H.SECTIONS["commands"]["text"]
+    assert "recents_clear" not in str(storage_menu_kb())
+
     print("Fast transfer & recents cleanup unit tests passed OK")
 
 

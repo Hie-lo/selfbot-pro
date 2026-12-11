@@ -159,8 +159,7 @@ class TimedSaverPlugin(BasePlugin):
                     cache=self._storage_cache,
                     feature_name="timed_saver",
                 )
-                if CLEAN_RECENTS_MODE != "off":
-                    await cleanup_recents(self.client, getattr(sent, "media", None))
+                await cleanup_recents(self.client, getattr(sent, "media", None))
             except Exception as e:
                 self.logger.error(f"Timed forward failed: {e}")
                 return

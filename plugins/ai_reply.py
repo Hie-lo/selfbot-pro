@@ -1151,7 +1151,7 @@ class AiReplyPlugin(BasePlugin):
         elif sub in ("بس", "ساکت"):
             self._paused.add(chat_id)
             await self._reply_notify(f"🤐 در این چت ساکت شدم. برای فعال‌کردن: <code>.ai روشن</code>")
-        elif sub in ("وضعیت", "status", ""):
+        elif sub in ("وضعیت", "status") or (not sub and not getattr(event, "is_reply", False)):
             await self._cmd_status(event, chat_id)
         elif sub in ("شخص", "جایگاه", "رابطه"):
             await self._cmd_relationship(event, arg, profile, chat_id)
@@ -1199,6 +1199,12 @@ class AiReplyPlugin(BasePlugin):
         elif sub in ("کلید", "provider", "سرویس"):
             await self._cmd_providers(event)
         else:
+            try:
+                user = await db.get_user_by_db_id(self.user_id)
+                if user and user.get("has_ai_prompt_access"):
+                    return
+            except Exception:
+                pass
             await self._reply_notify(
                 "❓ زیرفرمان‌ها: روشن، خاموش، وضعیت، چرا، شخص، نام، خودکار، دستی، "
                 "مود، سطح، ایموجی، سکوت، سقف، مکث، منطقه، همه، سرچ، حافظه، "
