@@ -975,18 +975,19 @@ class UserInfoPlugin(BasePlugin):
             except Exception as e:                 # noqa: BLE001
                 self.logger.debug(f"owner remember skipped: {e}")
             from bot.user_panel import card_kb
+            from bot.ui_theme import styled_button
             kb = card_kb(int(uid), uname)
-            from telegram import InlineKeyboardButton as _IKB
-            kb_rows = [[_IKB("👤 پروفایل مالک", callback_data=f"u:card:{int(uid)}")]]
+            kb_rows = [[styled_button("👤 پروفایل مالک", callback_data=f"u:card:{int(uid)}", style="primary")]]
             kb_rows += [list(row) for row in kb.inline_keyboard]
         else:
             lines.append("👑 <b>مالک:</b> مخفی یا در دسترس نیست")
             lines.append(f"    <i>({_esc(owner.get('reason') or 'دسترسی ندارم')})</i>")
 
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from telegram import InlineKeyboardMarkup
+        from bot.ui_theme import styled_button
         if username:
-            kb_rows = [[InlineKeyboardButton("📢 باز کردن کانال/گروه",
-                                             url=f"https://t.me/{username}")]] + kb_rows
+            kb_rows = [[styled_button("📢 باز کردن کانال/گروه",
+                                      url=f"https://t.me/{username}")]] + kb_rows
         lines += ["", "💡 برای پیام دادن به مالک، دکمه‌های بالا را بزن."]
         kb = InlineKeyboardMarkup(kb_rows) if kb_rows else None
         return {"ok": True, "text": "\n".join(lines), "kb": kb,

@@ -45,6 +45,7 @@ FEATURE_NAMES = {
     "translate": "🌐 ترجمه هوشمند",
     "spam": "🔁 اسپم متن",
     "ai_prompt": "✨ پرامپت مستقیم AI",
+    "emoji_id": "✨ استخراج ایموجی پرمیوم",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -52,7 +53,7 @@ FEATURE_NAMES = {
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
              "forward_channel", "typing_animation", "user_info", "translate",
-             "spam", "ai_prompt"}
+             "spam", "ai_prompt", "emoji_id"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -79,6 +80,7 @@ _MANUAL_NAMES = {
     "ترجمه": "translate",
     "اسپم": "spam",
     "پرامپت": "ai_prompt",
+    "ایموجی": "emoji_id",
 }
 
 

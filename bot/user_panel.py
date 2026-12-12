@@ -15,7 +15,8 @@ from __future__ import annotations
 import html
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
+from bot.ui_theme import styled_button
 
 logger = logging.getLogger("user_panel")
 
@@ -163,20 +164,20 @@ def card_kb(uid: int | None, username: str | None = None,
     if msg_link:
         label = ("↩️ باز کردن همان پیام" if "message_id=" in msg_link
                  else "↩️ باز کردن چت")
-        rows.append([InlineKeyboardButton(label, url=msg_link)])
+        rows.append([styled_button(label, url=msg_link)])
     if uid:
-        rows.append([InlineKeyboardButton(
-            "📂 آماده‌کردن چت (بدون ارسال پیام)", callback_data=f"u:draft:{uid}")])
+        rows.append([styled_button(
+            "📂 آماده‌کردن چت (بدون ارسال پیام)", callback_data=f"u:draft:{uid}", style="primary")])
         rows.append([
-            InlineKeyboardButton("✉️ نوشتن پیام", callback_data=f"u:msg:{uid}"),
-            InlineKeyboardButton("🔗 لینک چت", callback_data=f"u:link:{uid}"),
+            styled_button("✉️ نوشتن پیام", callback_data=f"u:msg:{uid}", style="primary"),
+            styled_button("🔗 لینک چت", callback_data=f"u:link:{uid}"),
         ])
         if username:
-            rows.append([InlineKeyboardButton(
+            rows.append([styled_button(
                 "🌐 باز کردن با یوزرنیم", url=f"https://t.me/{username}")])
     if back:
-        rows.append([InlineKeyboardButton("⬅️ بازگشت به سابقه", callback_data=back)])
-    rows.append([InlineKeyboardButton("🗑 بستن", callback_data=f"u:close:{uid or 0}")])
+        rows.append([styled_button("⬅️ بازگشت به سابقه", callback_data=back)])
+    rows.append([styled_button("🗑 بستن", callback_data=f"u:close:{uid or 0}", style="danger")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -184,16 +185,16 @@ def member_kb(page: dict) -> InlineKeyboardMarkup:
     """دکمه‌های منوی گروه/کانال (هر چت + صفحه‌بندی)"""
     rows = []
     for cid, label in (page.get("rows") or []):
-        rows.append([InlineKeyboardButton(label, callback_data=f"u:mo:{cid}")])
+        rows.append([styled_button(label, callback_data=f"u:mo:{cid}")])
     p, pages = int(page.get("page") or 0), int(page.get("pages") or 1)
     nav = []
     if p > 0:
-        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"u:ml:{p - 1}"))
-    nav.append(InlineKeyboardButton(f"صفحه {p + 1}/{pages}", callback_data="u:noop:0"))
+        nav.append(styled_button("⬅️ قبلی", callback_data=f"u:ml:{p - 1}"))
+    nav.append(styled_button(f"صفحه {p + 1}/{pages}", callback_data="u:noop:0"))
     if p + 1 < pages:
-        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"u:ml:{p + 1}"))
+        nav.append(styled_button("بعدی ➡️", callback_data=f"u:ml:{p + 1}"))
     rows.append(nav)
-    rows.append([InlineKeyboardButton("🗑 بستن", callback_data="u:close:0")])
+    rows.append([styled_button("🗑 بستن", callback_data="u:close:0", style="danger")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -201,16 +202,16 @@ def history_kb(page: dict) -> InlineKeyboardMarkup:
     """دکمه‌های منوی تعاملی سابقه: هر کاربر + صفحه‌بندی"""
     rows = []
     for uid, label in (page.get("rows") or []):
-        rows.append([InlineKeyboardButton(label, callback_data=f"u:card:{uid}")])
+        rows.append([styled_button(label, callback_data=f"u:card:{uid}")])
     p, pages = int(page.get("page") or 0), int(page.get("pages") or 1)
     nav = []
     if p > 0:
-        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"u:hist:{p - 1}"))
-    nav.append(InlineKeyboardButton(f"صفحه {p + 1}/{pages}", callback_data="u:noop:0"))
+        nav.append(styled_button("⬅️ قبلی", callback_data=f"u:hist:{p - 1}"))
+    nav.append(styled_button(f"صفحه {p + 1}/{pages}", callback_data="u:noop:0"))
     if p + 1 < pages:
-        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"u:hist:{p + 1}"))
+        nav.append(styled_button("بعدی ➡️", callback_data=f"u:hist:{p + 1}"))
     rows.append(nav)
-    rows.append([InlineKeyboardButton("🗑 بستن", callback_data="u:close:0")])
+    rows.append([styled_button("🗑 بستن", callback_data="u:close:0", style="danger")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -222,29 +223,29 @@ def anti_delete_kb(uid: int, link: str | None = None) -> InlineKeyboardMarkup:
     link: لینک مستقیم همان پیام حذف‌شده (اگر داشته باشیم) — با یک ضربه
     پیام در تلگرام باز می‌شود.
     """
-    rows = [[InlineKeyboardButton("✉️ پیام بده", callback_data=f"u:msg:{uid}")],
-            [InlineKeyboardButton("📂 آماده‌کردن چت (بی‌صدا)",
+    rows = [[styled_button("✉️ پیام بده", callback_data=f"u:msg:{uid}", style="primary")],
+            [styled_button("📂 آماده‌کردن چت (بی‌صدا)",
                                   callback_data=f"u:draft:{uid}")]]
-    bottom = [InlineKeyboardButton("🔗 لینک چت", callback_data=f"u:link:{uid}"),
-              InlineKeyboardButton("🗑 بستن", callback_data=f"u:close:{uid}")]
+    bottom = [styled_button("🔗 لینک چت", callback_data=f"u:link:{uid}"),
+              styled_button("🗑 بستن", callback_data=f"u:close:{uid}", style="danger")]
     rows.append(bottom)
     if link:
-        rows.insert(0, [InlineKeyboardButton("↩️ باز کردن همان پیام", url=link)])
+        rows.insert(0, [styled_button("↩️ باز کردن همان پیام", url=link)])
     return InlineKeyboardMarkup(rows)
 
 
 def confirm_kb(uid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ ارسال کن", callback_data=f"u:send:{uid}"),
-        InlineKeyboardButton("✏️ عوض کن", callback_data=f"u:msg:{uid}"),
+        styled_button("✅ ارسال کن", callback_data=f"u:send:{uid}", style="success"),
+        styled_button("✏️ عوض کن", callback_data=f"u:msg:{uid}"),
     ], [
-        InlineKeyboardButton("❌ لغو", callback_data=f"u:abort:{uid}"),
+        styled_button("❌ لغو", callback_data=f"u:abort:{uid}", style="danger"),
     ]])
 
 
 def cancel_kb(uid: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("❌ لغو", callback_data=f"u:abort:{uid}"),
+        styled_button("❌ لغو", callback_data=f"u:abort:{uid}", style="danger"),
     ]])
 
 

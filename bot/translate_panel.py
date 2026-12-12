@@ -18,7 +18,6 @@ import secrets
 import time
 
 from telegram import (
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
     InputTextMessageContent,
@@ -29,6 +28,7 @@ from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import ContextTypes
 
 from bot.help_panel import _allowed_inline
+from bot.ui_theme import styled_button
 from core import ai_providers, runtime
 from database import db
 
@@ -125,18 +125,23 @@ def translate_markup(
 ) -> InlineKeyboardMarkup:
     """ساخت دکمه‌های زبان مقصد + دکمه بستن زیر سقف ۶۴ بایت callback_data."""
     codes = normalize_lang_codes(lang_codes)
-    rows: list[list[InlineKeyboardButton]] = []
-    row: list[InlineKeyboardButton] = []
+    rows: list[list] = []
+    row = []
     for code in codes:
         label, _ = LANG_CATALOG[code]
-        btn_text = f"✅ {label}" if code == active_lang else label
-        row.append(InlineKeyboardButton(btn_text, callback_data=f"tr:{code}:{token}:{owner}"))
+        is_active = code == active_lang
+        btn_text = f"✅ {label}" if is_active else label
+        row.append(styled_button(
+            btn_text,
+            callback_data=f"tr:{code}:{token}:{owner}",
+            style="success" if is_active else None,
+        ))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("✖️ بستن", callback_data=f"tr:{CLOSE_KEY}:{token}:{owner}")])
+    rows.append([styled_button("✖️ بستن", callback_data=f"tr:{CLOSE_KEY}:{token}:{owner}", style="danger")])
     return InlineKeyboardMarkup(rows)
 
 

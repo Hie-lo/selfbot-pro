@@ -42,6 +42,7 @@ _PLUGIN_IMPORTS = {
     "TranslatePlugin": ("plugins.translate", "TranslatePlugin"),
     "SpamPlugin": ("plugins.spam", "SpamPlugin"),
     "AIPromptPlugin": ("plugins.ai_prompt", "AIPromptPlugin"),
+    "EmojiIdPlugin": ("plugins.emoji_id", "EmojiIdPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -59,6 +60,7 @@ ALWAYS_ON_PLUGINS = {
     "translate": TranslatePlugin,
     "spam": SpamPlugin,
     "ai_prompt": AIPromptPlugin,
+    "emoji_id": EmojiIdPlugin,
 }
 
 

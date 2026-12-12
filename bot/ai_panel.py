@@ -9,8 +9,10 @@
 import html
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+
+from bot.ui_theme import styled_button
 
 from core.version import code_version
 from database import db
@@ -36,23 +38,24 @@ def ai_menu_kb(enabled: bool = True, draft_only: bool = True,
                 else "🆘 پاسخ جانشین: خاموش")
     idle_len = "خاموش" if not idle else f"{idle} ثانیه"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✍️ شخصیت من (پرسونا)", callback_data="ai:persona")],
-        [InlineKeyboardButton("🎭 مود", callback_data="ai:modes"),
-         InlineKeyboardButton("🌡 سطح آزادی بیان", callback_data="ai:tones")],
-        [InlineKeyboardButton(f"😊 ایموجی ({emoji_level})", callback_data="ai:emoji"),
-         InlineKeyboardButton(send_label, callback_data="ai:draft")],
-        [InlineKeyboardButton(
+        [styled_button("✍️ شخصیت من (پرسونا)", callback_data="ai:persona", style="primary")],
+        [styled_button("🎭 مود", callback_data="ai:modes"),
+         styled_button("🌡 سطح آزادی بیان", callback_data="ai:tones")],
+        [styled_button(f"😊 ایموجی ({emoji_level})", callback_data="ai:emoji"),
+         styled_button(send_label, callback_data="ai:draft", style="success" if not draft_only else None)],
+        [styled_button(
             f"🌍 همه‌ی پیوی‌ها: {'روشن' if all_private else 'خاموش'}",
-            callback_data="ai:allpvt"),
-         InlineKeyboardButton(quiet_label, callback_data="ai:quiet")],
-        [InlineKeyboardButton(fb_label, callback_data="ai:fallback"),
-         InlineKeyboardButton(f"✋ مکث پیش‌فرض: {idle_len}", callback_data="ai:idle_global")],
-        [InlineKeyboardButton("👥 مخاطبین و حافظه", callback_data="ai:contacts"),
-         InlineKeyboardButton("🔑 سرویس‌ها", callback_data="ai:providers")],
-        [InlineKeyboardButton("🧪 تست پاسخ", callback_data="ai:test"),
-         InlineKeyboardButton("🔍 عیب‌یابی", callback_data="ai:diag"),
-         InlineKeyboardButton("🔄 بازخوانی", callback_data="ai:menu")],
-        [InlineKeyboardButton("⬅️ بازگشت به منوی ربات", callback_data="back_main")],
+            callback_data="ai:allpvt",
+            style="success" if all_private else None),
+         styled_button(quiet_label, callback_data="ai:quiet", style="success" if quiet else None)],
+        [styled_button(fb_label, callback_data="ai:fallback", style="success" if fallback else None),
+         styled_button(f"✋ مکث پیش‌فرض: {idle_len}", callback_data="ai:idle_global")],
+        [styled_button("👥 مخاطبین و حافظه", callback_data="ai:contacts"),
+         styled_button("🔑 سرویس‌ها", callback_data="ai:providers")],
+        [styled_button("🧪 تست پاسخ", callback_data="ai:test"),
+         styled_button("🔍 عیب‌یابی", callback_data="ai:diag"),
+         styled_button("🔄 بازخوانی", callback_data="ai:menu", style="primary")],
+        [styled_button("⬅️ بازگشت به منوی ربات", callback_data="back_main")],
     ])
 
 
@@ -60,14 +63,15 @@ def emoji_kb(current: int, allowed: str = "") -> InlineKeyboardMarkup:
     rows = []
     for lvl, label in E.EMOJI_LEVELS.items():
         short = label.split("—")[0].strip()
-        rows.append([InlineKeyboardButton(
+        rows.append([styled_button(
             ("✅ " if lvl == current else "") + f"{lvl} — {short}",
             callback_data=f"ai:setemoji:{lvl}",
+            style="success" if lvl == current else None,
         )])
     if allowed:
-        rows.append([InlineKeyboardButton("🗑 برداشتن محدودیت ایموجی‌ها",
-                                          callback_data="ai:setemoji:allow_clear")])
-    rows.append([InlineKeyboardButton("⬅️ بازگشت", callback_data="ai:menu")])
+        rows.append([styled_button("🗑 برداشتن محدودیت ایموجی‌ها",
+                                   callback_data="ai:setemoji:allow_clear", style="danger")])
+    rows.append([styled_button("⬅️ بازگشت", callback_data="ai:menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -101,11 +105,14 @@ def modes_kb(current: str) -> InlineKeyboardMarkup:
     rows = []
     for i in range(0, len(names), 3):
         rows.append([
-            InlineKeyboardButton(("✅ " if m == current else "") + m,
-                                 callback_data=f"ai:mode:{m}")
+            styled_button(
+                ("✅ " if m == current else "") + m,
+                callback_data=f"ai:mode:{m}",
+                style="success" if m == current else None,
+            )
             for m in names[i:i + 3]
         ])
-    rows.append([InlineKeyboardButton("⬅️ بازگشت", callback_data="ai:menu")])
+    rows.append([styled_button("⬅️ بازگشت", callback_data="ai:menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -125,11 +132,12 @@ def tones_kb(current: int) -> InlineKeyboardMarkup:
     rows = []
     for lvl, label in E.TONE_LABELS.items():
         short = label.split("—")[0].strip()
-        rows.append([InlineKeyboardButton(
+        rows.append([styled_button(
             ("✅ " if lvl == current else "") + f"{lvl} — {short}",
             callback_data=f"ai:tone:{lvl}",
+            style="success" if lvl == current else None,
         )])
-    rows.append([InlineKeyboardButton("⬅️ بازگشت", callback_data="ai:menu")])
+    rows.append([styled_button("⬅️ بازگشت", callback_data="ai:menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -146,11 +154,11 @@ def contacts_kb(contacts: list[dict]) -> InlineKeyboardMarkup:
         except (TypeError, ValueError):
             own_idle = -1
         idle_badge = "" if own_idle < 0 else (" ✋بیمکث" if own_idle == 0 else f" ✋{own_idle}ث")
-        rows.append([InlineKeyboardButton(
+        rows.append([styled_button(
             f"{flags} {name} ({c['msgs']}پیام/{c['facts']}فکت){idle_badge}",
             callback_data=f"ai:chat:{c['target_id']}",
         )])
-    rows.append([InlineKeyboardButton("⬅️ بازگشت", callback_data="ai:menu")])
+    rows.append([styled_button("⬅️ بازگشت", callback_data="ai:menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -188,27 +196,27 @@ async def render_chat_page(q, user_id: int, target: int, cfg: dict) -> None:
 def chat_kb(target_id: int, idle: str = "") -> InlineKeyboardMarkup:
     idle_label = f"✋ مکث: {idle}" if idle else "✋ مکث این مخاطب"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📌 فکت‌ها", callback_data=f"ai:facts:{target_id}"),
-         InlineKeyboardButton("📝 خلاصه‌ها", callback_data=f"ai:notes:{target_id}")],
-        [InlineKeyboardButton("🔀 جایگاه", callback_data=f"ai:rel:{target_id}"),
-         InlineKeyboardButton("⚡ خودکار/دستی", callback_data=f"ai:auto:{target_id}")],
-        [InlineKeyboardButton(idle_label, callback_data=f"ai:idle:{target_id}")],
-        [InlineKeyboardButton("🗑 پاک کردن حافظه", callback_data=f"ai:wipe:{target_id}")],
-        [InlineKeyboardButton("📛 نام این مخاطب", callback_data=f"ai:editname:{target_id}")],
-        [InlineKeyboardButton("⬅️ بازگشت", callback_data="ai:contacts")],
+        [styled_button("📌 فکت‌ها", callback_data=f"ai:facts:{target_id}"),
+         styled_button("📝 خلاصه‌ها", callback_data=f"ai:notes:{target_id}")],
+        [styled_button("🔀 جایگاه", callback_data=f"ai:rel:{target_id}"),
+         styled_button("⚡ خودکار/دستی", callback_data=f"ai:auto:{target_id}")],
+        [styled_button(idle_label, callback_data=f"ai:idle:{target_id}")],
+        [styled_button("🗑 پاک کردن حافظه", callback_data=f"ai:wipe:{target_id}", style="danger")],
+        [styled_button("📛 نام این مخاطب", callback_data=f"ai:editname:{target_id}")],
+        [styled_button("⬅️ بازگشت", callback_data="ai:contacts")],
     ])
 
 
 def relationship_kb(target_id: int) -> InlineKeyboardMarkup:
     rows, row = [], []
     for key, rel in E.RELATIONSHIPS.items():
-        row.append(InlineKeyboardButton(rel["label"], callback_data=f"ai:setrel:{target_id}:{key}"))
+        row.append(styled_button(rel["label"], callback_data=f"ai:setrel:{target_id}:{key}"))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("⬅️ بازگشت", callback_data=f"ai:chat:{target_id}")])
+    rows.append([styled_button("⬅️ بازگشت", callback_data=f"ai:chat:{target_id}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -513,15 +521,15 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
         for r in rows[:12]:
             mark = "⏳" if r.get("status") == "pending" else ("📌" if r.get("pinned") else "•")
             lines.append(f"{mark} {_esc(r['content'][:160])}")
-            row = [InlineKeyboardButton(
+            row = [styled_button(
                 "✏️ " + r["content"][:22],
                 callback_data=f"ai:editfact:{r['id']}:{target}",
             )]
             if r.get("status") == "pending":
-                row.append(InlineKeyboardButton("✅ تأیید", callback_data=f"ai:approve:{r['id']}"))
-            row.append(InlineKeyboardButton("🗑", callback_data=f"ai:delfact:{r['id']}:{target}"))
+                row.append(styled_button("✅ تأیید", callback_data=f"ai:approve:{r['id']}", style="success"))
+            row.append(styled_button("🗑", callback_data=f"ai:delfact:{r['id']}:{target}", style="danger"))
             buttons.append(row)
-        buttons.append([InlineKeyboardButton("⬅️ بازگشت", callback_data=f"ai:chat:{target}")])
+        buttons.append([styled_button("⬅️ بازگشت", callback_data=f"ai:chat:{target}")])
         await q.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons),
                                   parse_mode="HTML")
         await q.answer()

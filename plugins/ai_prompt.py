@@ -5,6 +5,7 @@
 
 import asyncio
 import base64
+import html
 from io import BytesIO
 import os
 import re
@@ -49,6 +50,21 @@ _SYSTEM_PROMPT = (
 )
 
 _PROMPT_RE = re.compile(r"^\.(?:ai|پرامپت)(?:\s+([\s\S]+))?$", re.IGNORECASE)
+HIDDEN_SEGMENT_RE = re.compile(r"\[\[([\s\S]*?)\]\]")
+MAX_VISIBLE_PROMPT_CHARS = 500
+
+
+def parse_hidden_prompt(raw_prompt: str) -> tuple[str, str]:
+    """
+    جداسازی بخش‌های مخفی [[...]] از پرامپت کاربر:
+      • ai_prompt: فقط علامت‌های [[ و ]] حذف می‌شوند.
+      • visible_prompt: کل [[...]] حذف و فاصله‌های اضافه یکدست می‌شوند.
+    """
+    text = raw_prompt or ""
+    ai_prompt = HIDDEN_SEGMENT_RE.sub(lambda m: m.group(1), text).strip()
+    visible_raw = HIDDEN_SEGMENT_RE.sub("", text)
+    visible_prompt = " ".join(visible_raw.split())
+    return ai_prompt, visible_prompt
 
 
 def _classify_reply_media(reply) -> tuple[str | None, int]:
@@ -105,6 +121,21 @@ def _read_file_b64_sync(path: str) -> str:
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def _safe_html_cut(text: str, limit: int) -> int:
+    if len(text) <= limit:
+        return len(text)
+    cut = text.rfind("\n", 0, limit)
+    if cut < limit // 2:
+        cut = text.rfind(" ", 0, limit)
+    if cut < limit // 2:
+        cut = limit
+    # جلوگیری از بریدن وسط entity مثل &amp; / &lt;
+    amp = text.rfind("&", max(0, cut - 8), cut)
+    if amp != -1 and ";" not in text[amp:cut]:
+        cut = amp if amp > 0 else cut
+    return cut
+
+
 def _split_chunks(text: str, limit: int = TG_MSG_LIMIT) -> list[str]:
     clean = (text or "").strip()
     if len(clean) <= limit:
@@ -114,14 +145,33 @@ def _split_chunks(text: str, limit: int = TG_MSG_LIMIT) -> list[str]:
         if len(clean) <= limit:
             chunks.append(clean)
             break
-        cut = clean.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = clean.rfind(" ", 0, limit)
-        if cut < limit // 2:
-            cut = limit
+        cut = _safe_html_cut(clean, limit)
         chunks.append(clean[:cut].rstrip())
         clean = clean[cut:].lstrip()
     return [c for c in chunks if c]
+
+
+def format_prompt_chunks(visible_prompt: str, answer: str, limit: int = TG_MSG_LIMIT) -> list[str]:
+    """فرمت نهایی HTML با نقل‌قول ایمنِ پرامپت قابل‌نمایش فقط در تکه‌ی اول."""
+    escaped_answer = html.escape((answer or "").strip())
+    if not visible_prompt:
+        return _split_chunks(escaped_answer, limit=limit)
+    snip = (
+        visible_prompt
+        if len(visible_prompt) <= MAX_VISIBLE_PROMPT_CHARS
+        else visible_prompt[: MAX_VISIBLE_PROMPT_CHARS - 1].rstrip() + "…"
+    )
+    header = f"<blockquote>{html.escape(snip)}:</blockquote>\n"
+    first_budget = max(200, limit - len(header))
+    if len(escaped_answer) <= first_budget:
+        return [header + escaped_answer]
+    cut = _safe_html_cut(escaped_answer, first_budget)
+    first_part = escaped_answer[:cut].rstrip()
+    rest = escaped_answer[cut:].lstrip()
+    out = [header + first_part]
+    if rest:
+        out.extend(_split_chunks(rest, limit=limit))
+    return out
 
 
 class AIPromptPlugin(BasePlugin):
@@ -150,16 +200,18 @@ class AIPromptPlugin(BasePlugin):
             pass
         return None
 
-    async def _safe_edit(self, event, text: str) -> None:
+    async def _safe_edit(self, event, text: str, *, parse_mode: str | None = None) -> None:
         try:
-            await event.edit(text)
+            if parse_mode:
+                await event.edit(text, parse_mode=parse_mode)
+            else:
+                await event.edit(text)
         except Exception:
             try:
-                await self.client.send_message(
-                    event.chat_id,
-                    text,
-                    reply_to=getattr(event, "reply_to_msg_id", None),
-                )
+                kw = {"reply_to": getattr(event, "reply_to_msg_id", None)}
+                if parse_mode:
+                    kw["parse_mode"] = parse_mode
+                await self.client.send_message(event.chat_id, text, **kw)
             except Exception as e:
                 self.logger.debug(f"ai_prompt notify failed: {e}")
 
@@ -246,9 +298,10 @@ class AIPromptPlugin(BasePlugin):
             if not match:
                 return
 
-            arg = (match.group(1) or "").strip()
+            arg_raw = (match.group(1) or "").strip()
+            ai_prompt_text, visible_prompt_text = parse_hidden_prompt(arg_raw)
             is_ai_prefix = raw[:3].lower() == ".ai"
-            first_word = arg.split(maxsplit=1)[0].lower() if arg else ""
+            first_word = ai_prompt_text.split(maxsplit=1)[0].lower() if ai_prompt_text else ""
 
             # دستورات پیکربندی پاسخ خودکار (.ai روشن / .ai وضعیت ...) باید به ai_reply بروند
             if is_ai_prefix and first_word in _AI_REPLY_SUBCOMMANDS:
@@ -257,7 +310,7 @@ class AIPromptPlugin(BasePlugin):
             if not await self._is_authorized():
                 return
 
-            if is_ai_prefix and not arg and not getattr(event, "is_reply", False):
+            if is_ai_prefix and not ai_prompt_text and not getattr(event, "is_reply", False):
                 try:
                     if await db.is_feature_enabled(self.user_id, "ai_reply"):
                         return
@@ -277,7 +330,7 @@ class AIPromptPlugin(BasePlugin):
                 if reply is not None else ""
             )
 
-            if not arg and not reply_text and not media_kind:
+            if not ai_prompt_text and not reply_text and not media_kind:
                 await self._safe_edit(
                     event,
                     "💡 نمونه استفاده: `.ai سلام، خلاصه کن` یا ریپلای روی پیام با `.پرامپت`",
@@ -305,7 +358,7 @@ class AIPromptPlugin(BasePlugin):
                     await self._safe_edit(event, "❌ هیچ سرویس هوش مصنوعی تنظیم نشده است.")
                     return
 
-                content = await self._build_user_content(arg, reply, media_kind, size_limit)
+                content = await self._build_user_content(ai_prompt_text, reply, media_kind, size_limit)
                 messages = [
                     {"role": "system", "content": _SYSTEM_PROMPT},
                     {"role": "user", "content": content},
@@ -326,10 +379,10 @@ class AIPromptPlugin(BasePlugin):
                     await self._safe_edit(event, "❌ پاسخی از سرویس هوش مصنوعی دریافت نشد.")
                     return
 
-                chunks = _split_chunks(answer)
-                await self._safe_edit(event, chunks[0])
+                chunks = format_prompt_chunks(visible_prompt_text, answer)
+                await self._safe_edit(event, chunks[0], parse_mode="html")
                 for extra_chunk in chunks[1:]:
-                    await self.client.send_message(event.chat_id, extra_chunk)
+                    await self.client.send_message(event.chat_id, extra_chunk, parse_mode="html")
 
             except ValueError as ve:
                 if str(ve) == "SIZE_EXCEEDED":

@@ -90,13 +90,15 @@ class _FakeEvent:
         self.reply_to_msg_id = 10 if reply is not None else None
         self._reply = reply
         self.edits = []
+        self.edit_kwargs = []
         self.pattern_match = ap_mod._PROMPT_RE.match(raw_text)
 
     async def get_reply_message(self):
         return self._reply
 
-    async def edit(self, text):
+    async def edit(self, text, **kwargs):
         self.edits.append(text)
+        self.edit_kwargs.append(kwargs)
 
 
 async def main():
@@ -188,7 +190,24 @@ async def main():
             assert len(msgs) == 2
             assert "<replied_message>" in msgs[0]["content"]
             assert "<replied_message>\n" + ("A" * 3000) + "\n</replied_message>" in msgs[1]["content"]
-            assert ev_txt.edits[-1] == "پاسخ تستی"
+            assert ev_txt.edits[-1] == "<blockquote>خلاصه کن:</blockquote>\nپاسخ تستی"
+            assert ev_txt.edit_kwargs[-1].get("parse_mode") == "html"
+
+            # 4.5) پرامپت مخفی [[...]] + کاراکترهای خاص HTML + پرامپت تماماً مخفی + [[ باز
+            assert ap_mod.parse_hidden_prompt("معنی کن [[با لحن\nرسمی]]") == ("معنی کن با لحن\nرسمی", "معنی کن")
+            assert ap_mod.parse_hidden_prompt("[[only hidden]]") == ("only hidden", "")
+            assert ap_mod.parse_hidden_prompt("keep [[unclosed") == ("keep [[unclosed", "keep [[unclosed")
+
+            ev_hid = _FakeEvent(".پرامپت سلام <you> [[secretly\nconcise]] & now")
+            await cmd_ok(ev_hid)
+            assert "secretly\nconcise" in chat_calls[-1][0][1]["content"]
+            assert ev_hid.edits[-1] == "<blockquote>سلام &lt;you&gt; &amp; now:</blockquote>\nپاسخ تستی"
+
+            ev_all_hid = _FakeEvent(".پرامپت [[all hidden here]]", reply=rep_txt_msg)
+            await cmd_ok(ev_all_hid)
+            assert "all hidden here" in chat_calls[-1][0][1]["content"]
+            assert ev_all_hid.edits[-1] == "پاسخ تستی"
+            assert "<blockquote>" not in ev_all_hid.edits[-1]
 
             # 5) پیش‌چک حجم عکس بیش از 5MB بدون دانلود
             big_photo_reply = type(
@@ -272,14 +291,16 @@ async def main():
             await cmd_ok(ev_voice)
             assert "ویس" in ev_voice.edits[-1] and "پشتیبانی نمی‌کند" in ev_voice.edits[-1]
 
-            # 9) تقسیم خروجی طولانی >4000 کاراکتر
+            # 9) تقسیم خروجی طولانی >4000 کاراکتر (blockquote فقط روی تکه‌ی اول با رعایت سقف)
             async def _long_ans(*_a, **_kw):
                 return "X" * 4500, "mock"
 
             ai_providers.chat = _long_ans
-            ev_long = _FakeEvent(".ai long")
+            ev_long = _FakeEvent(".ai long " + ("Z" * 600))
             await cmd_ok(ev_long)
-            assert len(ev_long.edits[-1]) <= 4000 and len(client.sent) == 1
+            assert len(ev_long.edits[-1]) <= 4000
+            assert ev_long.edits[-1].startswith("<blockquote>long " + ("Z" * 494) + "…:</blockquote>\n")
+            assert len(client.sent) == 1 and "<blockquote>" not in client.sent[0][1]
 
             # 10) تست تشخیص خطای HTTP 400 مدیا در core.ai_providers._call_provider
             class _Resp400:

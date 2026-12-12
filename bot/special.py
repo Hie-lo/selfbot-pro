@@ -27,8 +27,10 @@ from __future__ import annotations
 import html
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+
+from bot.ui_theme import styled_button
 
 logger = logging.getLogger("special")
 
@@ -64,77 +66,77 @@ def _state(context: ContextTypes.DEFAULT_TYPE) -> dict:
 def special_home_kb() -> InlineKeyboardMarkup:
     """منوی خانه‌ی «ویژگی‌های ویژه» — قابلیت‌های خاص این‌جا لیست می‌شوند"""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🏷 شناسنامه‌ی گروه و کانال", callback_data="sp:own")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_main")],
+        [styled_button("🏷 شناسنامه‌ی گروه و کانال", callback_data="sp:own", style="primary")],
+        [styled_button("🔙 بازگشت", callback_data="back_main")],
     ])
 
 
 def special_menu_kb() -> InlineKeyboardMarkup:
     """منوی شناسنامه: کانال‌ها / گروه‌ها / بازگشت (خواسته‌ی کاربر)"""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 کانال‌ها", callback_data="sp:l:ch:0"),
-         InlineKeyboardButton("👥 گروه‌ها", callback_data="sp:l:gr:0")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="sp:menu")],
+        [styled_button("📢 کانال‌ها", callback_data="sp:l:ch:0"),
+         styled_button("👥 گروه‌ها", callback_data="sp:l:gr:0")],
+        [styled_button("🔙 بازگشت", callback_data="sp:menu")],
     ])
 
 
 def special_list_kb(rows: list[tuple[int, str]], page: int, pages: int,
                     kind: str, has_any: bool) -> InlineKeyboardMarkup:
     """لیست چت‌ها — دقیقاً مثل لیست دامپ (آیکن + نام + صفحه‌بندی)"""
-    buttons: list[list[InlineKeyboardButton]] = []
+    buttons: list[list] = []
     if not rows:
-        buttons.append([InlineKeyboardButton("📭 چیزی پیدا نشد",
-                                             callback_data="sp:noop")])
+        buttons.append([styled_button("📭 چیزی پیدا نشد",
+                                      callback_data="sp:noop")])
     for idx, icon, name in rows:
-        buttons.append([InlineKeyboardButton(
+        buttons.append([styled_button(
             f"{icon} {_short(name)}", callback_data=f"sp:p:{idx}")])
 
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"sp:l:{kind}:{page - 1}"))
-    nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="sp:noop"))
+        nav.append(styled_button("⬅️ قبلی", callback_data=f"sp:l:{kind}:{page - 1}"))
+    nav.append(styled_button(f"{page + 1}/{pages}", callback_data="sp:noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"sp:l:{kind}:{page + 1}"))
+        nav.append(styled_button("بعدی ➡️", callback_data=f"sp:l:{kind}:{page + 1}"))
     buttons.append(nav)
 
     other = "gr" if kind == "ch" else "ch"
     if has_any:
-        buttons.append([InlineKeyboardButton(
+        buttons.append([styled_button(
             f"🔁 دیدن {KIND_LABEL[other]}", callback_data=f"sp:l:{other}:0")])
-    buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data="sp:own")])
+    buttons.append([styled_button("🔙 بازگشت", callback_data="sp:own")])
     return InlineKeyboardMarkup(buttons)
 
 
 def special_card_kb(idx: int, kind: str, page: int, owner_id: int | None,
                     username: str | None) -> InlineKeyboardMarkup:
     """دکمه‌های کارت: دامپ، لیسن، پروفایل مالک، بازگشت (به همان صفحه)"""
-    buttons: list[list[InlineKeyboardButton]] = []
+    buttons: list[list] = []
     buttons.append([
-        InlineKeyboardButton("📥 دامپ این چت", callback_data=f"sp:f:{idx}"),
-        InlineKeyboardButton("👂 لیسن (مانیتور)", callback_data=f"sp:m:{idx}"),
+        styled_button("📥 دامپ این چت", callback_data=f"sp:f:{idx}", style="primary"),
+        styled_button("👂 لیسن (مانیتور)", callback_data=f"sp:m:{idx}", style="primary"),
     ])
     row = []
     if owner_id:
-        row.append(InlineKeyboardButton("👤 پروفایل مالک",
-                                        callback_data=f"u:card:{owner_id}"))
+        row.append(styled_button("👤 پروفایل مالک",
+                                 callback_data=f"u:card:{owner_id}"))
     if username:
-        row.append(InlineKeyboardButton("🔗 باز کردن",
-                                        url=f"https://t.me/{username}"))
+        row.append(styled_button("🔗 باز کردن",
+                                 url=f"https://t.me/{username}"))
     if row:
         buttons.append(row)
-    buttons.append([InlineKeyboardButton(
+    buttons.append([styled_button(
         "🔙 بازگشت به لیست", callback_data=f"sp:l:{kind}:{page}")])
     return InlineKeyboardMarkup(buttons)
 
 
 def special_monitor_kb(idx: int, has_target: bool) -> InlineKeyboardMarkup:
     """انتخاب مقصد برای «لیسن»"""
-    rows = [[InlineKeyboardButton("💾 پیام‌های ذخیره‌شده",
-                                  callback_data=f"sp:mg:{idx}:saved")]]
+    rows = [[styled_button("💾 پیام‌های ذخیره‌شده",
+                           callback_data=f"sp:mg:{idx}:saved", style="primary")]]
     if has_target:
-        rows.append([InlineKeyboardButton("📂 مقصد ذخیره‌سازی",
-                                          callback_data=f"sp:mg:{idx}:target")])
-    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"sp:p:{idx}")])
+        rows.append([styled_button("📂 مقصد ذخیره‌سازی",
+                                   callback_data=f"sp:mg:{idx}:target")])
+    rows.append([styled_button("🔙 بازگشت", callback_data=f"sp:p:{idx}")])
     return InlineKeyboardMarkup(rows)
 
 

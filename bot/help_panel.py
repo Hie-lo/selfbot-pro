@@ -22,7 +22,6 @@ callback_data:  hlp:<section>:<owner_tg_id>
 import logging
 
 from telegram import (
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
     InputTextMessageContent,
@@ -33,6 +32,7 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from bot import help_content as H
+from bot.ui_theme import styled_button
 from core import runtime
 from database import db
 
@@ -49,23 +49,23 @@ def _cb(key: str, owner: int) -> str:
 def help_markup(key: str, owner: int = 0) -> InlineKeyboardMarkup:
     """ساخت کیبورد یک صفحه‌ی راهنما"""
     rows_keys, parent = H.layout_for(key)
-    rows: list[list[InlineKeyboardButton]] = []
+    rows: list[list] = []
 
     for row in rows_keys:
         rows.append([
-            InlineKeyboardButton(H.section_title(k), callback_data=_cb(k, owner))
+            styled_button(H.section_title(k), callback_data=_cb(k, owner))
             for k in row
         ])
 
-    nav: list[InlineKeyboardButton] = []
+    nav = []
     if parent:
         if parent != "main":
-            nav.append(InlineKeyboardButton("🔙 بازگشت", callback_data=_cb(parent, owner)))
-        nav.append(InlineKeyboardButton("🏠 صفحه اصلی", callback_data=_cb("main", owner)))
+            nav.append(styled_button("🔙 بازگشت", callback_data=_cb(parent, owner)))
+        nav.append(styled_button("🏠 صفحه اصلی", callback_data=_cb("main", owner)))
     if owner:
-        nav.append(InlineKeyboardButton("✖️ بستن", callback_data=_cb(CLOSE_KEY, owner)))
+        nav.append(styled_button("✖️ بستن", callback_data=_cb(CLOSE_KEY, owner), style="danger"))
     elif key == "main":
-        nav.append(InlineKeyboardButton("🔙 منوی ربات", callback_data="back_main"))
+        nav.append(styled_button("🔙 منوی ربات", callback_data="back_main"))
     if nav:
         rows.append(nav)
     return InlineKeyboardMarkup(rows)
@@ -73,7 +73,7 @@ def help_markup(key: str, owner: int = 0) -> InlineKeyboardMarkup:
 
 def _collapsed_markup(owner: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("📖 باز کردن راهنما", callback_data=_cb("main", owner)),
+        styled_button("📖 باز کردن راهنما", callback_data=_cb("main", owner), style="primary"),
     ]])
 
 

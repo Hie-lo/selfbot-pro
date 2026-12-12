@@ -2,7 +2,8 @@
 کیبوردهای inline ربات
 """
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardMarkup
+from bot.ui_theme import styled_button
 
 
 # ═══════ منوی اصلی ═══════
@@ -14,31 +15,31 @@ def main_menu_kb(has_account: bool = False, is_admin: bool = False) -> InlineKey
         # محتوا را پیام اصلی همین منو نشان می‌دهد و زدنش تغییری ایجاد نمی‌کرد.
         # پنل داخل چت هم با دستور «.پنل» در دسترس است.
         buttons.append([
-            InlineKeyboardButton("🧩 قابلیت‌ها", callback_data="features"),
-            InlineKeyboardButton("📂 ذخیره‌سازی", callback_data="storage"),
+            styled_button("🧩 قابلیت‌ها", callback_data="features"),
+            styled_button("📂 ذخیره‌سازی", callback_data="storage"),
         ])
         buttons.append([
-            InlineKeyboardButton("🧠 هوش مصنوعی", callback_data="ai:menu"),
+            styled_button("🧠 هوش مصنوعی", callback_data="ai:menu", style="primary"),
         ])
         buttons.append([
-            InlineKeyboardButton("📥 فوروارد محتوا", callback_data="fwd_start"),
-            InlineKeyboardButton("⭐ ویژگی‌های ویژه", callback_data="sp:menu"),
+            styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary"),
+            styled_button("⭐ ویژگی‌های ویژه", callback_data="sp:menu", style="primary"),
         ])
         buttons.append([
-            InlineKeyboardButton("📊 وضعیت", callback_data="status"),
-            InlineKeyboardButton("🔌 قطع اکانت", callback_data="disconnect"),
+            styled_button("📊 وضعیت", callback_data="status"),
+            styled_button("🔌 قطع اکانت", callback_data="disconnect", style="danger"),
         ])
     else:
         buttons.append([
-            InlineKeyboardButton("🔗 اتصال اکانت", callback_data="connect"),
+            styled_button("🔗 اتصال اکانت", callback_data="connect", style="primary"),
         ])
     buttons.append([
-        InlineKeyboardButton("💎 اشتراک", callback_data="subscription"),
-        InlineKeyboardButton("📖 راهنما", callback_data="help"),
+        styled_button("💎 اشتراک", callback_data="subscription"),
+        styled_button("📖 راهنما", callback_data="help"),
     ])
     if is_admin:
         buttons.append([
-            InlineKeyboardButton("🛠 پنل ادمین", callback_data="admin"),
+            styled_button("🛠 پنل ادمین", callback_data="admin", style="primary"),
         ])
     return InlineKeyboardMarkup(buttons)
 
@@ -48,24 +49,24 @@ def main_menu_kb(has_account: bool = False, is_admin: bool = False) -> InlineKey
 def numpad_kb(entered_digits: str = "") -> InlineKeyboardMarkup:
     buttons = [
         [
-            InlineKeyboardButton("1", callback_data="code_1"),
-            InlineKeyboardButton("2", callback_data="code_2"),
-            InlineKeyboardButton("3", callback_data="code_3"),
+            styled_button("1", callback_data="code_1"),
+            styled_button("2", callback_data="code_2"),
+            styled_button("3", callback_data="code_3"),
         ],
         [
-            InlineKeyboardButton("4", callback_data="code_4"),
-            InlineKeyboardButton("5", callback_data="code_5"),
-            InlineKeyboardButton("6", callback_data="code_6"),
+            styled_button("4", callback_data="code_4"),
+            styled_button("5", callback_data="code_5"),
+            styled_button("6", callback_data="code_6"),
         ],
         [
-            InlineKeyboardButton("7", callback_data="code_7"),
-            InlineKeyboardButton("8", callback_data="code_8"),
-            InlineKeyboardButton("9", callback_data="code_9"),
+            styled_button("7", callback_data="code_7"),
+            styled_button("8", callback_data="code_8"),
+            styled_button("9", callback_data="code_9"),
         ],
         [
-            InlineKeyboardButton("⌫", callback_data="code_back"),
-            InlineKeyboardButton("0", callback_data="code_0"),
-            InlineKeyboardButton("❌ لغو", callback_data="code_cancel"),
+            styled_button("⌫", callback_data="code_back"),
+            styled_button("0", callback_data="code_0"),
+            styled_button("❌ لغو", callback_data="code_cancel", style="danger"),
         ],
     ]
     return InlineKeyboardMarkup(buttons)
@@ -122,12 +123,12 @@ def features_kb(enabled_features: dict) -> InlineKeyboardMarkup:
 
     # همیشه روشن
     buttons.append([
-        InlineKeyboardButton("── همیشه فعال ──", callback_data="noop"),
+        styled_button("── همیشه فعال ──", callback_data="noop"),
     ])
     for feat_key, feat_name, cmd in ALWAYS_ON_FEATURES:
         cmd_text = f" ({cmd})" if cmd else ""
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"✅ {feat_name}{cmd_text}",
                 callback_data="noop",
             )
@@ -135,21 +136,22 @@ def features_kb(enabled_features: dict) -> InlineKeyboardMarkup:
 
     # قابل تنظیم
     buttons.append([
-        InlineKeyboardButton("── قابل تنظیم ──", callback_data="noop"),
+        styled_button("── قابل تنظیم ──", callback_data="noop"),
     ])
     for feat_key, feat_name, cmd in TOGGLEABLE_FEATURES:
         is_on = enabled_features.get(feat_key, False)
         status = "✅" if is_on else "❌"
         cmd_text = f" ({cmd})" if cmd else ""
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"{status} {feat_name}{cmd_text}",
                 callback_data=f"toggle_{feat_key}",
+                style="success" if is_on else None,
             )
         ])
 
     buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
+        styled_button("🔙 بازگشت", callback_data="back_main"),
     ])
     return InlineKeyboardMarkup(buttons)
 
@@ -168,39 +170,39 @@ def storage_menu_kb() -> InlineKeyboardMarkup:
     buttons = []
     for feat_key, feat_name in STORAGE_FEATURES:
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"📂 {feat_name}",
                 callback_data=f"storage_{feat_key}",
             )
         ])
     # مانیتور کانال جداست
     buttons.append([
-        InlineKeyboardButton(
+        styled_button(
             "📡 مانیتور کانال (per-channel)",
             callback_data="storage_monitor_menu",
         )
     ])
     buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
+        styled_button("🔙 بازگشت", callback_data="back_main"),
     ])
     return InlineKeyboardMarkup(buttons)
 
 
 def storage_target_kb(feature_name: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
+        [styled_button(
             "💾 Saved Messages",
             callback_data=f"starget_{feature_name}_saved",
         )],
-        [InlineKeyboardButton(
+        [styled_button(
             "📢 چنل/گروه (ارسال آیدی)",
             callback_data=f"starget_{feature_name}_custom",
         )],
-        [InlineKeyboardButton(
+        [styled_button(
             "👑 کانال‌ها و گروه‌های من (فقط مالکم)",
             callback_data=f"starget_{feature_name}_own",
         )],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="storage")],
+        [styled_button("🔙 بازگشت", callback_data="storage")],
     ])
 
 
@@ -210,24 +212,24 @@ def storage_owned_kb(items: list, page: int, pages: int, feature_name: str) -> I
     buttons = []
     if not items:
         buttons.append([
-            InlineKeyboardButton("📭 کانال/گروهی که مالکش باشی پیدا نشد", callback_data="noop")
+            styled_button("📭 کانال/گروهی که مالکش باشی پیدا نشد", callback_data="noop")
         ])
     else:
         for idx, item in items:
             buttons.append([
-                InlineKeyboardButton(
+                styled_button(
                     f"{dialog_icon(item['kind'])} {_short(item['name'])}",
                     callback_data=f"starget_{feature_name}_own_i{idx}",
                 )
             ])
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"starget_{feature_name}_own_p{page-1}"))
-    nav.append(InlineKeyboardButton(f"{page+1}/{pages}", callback_data="noop"))
+        nav.append(styled_button("⬅️ قبلی", callback_data=f"starget_{feature_name}_own_p{page-1}"))
+    nav.append(styled_button(f"{page+1}/{pages}", callback_data="noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"starget_{feature_name}_own_p{page+1}"))
+        nav.append(styled_button("بعدی ➡️", callback_data=f"starget_{feature_name}_own_p{page+1}"))
     buttons.append(nav)
-    buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"storage_{feature_name}")])
+    buttons.append([styled_button("🔙 بازگشت", callback_data=f"storage_{feature_name}")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -236,15 +238,15 @@ def storage_owned_kb(items: list, page: int, pages: int, feature_name: str) -> I
 def confirm_kb(action: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ تایید", callback_data=f"confirm_{action}"),
-            InlineKeyboardButton("❌ انصراف", callback_data="back_main"),
+            styled_button("✅ تایید", callback_data=f"confirm_{action}", style="success"),
+            styled_button("❌ انصراف", callback_data="back_main", style="danger"),
         ]
     ])
 
 
 def back_kb(target: str = "back_main") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔙 بازگشت", callback_data=target)],
+        [styled_button("🔙 بازگشت", callback_data=target)],
     ])
 
 
@@ -260,7 +262,7 @@ def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
 
     if not routes:
         buttons.append([
-            InlineKeyboardButton("📭 مسیری تنظیم نشده", callback_data="noop"),
+            styled_button("📭 مسیری تنظیم نشده", callback_data="noop"),
         ])
     else:
         for r in routes:
@@ -271,24 +273,27 @@ def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
             src_id = r["source_channel_id"]
 
             buttons.append([
-                InlineKeyboardButton(
+                styled_button(
                     f"{status} {src_title} → {dst_title}",
                     callback_data=f"mon_toggle_{src_id}",
+                    style="success" if is_active else None,
                 ),
-                InlineKeyboardButton(
+                styled_button(
                     "🗑",
                     callback_data=f"mon_delete_{src_id}",
+                    style="danger",
                 ),
             ])
 
     buttons.append([
-        InlineKeyboardButton(
+        styled_button(
             "➕ اضافه کردن مسیر جدید",
             callback_data="mon_add",
+            style="primary",
         ),
     ])
     buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="storage"),
+        styled_button("🔙 بازگشت", callback_data="storage"),
     ])
 
     return InlineKeyboardMarkup(buttons)
@@ -302,16 +307,16 @@ def plans_kb(plans: dict, price_suffix: str = "تومان") -> InlineKeyboardMar
     for key, plan in plans.items():
         price = f"{plan['price']:,}"
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"💎 {plan['title']} — {price} {price_suffix}",
                 callback_data=f"buyplan_{key}",
             )
         ])
     buttons.append([
-        InlineKeyboardButton("🧾 درخواست‌های من", callback_data="my_requests"),
+        styled_button("🧾 درخواست‌های من", callback_data="my_requests"),
     ])
     buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
+        styled_button("🔙 بازگشت", callback_data="back_main"),
     ])
     return InlineKeyboardMarkup(buttons)
 
@@ -320,12 +325,12 @@ def plan_confirm_kb(plan_key: str, has_session: bool = True) -> InlineKeyboardMa
     buttons = []
     if has_session:
         buttons.append([
-            InlineKeyboardButton(
-                "📸 ارسال عکس رسید", callback_data=f"sendreceipt_{plan_key}"
+            styled_button(
+                "📸 ارسال عکس رسید", callback_data=f"sendreceipt_{plan_key}", style="primary"
             )
         ])
     buttons.append([
-        InlineKeyboardButton("🔙 بازگشت", callback_data="subscription"),
+        styled_button("🔙 بازگشت", callback_data="subscription"),
     ])
     return InlineKeyboardMarkup(buttons)
 
@@ -333,8 +338,8 @@ def plan_confirm_kb(plan_key: str, has_session: bool = True) -> InlineKeyboardMa
 def admin_review_kb(req_id: int) -> InlineKeyboardMarkup:
     """دکمه‌های تایید/رد برای ادمین"""
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ تایید", callback_data=f"adm_ok_{req_id}"),
-        InlineKeyboardButton("❌ رد", callback_data=f"adm_no_{req_id}"),
+        styled_button("✅ تایید", callback_data=f"adm_ok_{req_id}", style="success"),
+        styled_button("❌ رد", callback_data=f"adm_no_{req_id}", style="danger"),
     ]])
 
 
@@ -342,14 +347,15 @@ def admin_menu_kb(pending: int = 0, trans_engine: str = "library") -> InlineKeyb
     pend_text = f"📥 درخواست‌های اشتراک ({pending})" if pending else "📥 درخواست‌های اشتراک"
     engine_label = "AI" if trans_engine == "ai" else "Library"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(pend_text, callback_data="admin_requests")],
-        [InlineKeyboardButton("👥 مدیریت مشتریان", callback_data="admin_users_0")],
-        [InlineKeyboardButton(
+        [styled_button(pend_text, callback_data="admin_requests", style="primary")],
+        [styled_button("👥 مدیریت مشتریان", callback_data="admin_users_0", style="primary")],
+        [styled_button(
             f"🔄 موتور ترجمه: {engine_label}",
             callback_data="admin_toggle_trans_engine",
+            style="primary",
         )],
-        [InlineKeyboardButton("📊 آمار", callback_data="admin_stats")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_main")],
+        [styled_button("📊 آمار", callback_data="admin_stats")],
+        [styled_button("🔙 بازگشت", callback_data="back_main")],
     ])
 
 
@@ -363,7 +369,7 @@ def admin_users_kb(users: list, page: int, per_page: int, total: int) -> InlineK
         name = (u.get("first_name") or "").strip() or "بدون نام"
         username = f" @{u['username']}" if u.get("username") else ""
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"{mark} {name[:18]}{username}"[:60],
                 callback_data=f"admin_user_{u['id']}",
             )
@@ -371,13 +377,13 @@ def admin_users_kb(users: list, page: int, per_page: int, total: int) -> InlineK
 
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"admin_users_{page - 1}"))
+        nav.append(styled_button("⬅️ قبلی", callback_data=f"admin_users_{page - 1}"))
     if (page + 1) * per_page < total:
-        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"admin_users_{page + 1}"))
+        nav.append(styled_button("بعدی ➡️", callback_data=f"admin_users_{page + 1}"))
     if nav:
         buttons.append(nav)
 
-    buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admin")])
+    buttons.append([styled_button("🔙 بازگشت", callback_data="admin")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -393,34 +399,44 @@ def admin_user_kb(
     buttons = []
     for key, plan in plans.items():
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"➕ {plan['title']} ({plan['days']} روز)",
                 callback_data=f"admsub_{telegram_id}_{key}",
+                style="success",
             )
         ])
     ai_text = "🟢 AI Access: ON" if has_ai_access else "🔴 AI Access: OFF"
     ai_target = user_id if user_id is not None else telegram_id
     buttons.append([
-        InlineKeyboardButton(ai_text, callback_data=f"admai_{ai_target}"),
+        styled_button(
+            ai_text,
+            callback_data=f"admai_{ai_target}",
+            style="success" if has_ai_access else None,
+        ),
     ])
     prompt_state = "🟢 فعال" if has_ai_prompt_access else "🔴 غیرفعال"
     buttons.append([
-        InlineKeyboardButton(
+        styled_button(
             f"✨ دسترسی پرامپت AI: {prompt_state}",
             callback_data=f"adm_ai_prompt:{ai_target}",
+            style="success" if has_ai_prompt_access else None,
         ),
     ])
     buttons.append([
-        InlineKeyboardButton("➖ لغو اشتراک", callback_data=f"admcancel_{telegram_id}"),
+        styled_button("➖ لغو اشتراک", callback_data=f"admcancel_{telegram_id}", style="danger"),
     ])
     ban_text = "✅ رفع مسدودی" if is_banned else "🚫 مسدود کردن"
     buttons.append([
-        InlineKeyboardButton(ban_text, callback_data=f"admban_{telegram_id}"),
+        styled_button(
+            ban_text,
+            callback_data=f"admban_{telegram_id}",
+            style="success" if is_banned else "danger",
+        ),
     ])
     refresh_target = user_id if user_id is not None else telegram_id
     buttons.append([
-        InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"admin_user_{refresh_target}"),
-        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_users_0"),
+        styled_button("🔄 بروزرسانی", callback_data=f"admin_user_{refresh_target}", style="primary"),
+        styled_button("🔙 بازگشت", callback_data="admin_users_0"),
     ])
     return InlineKeyboardMarkup(buttons)
 
@@ -450,26 +466,27 @@ def fwd_dialogs_kb(
     buttons = []
 
     # ── جستجو و فیلتر ──
-    row = [InlineKeyboardButton("🔎 جستجوی نام", callback_data="fwd_srch")]
+    row = [styled_button("🔎 جستجوی نام", callback_data="fwd_srch", style="primary")]
     if has_query:
-        row.append(InlineKeyboardButton("🧹 پاک کردن جستجو", callback_data="fwd_srch_clr"))
+        row.append(styled_button("🧹 پاک کردن جستجو", callback_data="fwd_srch_clr", style="danger"))
     buttons.append(row)
 
     buttons.append([
-        InlineKeyboardButton(
+        styled_button(
             "🔍 فقط کانال و گروه" + (" ✅" if chats_only else ""),
             callback_data="fwd_flt",
+            style="success" if chats_only else None,
         )
     ])
 
     # ── چت‌ها ──
     if not items:
         buttons.append([
-            InlineKeyboardButton("📭 چیزی پیدا نشد", callback_data="noop")
+            styled_button("📭 چیزی پیدا نشد", callback_data="noop")
         ])
     for idx, item in items:
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 f"{dialog_icon(item['kind'])} {_short(item['name'])}",
                 callback_data=f"fwd_{target}_i{idx}",
             )
@@ -478,35 +495,35 @@ def fwd_dialogs_kb(
     # ── صفحه‌بندی ──
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ قبلی", callback_data=f"fwd_{target}_p{page - 1}"))
-    nav.append(InlineKeyboardButton(f"{page + 1}/{pages}", callback_data="noop"))
+        nav.append(styled_button("⬅️ قبلی", callback_data=f"fwd_{target}_p{page - 1}"))
+    nav.append(styled_button(f"{page + 1}/{pages}", callback_data="noop"))
     if page + 1 < pages:
-        nav.append(InlineKeyboardButton("بعدی ➡️", callback_data=f"fwd_{target}_p{page + 1}"))
+        nav.append(styled_button("بعدی ➡️", callback_data=f"fwd_{target}_p{page + 1}"))
     buttons.append(nav)
 
     # ── گزینه‌های مخصوص مقصد ──
     if target == "dst":
         buttons.append([
-            InlineKeyboardButton("💾 Saved Messages", callback_data="fwd_dst_saved"),
+            styled_button("💾 Saved Messages", callback_data="fwd_dst_saved", style="primary"),
         ])
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 "✍️ ورود دستی لینک / یوزرنیم / آیدی",
                 callback_data="fwd_dst_manual",
             ),
         ])
         buttons.append([
-            InlineKeyboardButton("🔙 بازگشت به انتخاب مبدأ", callback_data="fwd_show_src"),
+            styled_button("🔙 بازگشت به انتخاب مبدأ", callback_data="fwd_show_src"),
         ])
     else:
         buttons.append([
-            InlineKeyboardButton(
+            styled_button(
                 "✍️ ورود دستی لینک / یوزرنیم / لینک دعوت",
                 callback_data="fwd_src_manual",
             ),
         ])
         buttons.append([
-            InlineKeyboardButton("🔙 بازگشت", callback_data="back_main"),
+            styled_button("🔙 بازگشت", callback_data="back_main"),
         ])
 
     return InlineKeyboardMarkup(buttons)
@@ -515,10 +532,10 @@ def fwd_dialogs_kb(
 def fwd_join_kb(invite_hash: str) -> InlineKeyboardMarkup:
     """تایید صریح عضویت در گروه خصوصی (عضویت دیده می‌شود)"""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            "🔓 عضویت و ادامه", callback_data=f"fwd_join_{invite_hash}"
+        [styled_button(
+            "🔓 عضویت و ادامه", callback_data=f"fwd_join_{invite_hash}", style="success"
         )],
-        [InlineKeyboardButton("❌ انصراف", callback_data="fwd_cancel_join")],
+        [styled_button("❌ انصراف", callback_data="fwd_cancel_join", style="danger")],
     ])
 
 
@@ -541,41 +558,44 @@ def fwd_confirm_kb(
     mode_txt = MODE_LABELS.get(mode, mode)
 
     rows = [
-        [InlineKeyboardButton("🚀 شروع فوروارد", callback_data="fwd_go")],
+        [styled_button("🚀 شروع فوروارد", callback_data="fwd_go", style="primary")],
         [
-            InlineKeyboardButton(
+            styled_button(
                 f"🔢 تعداد: {limit_txt}", callback_data="fwd_limit"
             ),
         ],
         [
-            InlineKeyboardButton(f"🏷 حالت: {mode_txt}", callback_data="fwd_mode"),
+            styled_button(f"🏷 حالت: {mode_txt}", callback_data="fwd_mode"),
         ],
         [
-            InlineKeyboardButton(
+            styled_button(
                 f"🗄 ذخیره روی سرور: {'✅' if cache else '❌'}",
                 callback_data="fwd_cache",
+                style="success" if cache else None,
             ),
         ],
         [
-            InlineKeyboardButton(
+            styled_button(
                 f"⚡ سرعت: {_speed_label(speed)} ({_speed_rate(speed)})",
                 callback_data="fwd_speed",
             ),
         ],
         [
-            InlineKeyboardButton(
+            styled_button(
                 f"🖼 کش مدیا (فضای دیسک): {'✅' if cache_media else '❌'}",
                 callback_data="fwd_cachemedia",
+                style="success" if cache_media else None,
             ),
         ],
         [
-            InlineKeyboardButton(
+            styled_button(
                 f"📎 فقط مدیا: {'بله' if media_only else 'خیر'}",
                 callback_data="fwd_media",
+                style="success" if media_only else None,
             )
         ],
         [
-            InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="fwd_show_dst"),
+            styled_button("🔙 بازگشت به لیست", callback_data="fwd_show_dst"),
         ],
     ]
     return InlineKeyboardMarkup(rows)
@@ -593,7 +613,7 @@ def _speed_rate(speed: str) -> str:
 
 def fwd_running_kb(job) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⏹ توقف (قابل ادامه)", callback_data=f"fwd_stop_{job.id}")],
+        [styled_button("⏹ توقف (قابل ادامه)", callback_data=f"fwd_stop_{job.id}", style="danger")],
     ])
 
 
@@ -601,40 +621,40 @@ def fwd_done_kb(paused: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if paused:
         rows.append([
-            InlineKeyboardButton("▶️ ادامه فوروارد", callback_data="fwd_resume"),
+            styled_button("▶️ ادامه فوروارد", callback_data="fwd_resume", style="success"),
         ])
         rows.append([
-            InlineKeyboardButton("🗑 حذف کامل", callback_data="fwd_delete"),
+            styled_button("🗑 حذف کامل", callback_data="fwd_delete", style="danger"),
         ])
     rows.append([
-        InlineKeyboardButton("📥 فوروارد جدید", callback_data="fwd_start"),
-        InlineKeyboardButton("🔙 منوی اصلی", callback_data="back_main"),
+        styled_button("📥 فوروارد جدید", callback_data="fwd_start", style="primary"),
+        styled_button("🔙 منوی اصلی", callback_data="back_main"),
     ])
     return InlineKeyboardMarkup(rows)
 
 
 def fwd_delete_confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ بله، برای همیشه حذف کن", callback_data="fwd_delete_confirm")],
-        [InlineKeyboardButton("❌ انصراف", callback_data="fwd_delete_cancel")],
+        [styled_button("✅ بله، برای همیشه حذف کن", callback_data="fwd_delete_confirm", style="danger")],
+        [styled_button("❌ انصراف", callback_data="fwd_delete_cancel")],
     ])
 
 
 def fwd_blocked_kb() -> InlineKeyboardMarkup:
     """فوروارد گیرکرده: ادامه یا آزادسازی"""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("▶️ ادامه‌ی همان فوروارد", callback_data="fwd_resume")],
-        [InlineKeyboardButton("🔓 بستن آن و شروع فوروارد جدید",
-                              callback_data="fwd_unlock")],
-        [InlineKeyboardButton("🗑 حذف کامل", callback_data="fwd_delete")],
-        [InlineKeyboardButton("🔙 منوی اصلی", callback_data="back_main")],
+        [styled_button("▶️ ادامه‌ی همان فوروارد", callback_data="fwd_resume", style="success")],
+        [styled_button("🔓 بستن آن و شروع فوروارد جدید",
+                       callback_data="fwd_unlock", style="primary")],
+        [styled_button("🗑 حذف کامل", callback_data="fwd_delete", style="danger")],
+        [styled_button("🔙 منوی اصلی", callback_data="back_main")],
     ])
 
 
 def mon_confirm_delete_kb(source_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ حذف", callback_data=f"mon_confirm_del_{source_id}"),
-            InlineKeyboardButton("❌ انصراف", callback_data="storage_monitor_menu"),
+            styled_button("✅ حذف", callback_data=f"mon_confirm_del_{source_id}", style="danger"),
+            styled_button("❌ انصراف", callback_data="storage_monitor_menu"),
         ]
     ])

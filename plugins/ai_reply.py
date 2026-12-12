@@ -1081,11 +1081,12 @@ class AiReplyPlugin(BasePlugin):
     def _draft_keyboard(self, draft_id: str) -> dict:
         """کیبورد دکمه‌ای برای پیش‌نویس (با telegram.InlineKeyboardMarkup)"""
         try:
-            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+            from telegram import InlineKeyboardMarkup
+            from bot.ui_theme import styled_button
             kb = InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ ارسال", callback_data=f"ai_send:{draft_id}"),
-                InlineKeyboardButton("✏️ ویرایش", callback_data=f"ai_edit:{draft_id}"),
-                InlineKeyboardButton("🗑 رد", callback_data=f"ai_drop:{draft_id}"),
+                styled_button("✅ ارسال", callback_data=f"ai_send:{draft_id}", style="success"),
+                styled_button("✏️ ویرایش", callback_data=f"ai_edit:{draft_id}"),
+                styled_button("🗑 رد", callback_data=f"ai_drop:{draft_id}", style="danger"),
             ]])
             return {"reply_markup": kb}
         except Exception:
