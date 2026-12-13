@@ -20,12 +20,17 @@ from bot.keyboards import (
 )
 from bot.subscription import is_admin, check_subscription
 from core.security import calc_plan_expiry
-from core import access
+from core import access, loyalty
 from database import db
 
 logger = logging.getLogger("bot.admin")
 
 PER_PAGE = 8
+
+
+def _clear_ae_input(context: ContextTypes.DEFAULT_TYPE | None) -> None:
+    if context and getattr(context, "user_data", None):
+        context.user_data.pop("ae_input", None)
 
 
 def _guard(update: Update) -> bool:
@@ -49,9 +54,13 @@ def _display_name(user: dict) -> str:
 async def _render_admin_menu(query) -> None:
     pending = await db.count_pending_requests()
     engine = await db.get_translation_engine()
+    try:
+        pending_upgrades = len(await loyalty.list_pending_upgrade_requests())
+    except Exception:
+        pending_upgrades = 0
     await query.edit_message_text(
         t("admin_panel", pending=pending),
-        reply_markup=admin_menu_kb(pending, engine),
+        reply_markup=admin_menu_kb(pending, engine, pending_upgrades=pending_upgrades),
         parse_mode="HTML",
     )
 
@@ -61,6 +70,7 @@ async def cb_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
     await query.answer()
     await _render_admin_menu(query)
 
@@ -70,6 +80,7 @@ async def cb_admin_toggle_trans_engine(update: Update, context: ContextTypes.DEF
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
     new_engine = await db.toggle_translation_engine()
     label = "AI" if new_engine == "ai" else "Library"
     await query.answer(f"🔄 موتور ترجمه: {label}", show_alert=True)
@@ -81,6 +92,7 @@ async def cb_admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
     await query.answer()
 
     stats = await db.count_users()
@@ -190,7 +202,14 @@ async def cb_admin_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user:
         await query.answer("❌ کاربر پیدا نشد", show_alert=True)
         return
+    prev_expiry = user.get("plan_expires_at")
     expires = await _grant_subscription(user, req["days"])
+
+    try:
+        from bot.admin_entitlements import on_subscription_granted
+        await on_subscription_granted(context.bot, user["id"], req["days"], prev_expiry)
+    except Exception as e:
+        logger.warning(f"on_subscription_granted on approve failed: {e}")
 
     await db.audit_log(
         user["id"], "subscription_approved",
@@ -338,6 +357,7 @@ async def cb_admin_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
     try:
         db_user_id = int((query.data or "").replace("admin_user_", "", 1))
     except ValueError:
@@ -366,19 +386,38 @@ async def render_admin_user(query, db_user_id: int):
 
     status = "🚫 مسدود" if user.get("is_banned") else access.status_label(session)
 
-    await query.edit_message_text(
-        t(
-            "admin_user_title",
-            name=html.escape((user.get("first_name") or "بدون نام")),
-            username=html.escape(
-                f" (@{user['username']})" if user.get("username") else ""
-            ),
-            tg_id=user["telegram_id"],
-            plan=user.get("plan") or "free",
-            expires=expires if has_sub else "—",
-            status=status,
-            features=enabled,
+    base_text = t(
+        "admin_user_title",
+        name=html.escape((user.get("first_name") or "بدون نام")),
+        username=html.escape(
+            f" (@{user['username']})" if user.get("username") else ""
         ),
+        tg_id=user["telegram_id"],
+        plan=user.get("plan") or "free",
+        expires=expires if has_sub else "—",
+        status=status,
+        features=enabled,
+    )
+    try:
+        tier_slug = user.get("tier_slug") or "starter"
+        tier_obj = await db.get_tier(tier_slug)
+        tier_title = html.escape(str((tier_obj or {}).get("title_fa") or tier_slug))
+        pts = int(user.get("loyalty_points") or 0)
+        toks = int(user.get("ai_tokens") or 0)
+        loyalty_line = f"🏅 سطح: <b>{tier_title}</b> · ⚡ امتیاز: <b>{pts:,}</b> · 🪙 توکن: <b>{toks:,}</b>"
+        if "\n\nبرای فعال‌سازی" in base_text:
+            base_text = base_text.replace(
+                "\n\nبرای فعال‌سازی",
+                f"\n{loyalty_line}\n\nبرای فعال‌سازی",
+                1,
+            )
+        else:
+            base_text += f"\n{loyalty_line}"
+    except Exception as e:
+        logger.debug(f"loyalty summary line skipped: {e}")
+
+    await query.edit_message_text(
+        base_text,
         reply_markup=admin_user_kb(
             user["telegram_id"],
             bool(user.get("is_banned")),
@@ -398,6 +437,7 @@ async def cb_admin_grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
 
     payload = query.data.replace("admsub_", "")
     tg_id_str, _, plan_key = payload.partition("_")
@@ -408,7 +448,13 @@ async def cb_admin_grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("❌ نامعتبر", show_alert=True)
         return
 
+    prev_expiry = user.get("plan_expires_at")
     expires = await _grant_subscription(user, plan["days"])
+    try:
+        from bot.admin_entitlements import on_subscription_granted
+        await on_subscription_granted(context.bot, user["id"], plan["days"], prev_expiry)
+    except Exception as e:
+        logger.warning(f"on_subscription_granted on grant failed: {e}")
     await db.audit_log(
         user["id"], "admin_grant_subscription",
         f"{plan_key} {plan['days']}d by {update.effective_user.id}",

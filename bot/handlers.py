@@ -86,6 +86,11 @@ from bot.admin import (
     cb_admin_toggle_trans_engine,
     handle_reject_reason,
 )
+from bot.admin_entitlements import (
+    cb_admin_entitlements,
+    handle_ae_text_input,
+    on_subscription_granted,
+)
 from core.security import (
     validate_phone,
     validate_2fa_password,
@@ -157,6 +162,8 @@ def extract_storage_feature(callback_data: str, suffix: str) -> str:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if getattr(context, "user_data", None):
+        context.user_data.pop("ae_input", None)
     user = await get_or_create_user(update)
     name = update.effective_user.first_name or "کاربر"
     session = await db.get_session(user["id"])
@@ -878,6 +885,11 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
             context.user_data.pop("awaiting_reject_req", None)
         return
 
+    # اولویت ۰.۵: ادمین در حال وارد کردن مقدار عددی پنل سطوح و دسترسی‌ها
+    if context.user_data.get("ae_input"):
+        if await handle_ae_text_input(update, context):
+            return
+
     # اولویت ۱: جستجوی چت برای فوروارد
     if context.user_data.get("awaiting_fwd_search"):
         await handle_fwd_search_input(update, context)
@@ -1100,6 +1112,8 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if getattr(context, "user_data", None):
+        context.user_data.pop("ae_input", None)
     if update.effective_user.id != ADMIN_TELEGRAM_ID:
         return
     args = context.args
@@ -1120,9 +1134,14 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("User not found")
         return
     # اگر اشتراک فعلی هنوز فعال است، روزها به آن اضافه می‌شود
-    expires = calc_plan_expiry(days, user.get("plan_expires_at"))
+    prev_expiry = user.get("plan_expires_at")
+    expires = calc_plan_expiry(days, prev_expiry)
     await db.update_user(target_id, plan="premium", plan_expires_at=expires)
     await db.audit_log(user["id"], "subscription_activated", f"days={days}")
+    try:
+        await on_subscription_granted(context.bot, user["id"], days, prev_expiry)
+    except Exception as e:
+        logger.warning(f"on_subscription_granted on /activate failed: {e}")
     state = await access.sync_user(user["id"])
     await update.message.reply_text(
         f"✅ اشتراک فعال شد\nکاربر: {target_id}\nروز: {days}\n"
@@ -1131,6 +1150,8 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if getattr(context, "user_data", None):
+        context.user_data.pop("ae_input", None)
     if update.effective_user.id != ADMIN_TELEGRAM_ID:
         return
     users = await db.get_all_users()
@@ -1478,6 +1499,15 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     کاربر مسدود هیچ هندلری را اجرا نمی‌کند (قبلاً مسدودی فقط یک فلگ در
     DB بود و کاربر همچنان منوها، خرید و فوروارد را داشت).
     """
+    # پاکسازی state ورودی عددی ae:* روی دستورهای اسلش یا callback های غیراز ae:
+    if context and getattr(context, "user_data", None) and context.user_data.get("ae_input"):
+        cb = update.callback_query
+        msg = update.message
+        if (cb and not (cb.data or "").startswith("ae:")) or (
+            msg and (msg.text or "").lstrip().startswith("/")
+        ):
+            context.user_data.pop("ae_input", None)
+
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):
         return
@@ -1685,6 +1715,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_ban, pattern=r"^admban_"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_access, pattern=r"^admai_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_entitlements, pattern=r"^ae:"))
 
     # ── 5. فوروارد محتوا ──
     app.add_handler(CallbackQueryHandler(cb_fwd_start, pattern="^fwd_start$"))

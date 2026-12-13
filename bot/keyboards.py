@@ -343,12 +343,22 @@ def admin_review_kb(req_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
-def admin_menu_kb(pending: int = 0, trans_engine: str = "library") -> InlineKeyboardMarkup:
+def admin_menu_kb(
+    pending: int = 0,
+    trans_engine: str = "library",
+    pending_upgrades: int = 0,
+) -> InlineKeyboardMarkup:
     pend_text = f"📥 درخواست‌های اشتراک ({pending})" if pending else "📥 درخواست‌های اشتراک"
+    upg_text = (
+        f"👑 سطوح و دسترسی‌ها ({pending_upgrades})"
+        if pending_upgrades
+        else "👑 سطوح و دسترسی‌ها"
+    )
     engine_label = "AI" if trans_engine == "ai" else "Library"
     return InlineKeyboardMarkup([
         [styled_button(pend_text, callback_data="admin_requests", style="primary")],
         [styled_button("👥 مدیریت مشتریان", callback_data="admin_users_0", style="primary")],
+        [styled_button(upg_text, callback_data="ae:home", style="primary")],
         [styled_button(
             f"🔄 موتور ترجمه: {engine_label}",
             callback_data="admin_toggle_trans_engine",
@@ -420,6 +430,13 @@ def admin_user_kb(
             f"✨ دسترسی پرامپت AI: {prompt_state}",
             callback_data=f"adm_ai_prompt:{ai_target}",
             style="success" if has_ai_prompt_access else None,
+        ),
+    ])
+    buttons.append([
+        styled_button(
+            "👑 سطح و قابلیت‌های کاربر",
+            callback_data=f"ae:u:{ai_target}",
+            style="primary",
         ),
     ])
     buttons.append([

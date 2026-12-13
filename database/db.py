@@ -419,6 +419,11 @@ async def get_user_by_db_id(user_id: int) -> dict | None:
         return row_to_dict(res.scalar_one_or_none())
 
 
+async def get_user_by_id(user_id: int) -> dict | None:
+    """دریافت اطلاعات کاربر با کلید اصلی دیتابیس (users.id)."""
+    return await get_user_by_db_id(user_id)
+
+
 async def count_users() -> dict:
     """آمار کلی برای پنل مدیریت"""
     now = utcnow()
