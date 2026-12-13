@@ -198,6 +198,8 @@ class UserInfoPlugin(BasePlugin):
         try:
             if not event.message or getattr(event.message, "action", None):
                 return
+            if not await self._is_entitled("user_info"):
+                return
             sender = None
             try:
                 sender = await event.get_sender()
@@ -261,6 +263,8 @@ class UserInfoPlugin(BasePlugin):
         """
         try:
             if not event.message or getattr(event.message, "action", None):
+                return
+            if not await self._is_entitled("user_info"):
                 return
 
             if getattr(event, "is_private", False):
@@ -346,6 +350,10 @@ class UserInfoPlugin(BasePlugin):
 
     async def _on_command(self, event):
         self._ensure_state()
+        if not getattr(event, "out", True):
+            return
+        if not await self._is_entitled("user_info"):
+            return
         raw = to_ascii((event.raw_text or "").strip())
         parts = raw.split(maxsplit=1)
         body = parts[1].strip() if len(parts) > 1 else ""

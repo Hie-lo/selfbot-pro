@@ -36,6 +36,8 @@ class TranslatePlugin(BasePlugin):
         async def translate_cmd(event):
             if not event.out:
                 return
+            if not await self._is_entitled("translate"):
+                return
 
             text = (event.pattern_match.group(1) or "").strip()
             if not text and event.is_reply:

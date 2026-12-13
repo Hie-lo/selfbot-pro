@@ -508,6 +508,8 @@ class HeartPlugin(BasePlugin):
         async def heart_cmd(event):
             if not event.out:
                 return
+            if not await self._is_entitled("heart_animation"):
+                return
             # پشتیبانی از .قلب / .قلب2 / .قلب 2 / .قلب 3 ...
             text = to_ascii((event.raw_text or "").strip())
             # text مثل ".قلب" یا ".قلب 2" یا ".قلب2"
@@ -551,6 +553,8 @@ class HeartPlugin(BasePlugin):
         async def build_cmd(event):
             # .قلب بساز / .قلب بساز 2 / .قلب بساز 3 / .قلب بساز ‹رنگ›
             if not event.out:
+                return
+            if not await self._is_entitled("heart_animation"):
                 return
             text = to_ascii((event.raw_text or "").strip())
             arg = text.split("بساز", 1)[1] if "بساز" in text else ""

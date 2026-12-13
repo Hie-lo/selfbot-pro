@@ -158,6 +158,9 @@ async def main():
     dbmod.remember_user = remember
     dbmod.get_storage_target = storage_target
 
+    from core import entitlements
+    entitlements.is_feature_allowed = lambda uid, feat: asyncio.sleep(0, result=(feat == "anti_delete"))
+
     bot = FakeBot()
     runtime.bot = bot
     sb = FakeSBClient()

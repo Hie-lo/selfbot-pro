@@ -9,6 +9,8 @@ import logging
 import time
 from collections import OrderedDict
 
+from core import entitlements
+
 
 class LRUMessageCache(OrderedDict):
     """
@@ -236,3 +238,12 @@ class BasePlugin:
         """ثبت هندلر با نگهداری رفرنس برای حذف بعدی"""
         self.client.add_event_handler(callback, event)
         self._handlers.append((callback, event))
+
+    async def _is_entitled(self, feature_key: str | None = None) -> bool:
+        """بررسی fail-closed دسترسی مالک سلف‌بات به قابلیت (بدون نشت خطا)."""
+        key = feature_key or self.name
+        try:
+            return bool(await entitlements.is_feature_allowed(self.user_id, key))
+        except Exception as e:
+            self.logger.debug(f"entitlement check failed ({key}): {e}")
+            return False

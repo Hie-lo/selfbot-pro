@@ -29,6 +29,8 @@ class BannerPlugin(BasePlugin):
         async def set_banner(event):
             if not event.out:
                 return
+            if not await self._is_entitled("banner"):
+                return
             interval = int(event.pattern_match.group(1))
             if interval < 10:
                 await event.delete()
@@ -68,6 +70,8 @@ class BannerPlugin(BasePlugin):
         async def list_banners(event):
             if not event.out:
                 return
+            if not await self._is_entitled("banner"):
+                return
             banners = await db.get_banners_for_chat(self.user_id, event.chat_id)
             if not banners:
                 await event.delete()
@@ -86,6 +90,8 @@ class BannerPlugin(BasePlugin):
 
         async def clear_banners(event):
             if not event.out:
+                return
+            if not await self._is_entitled("banner"):
                 return
             chat_id = event.chat_id
             to_cancel = [k for k in self._tasks if k.startswith(f"{chat_id}_")]
@@ -124,6 +130,8 @@ class BannerPlugin(BasePlugin):
         try:
             while True:
                 await asyncio.sleep(interval)
+                if not await self._is_entitled("banner"):
+                    continue
                 try:
                     msg = await self.client.get_messages(chat_id, ids=msg_id)
                     if not msg:

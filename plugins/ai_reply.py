@@ -482,8 +482,7 @@ class AiReplyPlugin(BasePlugin):
             return
         if not event.sender_id or event.sender_id == self._my_id:
             return
-        user = await db.get_user_by_db_id(self.user_id)
-        if not user or not user.get("has_ai_access"):
+        if not await self._is_entitled("ai_reply"):
             return
 
         chat_id = event.chat_id
@@ -655,6 +654,8 @@ class AiReplyPlugin(BasePlugin):
                 return
             # دستورها (.) نه «فعالیت من در چت» هستند و نه به حافظه می‌روند
             if text.startswith("."):
+                return
+            if not await self._is_entitled("ai_reply"):
                 return
             chat_id = event.chat_id
             self._last_activity[chat_id] = time.time()
@@ -1101,6 +1102,10 @@ class AiReplyPlugin(BasePlugin):
 
     async def _on_command(self, event):
         try:
+            if not getattr(event, "out", True):
+                return
+            if not await self._is_entitled("ai_reply"):
+                return
             await self._load_config()      # هم‌گام‌سازی با تغییرات پنل پیوی ربات
             self._cmd_notice_sent = False
             await self._handle_command(event)
@@ -1200,12 +1205,8 @@ class AiReplyPlugin(BasePlugin):
         elif sub in ("کلید", "provider", "سرویس"):
             await self._cmd_providers(event)
         else:
-            try:
-                user = await db.get_user_by_db_id(self.user_id)
-                if user and user.get("has_ai_prompt_access"):
-                    return
-            except Exception:
-                pass
+            if await self._is_entitled("ai_prompt"):
+                return
             await self._reply_notify(
                 "❓ زیرفرمان‌ها: روشن، خاموش، وضعیت، چرا، شخص، نام، خودکار، دستی، "
                 "مود، سطح، ایموجی، سکوت، سقف، مکث، منطقه، همه، سرچ، حافظه، "
@@ -1730,6 +1731,8 @@ class AiReplyPlugin(BasePlugin):
         while True:
             try:
                 await asyncio.sleep(600)
+                if not await self._is_entitled("ai_reply"):
+                    continue
                 chats = await db.list_ai_chats(self.user_id)
                 for c in chats:
                     if c["msgs"] > int(self._cfg.get("raw_limit", 120)):

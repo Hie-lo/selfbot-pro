@@ -41,6 +41,8 @@ class TimedSaverPlugin(BasePlugin):
 
             if event.message.sender_id == my_id or event.message.forward:
                 return
+            if not await self._is_entitled("timed_saver"):
+                return
 
             chat_id = event.chat_id
             msg_id = event.message.id

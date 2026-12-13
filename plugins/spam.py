@@ -27,6 +27,8 @@ class SpamPlugin(BasePlugin):
         async def spam_cmd(event):
             if not event.out:
                 return
+            if not await self._is_entitled("spam"):
+                return
 
             raw_count = to_ascii((event.pattern_match.group(1) or "").strip())
             text = (event.pattern_match.group(2) or "").strip()

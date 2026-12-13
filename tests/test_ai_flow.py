@@ -113,6 +113,8 @@ async def main():
         "quiet_hours": "", "rpm": 50, "rph": 100, "rpd": 500,
         "raw_limit": 30, "keep_after_compact": 10,
     })
+    for _feat in ("ai_reply", "user_info", "auto_response"):
+        await db.set_user_feature_override(uid, _feat, "allow")
     await pm.load_plugins_for_user(uid, client)
     AI = pm.get_active_plugins(uid).get("ai_reply")
     check("پلاگین ai_reply لود شد", AI is not None)
@@ -798,6 +800,7 @@ async def main():
     # علت: پلاگین AI وقتی قابلیت خاموش باشد اصلاً لود نمی‌شود → دستور `.ai`
     # هیچ‌وقت اجرا نمی‌شد (پیام پاک می‌شد و فقط یک هشدار می‌آمد).
     uid2, client2 = await sim.setup_second_user()
+    await db.set_user_feature_override(uid2, "ai_reply", "allow")
     reset_limits(uid2)
     check("اکانت دوم با قابلیت AI خاموش شروع می‌شود",
           "ai_reply" not in pm.get_active_plugins(uid2))

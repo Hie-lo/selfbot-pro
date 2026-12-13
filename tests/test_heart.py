@@ -112,6 +112,10 @@ async def main():
     check("ارقام عربی هم تبدیل می‌شوند", to_ascii("٣٤٥") == "345")
 
     H.SEEN_TIMEOUT = 0.4   # پیش‌فرض واقعی ۱۲ ساعت است؛ در تست کوتاه می‌کنیم
+    from core import entitlements
+    async def _allow(_uid, feat):
+        return feat == "heart_animation"
+    entitlements.is_feature_allowed = _allow
     client = FakeClient()
     plugin = H.HeartPlugin(client, user_id=1)
     await plugin.start()

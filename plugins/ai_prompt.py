@@ -15,8 +15,7 @@ from PIL import Image, ImageOps
 from telethon import events
 from telethon.tl import types
 
-from config import ADMIN_TELEGRAM_ID
-from core import ai_providers
+from core import ai_providers, entitlements, loyalty
 from core.ai_providers import MediaNotSupportedByAIError
 from database import db
 from plugins.base import BasePlugin
@@ -38,9 +37,14 @@ _AI_REPLY_SUBCOMMANDS = {
     "مود", "mode", "سطح", "level", "ایموجی", "اموجی", "emoji",
     "نام", "اسم", "name", "چرا", "why", "سکوت", "ساعات", "quiet",
     "سقف", "limit", "limits", "مکث", "فاصله", "idle",
-    "منطقه", "تایم‌زون", "timezone", "همه", "allprivate",
+    "منطقه", "تایم‌زون", "timezone", "همه", "همه‌ی", "allprivate",
     "سرچ", "search", "حافظه", "memory", "سبک‌سازی", "سبک", "compact",
     "فراموش", "فراموشی", "forget", "کلید", "provider", "سرویس",
+}
+
+_SUPPORTED_MEDIA_COST_TYPES: dict[str, str] = {
+    "عکس": "image",
+    "ویس": "voice",
 }
 
 _SYSTEM_PROMPT = (
@@ -179,15 +183,13 @@ class AIPromptPlugin(BasePlugin):
     description = "پرامپت مستقیم هوش مصنوعی"
     always_on = True
 
-    async def _is_authorized(self) -> bool:
+    async def _refund_charged(self, charged_cost: int) -> None:
+        if charged_cost <= 0:
+            return
         try:
-            user = await db.get_user_by_db_id(self.user_id)
-        except Exception:
-            return False
-        if not user:
-            return False
-        is_adm = bool(ADMIN_TELEGRAM_ID and user.get("telegram_id") == ADMIN_TELEGRAM_ID)
-        return is_adm or bool(user.get("has_ai_prompt_access"))
+            await asyncio.shield(loyalty.refund_prompt_tokens(self.user_id, charged_cost))
+        except Exception as ref_err:
+            self.logger.error(f"Token refund failed user={self.user_id} cost={charged_cost}: {ref_err}")
 
     async def _load_ai_cfg(self) -> dict | None:
         try:
@@ -307,16 +309,21 @@ class AIPromptPlugin(BasePlugin):
             if is_ai_prefix and first_word in _AI_REPLY_SUBCOMMANDS:
                 return
 
-            if not await self._is_authorized():
+            # (a) بررسی دسترسی پرامپت — خروج بی‌صدا در صورت عدم دسترسی
+            if not await self._is_entitled("ai_prompt"):
                 return
 
             if is_ai_prefix and not ai_prompt_text and not getattr(event, "is_reply", False):
                 try:
-                    if await db.is_feature_enabled(self.user_id, "ai_reply"):
+                    if (
+                        await entitlements.is_feature_allowed(self.user_id, "ai_reply")
+                        and await db.is_feature_enabled(self.user_id, "ai_reply")
+                    ):
                         return
                 except Exception:
                     pass
 
+            # (b) اعتبارسنجی ورودی، نوع/حجم مدیا، هم‌زمانی و سرویس AI پیش از کسر توکن
             reply = None
             if getattr(event, "is_reply", False):
                 try:
@@ -341,66 +348,116 @@ class AIPromptPlugin(BasePlugin):
                 await self._safe_edit(event, "⏳ یک درخواست AI دیگر در حال پردازش است؛ لحظه‌ای صبر کن.")
                 return
 
-            # چک سریع سایز و مدیا پیش از ویرایش/دانلود
-            if media_kind and reply is not None:
-                reported = int(getattr(getattr(reply, "file", None), "size", 0) or 0)
-                if reported > size_limit:
-                    await self._safe_edit(event, "❌ حجم فایل بیش از حد مجاز برای پردازش است.")
+            if media_kind is not None:
+                if media_kind not in _SUPPORTED_MEDIA_COST_TYPES:
+                    await self._safe_edit(
+                        event,
+                        f"❌ مدل هوش مصنوعی فعلی از پردازش {media_kind} پشتیبانی نمی‌کند.",
+                    )
                     return
+                if reply is not None:
+                    reported = int(getattr(getattr(reply, "file", None), "size", 0) or 0)
+                    if reported > size_limit:
+                        await self._safe_edit(event, "❌ حجم فایل بیش از حد مجاز برای پردازش است.")
+                        return
 
-            _INFLIGHT.add(self.user_id)
-            try:
-                await self._safe_edit(event, "⏳ در حال پردازش...")
+            ai_cfg = await self._load_ai_cfg()
+            providers = ai_providers.load_providers(ai_cfg)
+            if not providers:
+                await self._safe_edit(event, "❌ هیچ سرویس هوش مصنوعی تنظیم نشده است.")
+                return
 
-                ai_cfg = await self._load_ai_cfg()
-                providers = ai_providers.load_providers(ai_cfg)
-                if not providers:
-                    await self._safe_edit(event, "❌ هیچ سرویس هوش مصنوعی تنظیم نشده است.")
-                    return
+            # (c) دسته‌بندی دقیق هزینه‌ی مدیا
+            cost_media_type = _SUPPORTED_MEDIA_COST_TYPES.get(media_kind, "text")
+            cost = await loyalty.get_prompt_token_cost(cost_media_type)
 
-                content = await self._build_user_content(ai_prompt_text, reply, media_kind, size_limit)
-                messages = [
-                    {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": content},
-                ]
-
-                answer, _ = await asyncio.wait_for(
-                    ai_providers.chat(
-                        messages,
-                        providers=providers,
-                        config=ai_cfg,
-                        max_tokens=1000,
-                        attempts=1,
-                    ),
-                    timeout=AI_PROMPT_TIMEOUT,
-                )
-
-                if not answer or not answer.strip():
-                    await self._safe_edit(event, "❌ پاسخی از سرویس هوش مصنوعی دریافت نشد.")
-                    return
-
-                chunks = format_prompt_chunks(visible_prompt_text, answer)
-                await self._safe_edit(event, chunks[0], parse_mode="html")
-                for extra_chunk in chunks[1:]:
-                    await self.client.send_message(event.chat_id, extra_chunk, parse_mode="html")
-
-            except ValueError as ve:
-                if str(ve) == "SIZE_EXCEEDED":
-                    await self._safe_edit(event, "❌ حجم فایل بیش از حد مجاز برای پردازش است.")
-                else:
-                    await self._safe_edit(event, "❌ خطا در پردازش ورودی.")
-            except MediaNotSupportedByAIError as me:
+            # (d) معافیت ادمین و کسر اتمیک توکن پیش از دانلود مدیا
+            detail = await entitlements.get_feature_resolution_detail(self.user_id, "ai_prompt")
+            is_admin = detail.get("source") == "admin"
+            ok, remaining = await loyalty.consume_prompt_tokens(
+                self.user_id, cost, is_admin=is_admin
+            )
+            charged_cost = 0 if (is_admin or cost == 0 or not ok) else cost
+            if not ok:
+                media_label = media_kind or "متن"
                 await self._safe_edit(
                     event,
-                    f"❌ مدل هوش مصنوعی فعلی از پردازش {me.media_type} پشتیبانی نمی‌کند.",
+                    f"❌ توکن کافی برای این درخواست ندارید.\n"
+                    f"🪙 هزینه ({media_label}): {cost} توکن | موجودی شما: {remaining} توکن",
                 )
-            except asyncio.TimeoutError:
-                await self._safe_edit(event, "❌ زمان پاسخ‌گویی هوش مصنوعی به پایان رسید.")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                self.logger.warning(f"ai_prompt error: {type(e).__name__}: {e}")
-                await self._safe_edit(event, "❌ خطا در پردازش درخواست هوش مصنوعی.")
+                return
+
+            # (e) دانلود مدیا + فراخوانی AI + بازپرداخت امن در صورت خطا یا لغو
+            _INFLIGHT.add(self.user_id)
+            ai_succeeded = False
+            try:
+                try:
+                    await self._safe_edit(event, "⏳ در حال پردازش...")
+
+                    content = await self._build_user_content(ai_prompt_text, reply, media_kind, size_limit)
+                    messages = [
+                        {"role": "system", "content": _SYSTEM_PROMPT},
+                        {"role": "user", "content": content},
+                    ]
+
+                    answer, _ = await asyncio.wait_for(
+                        ai_providers.chat(
+                            messages,
+                            providers=providers,
+                            config=ai_cfg,
+                            max_tokens=1000,
+                            attempts=1,
+                        ),
+                        timeout=AI_PROMPT_TIMEOUT,
+                    )
+
+                    if not answer or not answer.strip():
+                        await self._refund_charged(charged_cost)
+                        charged_cost = 0
+                        await self._safe_edit(event, "❌ پاسخی از سرویس هوش مصنوعی دریافت نشد.")
+                        return
+
+                    ai_succeeded = True
+                    chunks = format_prompt_chunks(visible_prompt_text, answer)
+                    try:
+                        await self._safe_edit(event, chunks[0], parse_mode="html")
+                        for extra_chunk in chunks[1:]:
+                            await self.client.send_message(event.chat_id, extra_chunk, parse_mode="html")
+                    except Exception as send_err:
+                        self.logger.warning(f"ai_prompt deliver failed after AI success: {send_err}")
+
+                except asyncio.CancelledError:
+                    if not ai_succeeded and charged_cost > 0:
+                        await self._refund_charged(charged_cost)
+                        charged_cost = 0
+                    raise
+                except ValueError as ve:
+                    if not ai_succeeded and charged_cost > 0:
+                        await self._refund_charged(charged_cost)
+                        charged_cost = 0
+                    if str(ve) == "SIZE_EXCEEDED":
+                        await self._safe_edit(event, "❌ حجم فایل بیش از حد مجاز برای پردازش است.")
+                    else:
+                        await self._safe_edit(event, "❌ خطا در پردازش ورودی.")
+                except MediaNotSupportedByAIError as me:
+                    if not ai_succeeded and charged_cost > 0:
+                        await self._refund_charged(charged_cost)
+                        charged_cost = 0
+                    await self._safe_edit(
+                        event,
+                        f"❌ مدل هوش مصنوعی فعلی از پردازش {me.media_type} پشتیبانی نمی‌کند.",
+                    )
+                except asyncio.TimeoutError:
+                    if not ai_succeeded and charged_cost > 0:
+                        await self._refund_charged(charged_cost)
+                        charged_cost = 0
+                    await self._safe_edit(event, "❌ زمان پاسخ‌گویی هوش مصنوعی به پایان رسید.")
+                except Exception as e:
+                    if not ai_succeeded and charged_cost > 0:
+                        await self._refund_charged(charged_cost)
+                        charged_cost = 0
+                    self.logger.warning(f"ai_prompt error: {type(e).__name__}: {e}")
+                    await self._safe_edit(event, "❌ خطا در پردازش درخواست هوش مصنوعی.")
             finally:
                 _INFLIGHT.discard(self.user_id)
 

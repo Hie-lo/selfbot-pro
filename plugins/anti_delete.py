@@ -118,6 +118,8 @@ class AntiDeletePlugin(BasePlugin):
             # فقط PV کش کن
             if not event.is_private or not event.message:
                 return
+            if not await self._is_entitled("anti_delete"):
+                return
 
             chat_id = event.chat_id
             msg = event.message
@@ -179,6 +181,8 @@ class AntiDeletePlugin(BasePlugin):
         self._add_handler(cache_message, events.NewMessage)
 
         async def on_delete(event):
+            if not await self._is_entitled("anti_delete"):
+                return
             self.logger.info(
                 f"Delete event: chat={event.chat_id}, ids={event.deleted_ids}, "
                 f"is_private={event.is_private}"

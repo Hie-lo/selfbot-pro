@@ -52,6 +52,8 @@ class AntiEditPlugin(BasePlugin):
         async def cache_original(event):
             if not event.is_private:
                 return
+            if not await self._is_entitled("anti_edit"):
+                return
 
             msg = event.message or await event.get_message()
             if not msg or not msg.text:
@@ -77,12 +79,13 @@ class AntiEditPlugin(BasePlugin):
         self._add_handler(cache_original, events.NewMessage)
 
         async def on_edit(event):
+            if not event.is_private:
+                return
+            if not await self._is_entitled("anti_edit"):
+                return
             msg = event.message or await event.get_message()
             if not msg:
                 self.logger.debug("Failed to fetch edited message object")
-                return
-
-            if not event.is_private:
                 return
 
             msg_id = msg.id

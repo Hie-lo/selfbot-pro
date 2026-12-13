@@ -41,6 +41,8 @@ class EmojiIdPlugin(BasePlugin):
                 return
             if not await self._is_admin():
                 return
+            if not await self._is_entitled("emoji_id"):
+                return
 
             items = extract_custom_emojis(getattr(event, "message", None))
             if not items and getattr(event, "is_reply", False):

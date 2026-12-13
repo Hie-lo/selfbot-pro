@@ -106,6 +106,9 @@ async def main():
     assert dclient.sent[2].deleted is False    # val=6 -> matched target, kept
 
     # 2) اسپم: تست ارسال واقعی، حذف دستور، سقف ۱۰۰ و ارقام فارسی + FloodWait
+    from core import entitlements
+    orig_ent = entitlements.is_feature_allowed
+    entitlements.is_feature_allowed = lambda uid, feat: asyncio.sleep(0, result=True)
     orig_interval = spam_mod.SEND_INTERVAL_SECONDS
     spam_mod.SEND_INTERVAL_SECONDS = 0
     try:

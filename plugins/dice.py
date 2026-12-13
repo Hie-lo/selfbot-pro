@@ -79,6 +79,8 @@ class DicePlugin(BasePlugin):
         async def dice_normal(event):
             if not event.out:
                 return
+            if not await self._is_entitled("dice"):
+                return
             num_str = persian_to_english(event.pattern_match.group(1).strip())
             try:
                 target = int(num_str)
@@ -97,6 +99,8 @@ class DicePlugin(BasePlugin):
 
         async def dice_emoji(event):
             if not event.out:
+                return
+            if not await self._is_entitled("dice"):
                 return
             emoji = event.pattern_match.group(1)
             num_str = persian_to_english(event.pattern_match.group(2).strip())

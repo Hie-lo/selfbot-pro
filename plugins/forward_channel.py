@@ -44,6 +44,8 @@ class ForwardChannelPlugin(BasePlugin):
         async def forward_cmd(event):
             if not event.out:
                 return
+            if not await self._is_entitled("forward_channel"):
+                return
 
             attributed = bool(event.pattern_match.group(1))
             source_url = event.pattern_match.group(2).strip()
@@ -212,6 +214,10 @@ class ForwardChannelPlugin(BasePlugin):
 
         async def close_stuck_cmd(event):
             """🔓 بستن فوروارد گیرکرده (رفع پیام «شما فوروارد فعال دارید»)"""
+            if not getattr(event, "out", True):
+                return
+            if not await self._is_entitled("forward_channel"):
+                return
             try:
                 closed = await db.release_unfinished_jobs(
                     self.user_id, note="کاربر با «.فوروارد بستن» آزاد کرد"
@@ -256,6 +262,10 @@ class ForwardChannelPlugin(BasePlugin):
 
         async def delete_cmd(event):
             """🗑 حذف کامل فوروارد — برای همیشه"""
+            if not getattr(event, "out", True):
+                return
+            if not await self._is_entitled("forward_channel"):
+                return
             # اول هر جابِ فعال را متوقف کن
             try:
                 from core import forwarder as fw, cache_forward as cf

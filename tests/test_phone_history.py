@@ -346,6 +346,8 @@ def make_plugin(client, db=None):
 # ═══════════ تست‌ها ═══════════
 
 async def main():
+    from core import entitlements
+    entitlements.is_feature_allowed = lambda uid, feat: asyncio.sleep(0, result=(feat == "user_info"))
     db = FakeDB()
 
     print("=" * 68)

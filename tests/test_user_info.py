@@ -578,6 +578,8 @@ async def handler_registration():
 
 
 async def main():
+    from core import entitlements
+    entitlements.is_feature_allowed = lambda uid, feat: asyncio.sleep(0, result=(feat == "user_info"))
     print("=" * 68)
     print("تست کاربر با آیدی عددی — تضمین «هیچ پیام ناخواسته‌ای نمی‌رود»")
     print("=" * 68)

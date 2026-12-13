@@ -29,6 +29,8 @@ class ChannelMonitorPlugin(BasePlugin):
         async def cmd_handler(event):
             if not event.out:
                 return
+            if not await self._is_entitled("channel_monitor"):
+                return
             text = event.message.text.strip()
 
             if text == ".لیست مانیتور":
@@ -64,6 +66,8 @@ class ChannelMonitorPlugin(BasePlugin):
 
             source_id = _extract_source_id(event)
             if source_id is None or source_id not in self._routes:
+                return
+            if not await self._is_entitled("channel_monitor"):
                 return
 
             route = self._routes[source_id]
@@ -106,6 +110,8 @@ class ChannelMonitorPlugin(BasePlugin):
 
             source_id = _extract_source_id(event)
             if source_id is None or source_id not in self._routes:
+                return
+            if not await self._is_entitled("channel_monitor"):
                 return
 
             route = self._routes[source_id]
