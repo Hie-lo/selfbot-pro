@@ -55,9 +55,7 @@ def make_channel(cid, title, username=None, megagroup=False):
                       fake=False, gigagroup=None, noforwards=None, join_to_send=None,
                       join_request=None, forum=None, stories_hidden=None,
                       stories_hidden_min=None, stories_unavailable=None,
-                      signature_profiles=None, autotranslation=None,
-                      broadcast_messages_allowed=None, monoforum=None,
-                      forum_tabs=None, access_hash=cid * 3, username=username,
+                      access_hash=cid * 3, username=username,
                       restriction_reason=None, admin_rights=None,
                       banned_rights=None, default_banned_rights=None,
                       participants_count=100)

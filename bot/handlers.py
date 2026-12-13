@@ -105,6 +105,12 @@ from core.security import (
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
 from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import cb_user_profile
+from bot.onboarding import (
+    cb_onboarding,
+    register_main_menu_renderer,
+    render_onboarding_step,
+    should_auto_onboard,
+)
 from core.crypto import encrypt, decrypt
 from core import client_manager, access, entitlements
 
@@ -193,19 +199,43 @@ def extract_storage_feature(callback_data: str, suffix: str) -> str:
 # ═══════════════════════════════════
 
 
+async def render_main_menu_for_user(tg_user, user: dict):
+    """رندر مشترک متن و کیبورد منوی اصلی برای /start، back_main و پایان تور شروع."""
+    tg_id = getattr(tg_user, "id", None) or int(user["telegram_id"])
+    name = (getattr(tg_user, "first_name", None) or user.get("first_name") or "کاربر")
+    session = await db.get_session(int(user["id"]))
+    markup = await main_kb_for_user(
+        tg_id, session is not None, db_user_id=int(user["id"])
+    )
+    return t("welcome", name=name), markup
+
+
+register_main_menu_renderer(render_main_menu_for_user)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
     user = await get_or_create_user(update)
-    name = update.effective_user.first_name or "کاربر"
-    session = await db.get_session(user["id"])
-    await update.message.reply_text(
-        t("welcome", name=name),
-        reply_markup=await main_kb_for_user(
-            update.effective_user.id, session is not None, db_user_id=user["id"]
-        ),
+    args = getattr(context, "args", None)
+    show_ob, mark_seen = await should_auto_onboard(
+        user, update.effective_user.id, args=args
     )
+    if show_ob:
+        text, markup = await render_onboarding_step(update.effective_user, user, 0)
+        await update.message.reply_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        return
+    if mark_seen:
+        await db.set_user_onboarding_seen(int(user["id"]), True)
+
+    text, markup = await render_main_menu_for_user(update.effective_user, user)
+    await update.message.reply_text(text, reply_markup=markup)
 
 
 # ═══════════════════════════════════
@@ -217,14 +247,8 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     user = await get_or_create_user(update)
-    session = await db.get_session(user["id"])
-    name = update.effective_user.first_name or "کاربر"
-    await query.edit_message_text(
-        t("welcome", name=name),
-        reply_markup=await main_kb_for_user(
-            update.effective_user.id, session is not None, db_user_id=user["id"]
-        ),
-    )
+    text, markup = await render_main_menu_for_user(update.effective_user, user)
+    await query.edit_message_text(text, reply_markup=markup)
 
 
 async def cb_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1882,6 +1906,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_mon_confirm_del, pattern=r"^mon_confirm_del_"))
 
     # سایر
+    app.add_handler(CallbackQueryHandler(cb_onboarding, pattern=r"^ob:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
     app.add_handler(CallbackQueryHandler(cb_status, pattern="^status$"))

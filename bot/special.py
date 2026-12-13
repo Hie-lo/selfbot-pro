@@ -429,8 +429,8 @@ async def route_special_callbacks(update: Update,
             "<i>مدیریت مسیرها: در هر چت </i><code>.لیست مانیتور</code>"
             "<i> یا </i><code>.مانیتور حذف</code>",
             kb=InlineKeyboardMarkup([
-                [InlineKeyboardButton("👂 لیسن چت دیگر", callback_data="sp:own")],
-                [InlineKeyboardButton("🔙 بازگشت", callback_data="sp:menu")],
+                [styled_button("👂 لیسن چت دیگر", callback_data="sp:own")],
+                [styled_button("🔙 بازگشت", callback_data="sp:menu")],
             ]))
         return
 

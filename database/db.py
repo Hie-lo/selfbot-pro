@@ -319,6 +319,14 @@ async def _session():
 # ═══════ Users ═══════
 
 
+def _user_to_dict(obj) -> dict | None:
+    d = row_to_dict(obj)
+    if d is None:
+        return None
+    d["has_seen_onboarding"] = bool(d.get("has_seen_onboarding", False))
+    return d
+
+
 async def create_user(
     telegram_id: int, first_name: str = "", username: str = ""
 ) -> dict:
@@ -347,13 +355,13 @@ async def create_user(
             .returning(User)
         )
         res = await s.execute(stmt)
-        return row_to_dict(res.scalar_one())
+        return _user_to_dict(res.scalar_one())
 
 
 async def get_user(telegram_id: int) -> dict | None:
     async with _session() as s:
         res = await s.execute(select(User).where(User.telegram_id == telegram_id))
-        return row_to_dict(res.scalar_one_or_none())
+        return _user_to_dict(res.scalar_one_or_none())
 
 
 _USER_COLUMNS = {
@@ -417,12 +425,33 @@ async def get_all_users(limit: int = 500) -> list[dict]:
 async def get_user_by_db_id(user_id: int) -> dict | None:
     async with _session() as s:
         res = await s.execute(select(User).where(User.id == user_id))
-        return row_to_dict(res.scalar_one_or_none())
+        return _user_to_dict(res.scalar_one_or_none())
 
 
 async def get_user_by_id(user_id: int) -> dict | None:
     """دریافت اطلاعات کاربر با کلید اصلی دیتابیس (users.id)."""
     return await get_user_by_db_id(user_id)
+
+
+async def set_user_onboarding_seen(user_id: int, seen: bool = True) -> None:
+    """به‌روزرسانی وضعیت مشاهده راهنمای شروع با کلید اصلی users.id."""
+    async with _session() as s:
+        await s.execute(
+            update(User)
+            .where(User.id == int(user_id))
+            .values(has_seen_onboarding=bool(seen))
+        )
+
+
+async def has_any_session(user_id: int) -> bool:
+    """بررسی وجود هرگونه سشن ثبت‌شده برای کاربر (بر اساس users.id)."""
+    async with _session() as s:
+        sid = await s.scalar(
+            select(AccountSession.id)
+            .where(AccountSession.user_id == int(user_id))
+            .limit(1)
+        )
+        return sid is not None
 
 
 async def count_users() -> dict:

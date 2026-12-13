@@ -165,6 +165,7 @@ def format_user_profile_card(
 def profile_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [styled_button("🔄 بروزرسانی", callback_data="user_profile", style="primary")],
+        [styled_button("🎓 راهنمای شروع", callback_data="ob:replay")],
         [styled_button("🔙 بازگشت به منوی اصلی", callback_data="back_main")],
     ])
 

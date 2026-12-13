@@ -99,9 +99,7 @@ def make_channel(cid=1001, title="کانال خبری", username="news_ch",
                       call_not_empty=None, fake=False, gigagroup=None,
                       noforwards=None, join_to_send=None, join_request=None,
                       forum=None, stories_hidden=None, stories_hidden_min=None,
-                      stories_unavailable=None, signature_profiles=None,
-                      autotranslation=None, broadcast_messages_allowed=None,
-                      monoforum=None, forum_tabs=None,
+                      stories_unavailable=None,
                       access_hash=cid * 3, username=username,
                       restriction_reason=None, admin_rights=None,
                       banned_rights=None, default_banned_rights=None,
@@ -129,9 +127,7 @@ def make_channel_full(about="خبرهای مهم"):
                           stories_pinned_available=None,
                           view_forum_as_messages=None,
                           restricted_sponsored=None, can_view_revenue=None,
-                          paid_media_allowed=None, can_view_stars_revenue=None,
-                          paid_reactions_available=None,
-                          stargifts_available=None, participants_count=12500)
+                          participants_count=12500)
 
 
 class FakeDialog:
@@ -255,6 +251,20 @@ def make_plugin(client):
 # ═══════════ تست‌ها ═══════════
 
 async def main():
+    import core.entitlements as ent_mod
+    orig_is_allowed = ent_mod.is_feature_allowed
+
+    async def _allow_user_info(_uid, _feat):
+        return True
+
+    ent_mod.is_feature_allowed = _allow_user_info
+    try:
+        return await _run_main()
+    finally:
+        ent_mod.is_feature_allowed = orig_is_allowed
+
+
+async def _run_main():
     SAVED.clear()
     channel = make_channel()
     chat = make_basic_chat()
