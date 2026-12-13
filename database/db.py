@@ -17,6 +17,7 @@ from sqlalchemy import (
     case,
     cast,
     delete,
+    distinct,
     event,
     func,
     not_,
@@ -2513,3 +2514,87 @@ async def set_system_setting_int(key: str, value: int) -> int:
         )
         await s.execute(stmt)
     return iv
+
+
+def _build_broadcast_conditions(
+    audience_kind: str,
+    *,
+    tier_slug: str | None = None,
+    exclude_telegram_id: int | None = None,
+):
+    kind = (audience_kind or "").strip()
+    if kind not in ("all", "active_sub", "connected", "tier"):
+        raise ValueError(f"Unknown audience_kind: {audience_kind!r}")
+    if kind == "tier" and not (tier_slug and str(tier_slug).strip()):
+        raise ValueError("tier_slug is required when audience_kind == 'tier'")
+
+    conditions = [
+        User.is_banned.is_(False),
+        User.telegram_id.is_not(None),
+    ]
+    if exclude_telegram_id is not None:
+        conditions.append(User.telegram_id != int(exclude_telegram_id))
+
+    need_session_join = False
+    if kind == "active_sub":
+        now = utcnow()
+        conditions.extend([
+            User.plan.is_not(None),
+            User.plan != "free",
+            User.plan_expires_at.is_not(None),
+            User.plan_expires_at > now,
+        ])
+    elif kind == "connected":
+        need_session_join = True
+        conditions.append(
+            or_(
+                AccountSession.status.in_(["active", "connected"]),
+                AccountSession.is_connected.is_(True),
+            )
+        )
+    elif kind == "tier":
+        conditions.append(User.tier_slug == str(tier_slug).strip())
+
+    return conditions, need_session_join
+
+
+async def list_broadcast_recipient_ids(
+    audience_kind: str,
+    *,
+    tier_slug: str | None = None,
+    exclude_telegram_id: int | None = None,
+) -> list[int]:
+    """Return deduplicated, ordered Telegram IDs for broadcast segmentation."""
+    conditions, need_session_join = _build_broadcast_conditions(
+        audience_kind,
+        tier_slug=tier_slug,
+        exclude_telegram_id=exclude_telegram_id,
+    )
+    stmt = select(distinct(User.telegram_id))
+    if need_session_join:
+        stmt = stmt.join(AccountSession, AccountSession.user_id == User.id)
+    stmt = stmt.where(*conditions).order_by(User.telegram_id.asc())
+    async with _session() as s:
+        res = await s.execute(stmt)
+        return [int(tid) for tid in res.scalars().all() if tid is not None]
+
+
+async def count_broadcast_recipients(
+    audience_kind: str,
+    *,
+    tier_slug: str | None = None,
+    exclude_telegram_id: int | None = None,
+) -> int:
+    """Count distinct non-banned recipient Telegram IDs for a broadcast segment."""
+    conditions, need_session_join = _build_broadcast_conditions(
+        audience_kind,
+        tier_slug=tier_slug,
+        exclude_telegram_id=exclude_telegram_id,
+    )
+    stmt = select(func.count(distinct(User.telegram_id)))
+    if need_session_join:
+        stmt = stmt.join(AccountSession, AccountSession.user_id == User.id)
+    stmt = stmt.where(*conditions)
+    async with _session() as s:
+        res = await s.scalar(stmt)
+        return int(res or 0)

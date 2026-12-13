@@ -92,6 +92,10 @@ from bot.admin_entitlements import (
     handle_ae_text_input,
     on_subscription_granted,
 )
+from bot.admin_broadcast import (
+    cb_admin_broadcast,
+    handle_bc_message_input,
+)
 from core.security import (
     validate_phone,
     validate_2fa_password,
@@ -192,6 +196,7 @@ def extract_storage_feature(callback_data: str, suffix: str) -> str:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
     user = await get_or_create_user(update)
     name = update.effective_user.first_name or "کاربر"
     session = await db.get_session(user["id"])
@@ -1248,6 +1253,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
     if update.effective_user.id != ADMIN_TELEGRAM_ID:
         return
     args = context.args
@@ -1286,6 +1292,7 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
     if update.effective_user.id != ADMIN_TELEGRAM_ID:
         return
     users = await db.get_all_users()
@@ -1682,14 +1689,17 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     کاربر مسدود هیچ هندلری را اجرا نمی‌کند (قبلاً مسدودی فقط یک فلگ در
     DB بود و کاربر همچنان منوها، خرید و فوروارد را داشت).
     """
-    # پاکسازی state ورودی عددی ae:* روی دستورهای اسلش یا callback های غیراز ae:
-    if context and getattr(context, "user_data", None) and context.user_data.get("ae_input"):
+    # پاکسازی stateهای ادمین (ae_input و bc_draft) روی دستورهای اسلش یا callback های غیرمرتبط
+    if context and getattr(context, "user_data", None):
         cb = update.callback_query
         msg = update.message
-        if (cb and not (cb.data or "").startswith("ae:")) or (
-            msg and (msg.text or "").lstrip().startswith("/")
-        ):
-            context.user_data.pop("ae_input", None)
+        is_slash = bool(msg and (msg.text or "").lstrip().startswith("/"))
+        if context.user_data.get("ae_input"):
+            if (cb and not (cb.data or "").startswith("ae:")) or is_slash:
+                context.user_data.pop("ae_input", None)
+        if context.user_data.get("bc_draft"):
+            if (cb and not (cb.data or "").startswith("bc:")) or is_slash:
+                context.user_data.pop("bc_draft", None)
 
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):
@@ -1798,8 +1808,15 @@ def register_handlers(app: Application):
     """
     """ثبت همه هندلرها با اولویت درست"""
 
-    # ── 0. مسدودی (group=-1 → قبل از همه) ──
-    app.add_handler(TypeHandler(Update, ban_gate), group=-1)
+    # ── 0. مسدودی (group=-2 → قبل از همه) و دریافت پیام همگانی ادمین (group=-1 → قبل از group=0) ──
+    app.add_handler(TypeHandler(Update, ban_gate), group=-2)
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & ~filters.COMMAND,
+            handle_bc_message_input,
+        ),
+        group=-1,
+    )
 
     # ── 1. Commands ──
     app.add_handler(CommandHandler("start", cmd_start))
@@ -1900,6 +1917,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_ai_access, pattern=r"^admai_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_entitlements, pattern=r"^ae:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_broadcast, pattern=r"^bc:"))
 
     # ── 5. فوروارد محتوا ──
     app.add_handler(CallbackQueryHandler(cb_fwd_start, pattern="^fwd_start$"))
