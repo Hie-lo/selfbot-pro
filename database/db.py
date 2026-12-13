@@ -5,9 +5,11 @@ Configured with WAL mode, busy_timeout, and minimal memory overhead.
 
 from __future__ import annotations
 
+import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 from sqlalchemy import (
     String,
@@ -32,6 +34,12 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from config import ADMIN_TELEGRAM_ID, DB_DSN
+from core.feature_registry import (
+    default_features_for_tier_order,
+    get_feature,
+    is_core_feature,
+    list_controllable_features,
+)
 from database.models import (
     AccountSession,
     AiMemory,
@@ -41,14 +49,20 @@ from database.models import (
     Banner,
     Base,
     ChannelMonitorRoute,
+    FeatureToggle,
     ForwardCache,
     ForwardJob,
+    GlobalFeatureFlag,
+    LoyaltyTier,
+    LoyaltyUpgradeRequest,
     SavedMessage,
     StorageTarget,
     SubscriptionRequest,
+    SystemSetting,
     User,
     UserDirectory,
-    FeatureToggle,
+    UserFeatureOverride,
+    UserGameStat,
     row_to_dict,
     utcnow,
 )
@@ -57,6 +71,72 @@ logger = logging.getLogger("database")
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
+
+_ENTITLEMENT_INVALIDATORS: list[Callable[[int | None], None]] = []
+
+
+def register_entitlement_invalidator(fn: Callable[[int | None], None]) -> None:
+    """ثبت شنونده‌ی ابطال کش دسترسی‌ها (برای جلوگیری از circular import با core.entitlements)."""
+    if fn not in _ENTITLEMENT_INVALIDATORS:
+        _ENTITLEMENT_INVALIDATORS.append(fn)
+
+
+def _notify_entitlement_change(user_id: int | None = None) -> None:
+    """اطلاع‌رسانی ابطال کش برای یک user_id (User.id) یا همه (None)."""
+    for fn in list(_ENTITLEMENT_INVALIDATORS):
+        try:
+            fn(user_id)
+        except Exception as e:
+            logger.debug(f"entitlement invalidator error: {e}")
+
+
+_USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("has_ai_access", "BOOLEAN DEFAULT 0"),
+    ("has_ai_prompt_access", "BOOLEAN DEFAULT 0"),
+    ("tier_slug", "VARCHAR(16) DEFAULT 'starter'"),
+    ("loyalty_points", "INTEGER DEFAULT 0"),
+    ("activity_points_total", "INTEGER DEFAULT 0"),
+    ("activity_points_today", "INTEGER DEFAULT 0"),
+    ("activity_points_day", "VARCHAR(10)"),
+    ("loyalty_months", "INTEGER DEFAULT 0"),
+    ("renewal_streak", "INTEGER DEFAULT 0"),
+    ("referral_count", "INTEGER DEFAULT 0"),
+    ("last_renewal_at", "FLOAT"),
+    ("ai_tokens", "INTEGER DEFAULT 0"),
+    ("activity_tokens_today", "INTEGER DEFAULT 0"),
+    ("activity_tokens_day", "VARCHAR(10)"),
+    ("highest_rewarded_tier_order", "INTEGER DEFAULT 1"),
+    ("has_seen_onboarding", "BOOLEAN DEFAULT 0"),
+)
+
+_TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("price_toman", "INTEGER DEFAULT 0"),
+    ("token_reward", "INTEGER DEFAULT 0"),
+    ("requires_admin_approval", "BOOLEAN DEFAULT 1"),
+    ("features_json", "TEXT DEFAULT '{}'"),
+)
+
+DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
+    "points_per_month": "10",
+    "streak_bonus_points": "5",
+    "streak_grace_days": "3",
+    "referral_points": "15",
+    "daily_activity_points_cap": "10",
+    "daily_activity_tokens_cap": "2",
+    "prompt_cost_text": "1",
+    "prompt_cost_image": "2",
+    "prompt_cost_voice": "2",
+    "prompt_cost_video": "3",
+}
+
+DEFAULT_LOYALTY_TIERS: tuple[tuple[str, str, int, int, int], ...] = (
+    ("starter", "ساده", 1, 0, 0),
+    ("active", "فعال", 2, 30, 3),
+    ("loyal", "وفادار", 3, 80, 5),
+    ("regular", "مشتری ثابت", 4, 180, 8),
+    ("pro", "حرفه‌ای", 5, 350, 12),
+    ("vip", "ویژه", 6, 600, 20),
+)
 
 
 def _configure_sqlite_connection(dbapi_conn, connection_record) -> None:
@@ -90,16 +170,28 @@ async def init_db() -> None:
     )
     async with _engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    # مهاجرت امن برای دیتابیس‌های موجود بدون پاک شدن داده‌ها
-    for col_sql in (
-        "ALTER TABLE users ADD COLUMN has_ai_access BOOLEAN DEFAULT 0",
-        "ALTER TABLE users ADD COLUMN has_ai_prompt_access BOOLEAN DEFAULT 0",
-    ):
-        try:
-            async with _engine.begin() as conn:
-                await conn.execute(sa_text(col_sql))
-        except Exception:
-            pass
+
+        # مهاجرت ایمن ستون‌های جدید با بررسی PRAGMA table_info
+        u_info = await conn.execute(sa_text("PRAGMA table_info(users)"))
+        existing_u_cols = {row[1] for row in u_info.fetchall()}
+        for col_name, col_def in _USER_MIGRATION_COLS:
+            if col_name not in existing_u_cols:
+                await conn.execute(
+                    sa_text(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+                )
+
+        t_info = await conn.execute(sa_text("PRAGMA table_info(loyalty_tiers)"))
+        existing_t_cols = {row[1] for row in t_info.fetchall()}
+        for col_name, col_def in _TIER_MIGRATION_COLS:
+            if col_name not in existing_t_cols:
+                await conn.execute(
+                    sa_text(f"ALTER TABLE loyalty_tiers ADD COLUMN {col_name} {col_def}")
+                )
+
+        await conn.execute(
+            sa_text("CREATE INDEX IF NOT EXISTS idx_users_tier ON users(tier_slug)")
+        )
+
     if ADMIN_TELEGRAM_ID:
         try:
             async with _engine.begin() as conn:
@@ -110,7 +202,82 @@ async def init_db() -> None:
                 )
         except Exception:
             pass
+
+    await _seed_defaults_and_migrate_legacy()
+    _notify_entitlement_change(None)
     logger.info("Database ready")
+
+
+async def _seed_defaults_and_migrate_legacy() -> None:
+    """بذرگذاری idempotent تنظیمات سیستم، پرچم‌های سراسری، ۶ سطح وفاداری و مهاجرت یک‌باره‌ی پرچم‌های قدیمی AI."""
+    async with _session() as s:
+        # ۱) سطوح وفاداری (فقط اگر slug وجود نداشته باشد)
+        for slug, title_fa, sort_order, min_points, token_reward in DEFAULT_LOYALTY_TIERS:
+            fjson = json.dumps(default_features_for_tier_order(sort_order), ensure_ascii=False)
+            await s.execute(
+                sqlite_insert(LoyaltyTier)
+                .values(
+                    slug=slug,
+                    title_fa=title_fa,
+                    sort_order=sort_order,
+                    min_points=min_points,
+                    price_toman=0,
+                    token_reward=token_reward,
+                    requires_admin_approval=True,
+                    features_json=fjson,
+                )
+                .on_conflict_do_nothing(index_elements=["slug"])
+            )
+
+        # ۲) پرچم‌های سراسری قابلیت‌ها (پیش‌فرض فعال)
+        for feat in list_controllable_features():
+            await s.execute(
+                sqlite_insert(GlobalFeatureFlag)
+                .values(feature_key=feat.key, enabled=True)
+                .on_conflict_do_nothing(index_elements=["feature_key"])
+            )
+
+        # ۳) تنظیمات پایه سیستم
+        for skey, sval in DEFAULT_SYSTEM_SETTINGS.items():
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key=skey, value=sval)
+                .on_conflict_do_nothing(index_elements=["key"])
+            )
+
+        # ۴) مهاجرت یک‌باره‌ی has_ai_access / has_ai_prompt_access کاربران غیرادمین
+        migrated = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migrated_legacy_ai_flags_v1"
+            )
+        )
+        if migrated != "1":
+            stmt = select(
+                User.id, User.has_ai_access, User.has_ai_prompt_access
+            ).where(
+                or_(User.has_ai_access.is_(True), User.has_ai_prompt_access.is_(True))
+            )
+            if ADMIN_TELEGRAM_ID:
+                stmt = stmt.where(User.telegram_id != int(ADMIN_TELEGRAM_ID))
+            legacy_users = (await s.execute(stmt)).all()
+            for uid, ai_acc, ai_prompt_acc in legacy_users:
+                if ai_acc:
+                    await s.execute(
+                        sqlite_insert(UserFeatureOverride)
+                        .values(user_id=uid, feature_key="ai_reply", mode="allow")
+                        .on_conflict_do_nothing(index_elements=["user_id", "feature_key"])
+                    )
+                if ai_prompt_acc:
+                    await s.execute(
+                        sqlite_insert(UserFeatureOverride)
+                        .values(user_id=uid, feature_key="ai_prompt", mode="allow")
+                        .on_conflict_do_nothing(index_elements=["user_id", "feature_key"])
+                    )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migrated_legacy_ai_flags_v1", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
 
 
 async def close_db() -> None:
@@ -120,6 +287,7 @@ async def close_db() -> None:
         await _engine.dispose()
         _engine = None
         _session_factory = None
+        _notify_entitlement_change(None)
         logger.info("Database closed")
 
 
@@ -191,6 +359,15 @@ _USER_COLUMNS = {
     "first_name", "username", "plan", "plan_expires_at",
     "is_active", "is_banned", "has_ai_access", "has_ai_prompt_access",
     "language", "last_seen_at", "phone_hash",
+    "tier_slug", "loyalty_points", "activity_points_total",
+    "activity_points_today", "activity_points_day", "loyalty_months",
+    "renewal_streak", "referral_count", "last_renewal_at",
+    "ai_tokens", "activity_tokens_today", "activity_tokens_day",
+    "highest_rewarded_tier_order", "has_seen_onboarding",
+}
+
+_ENTITLEMENT_USER_FIELDS = {
+    "tier_slug", "is_banned", "has_ai_access", "has_ai_prompt_access",
 }
 
 
@@ -200,10 +377,17 @@ async def update_user(telegram_id: int, **kwargs) -> None:
     values = {k: v for k, v in kwargs.items() if k in _USER_COLUMNS}
     if not values:
         return
+    affected_uid: int | None = None
     async with _session() as s:
-        await s.execute(
-            update(User).where(User.telegram_id == telegram_id).values(**values)
+        res = await s.execute(
+            update(User)
+            .where(User.telegram_id == telegram_id)
+            .values(**values)
+            .returning(User.id)
         )
+        affected_uid = res.scalar_one_or_none()
+    if affected_uid is not None and any(k in _ENTITLEMENT_USER_FIELDS for k in values):
+        _notify_entitlement_change(affected_uid)
 
 
 async def delete_user_by_telegram_id(telegram_id: int) -> None:
@@ -281,33 +465,62 @@ async def count_users() -> dict:
 
 
 async def set_user_banned(telegram_id: int, banned: bool) -> None:
+    affected_uid: int | None = None
     async with _session() as s:
-        await s.execute(
-            update(User).where(User.telegram_id == telegram_id).values(is_banned=banned)
+        res = await s.execute(
+            update(User)
+            .where(User.telegram_id == telegram_id)
+            .values(is_banned=banned)
+            .returning(User.id)
         )
+        affected_uid = res.scalar_one_or_none()
+    if affected_uid is not None:
+        _notify_entitlement_change(affected_uid)
 
 
-async def _toggle_user_flag(user_id: int, attr: str) -> bool:
+async def _toggle_user_flag(
+    user_id: int, attr: str, *, override_feature_key: str | None = None
+) -> bool:
     """تغییر وضعیت یک فیلد بولی کاربر بر اساس شناسه دیتابیس و برگرداندن مقدار جدید."""
+    found = False
+    new_val = False
     async with _session() as s:
         res = await s.execute(select(User).where(User.id == user_id))
         user = res.scalar_one_or_none()
         if user is None:
             return False
+        found = True
         new_val = not bool(getattr(user, attr))
         setattr(user, attr, new_val)
+        if override_feature_key is not None:
+            mode = "allow" if new_val else "deny"
+            stmt = (
+                sqlite_insert(UserFeatureOverride)
+                .values(user_id=user_id, feature_key=override_feature_key, mode=mode)
+                .on_conflict_do_update(
+                    index_elements=["user_id", "feature_key"],
+                    set_={"mode": mode},
+                )
+            )
+            await s.execute(stmt)
         await s.flush()
-        return new_val
+    if found:
+        _notify_entitlement_change(user_id)
+    return new_val
 
 
 async def toggle_ai_access(user_id: int) -> bool:
-    """تغییر وضعیت دسترسی AI کاربر بر اساس شناسه دیتابیس و برگرداندن مقدار جدید."""
-    return await _toggle_user_flag(user_id, "has_ai_access")
+    """تغییر وضعیت دسترسی AI کاربر بر اساس شناسه دیتابیس و همگام‌سازی override."""
+    return await _toggle_user_flag(
+        user_id, "has_ai_access", override_feature_key="ai_reply"
+    )
 
 
 async def toggle_ai_prompt_access(user_id: int) -> bool:
-    """تغییر وضعیت دسترسی پرامپت مستقیم AI کاربر بر اساس شناسه دیتابیس."""
-    return await _toggle_user_flag(user_id, "has_ai_prompt_access")
+    """تغییر وضعیت دسترسی پرامپت مستقیم AI کاربر بر اساس شناسه دیتابیس و همگام‌سازی override."""
+    return await _toggle_user_flag(
+        user_id, "has_ai_prompt_access", override_feature_key="ai_prompt"
+    )
 
 
 async def set_user_plan(
@@ -2061,3 +2274,237 @@ async def list_ai_chats(user_id: int) -> list[dict]:
 
     items = sorted(merged.values(), key=lambda x: x["last_active"], reverse=True)
     return items[:200]
+
+
+# ═══════ Entitlements, Tiers, Overrides & System Settings (Phase 1A) ═══════
+
+
+def _parse_tier_features(raw: str | None) -> dict[str, bool]:
+    """Safely decode features_json into {feature_key: bool}, failing closed on corruption."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): bool(v) for k, v in parsed.items()}
+
+
+def _tier_to_dict(tier: LoyaltyTier) -> dict:
+    data = row_to_dict(tier) or {}
+    data["features"] = _parse_tier_features(data.get("features_json"))
+    return data
+
+
+async def get_global_feature_flags() -> dict[str, bool]:
+    """Return {feature_key: enabled} for all rows in global_feature_flags."""
+    async with _session() as s:
+        res = await s.execute(select(GlobalFeatureFlag))
+        return {r.feature_key: bool(r.enabled) for r in res.scalars().all()}
+
+
+async def set_global_feature_flag(feature_key: str, enabled: bool) -> bool:
+    """Enable/disable a controllable feature globally; rejects core or unknown keys."""
+    meta = get_feature(feature_key)
+    if meta is None or is_core_feature(feature_key):
+        raise ValueError(f"Cannot modify global flag for core or unknown feature: {feature_key}")
+    val = bool(enabled)
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(GlobalFeatureFlag)
+            .values(feature_key=feature_key, enabled=val)
+            .on_conflict_do_update(
+                index_elements=["feature_key"],
+                set_={"enabled": val},
+            )
+        )
+        await s.execute(stmt)
+    _notify_entitlement_change(None)
+    return val
+
+
+async def list_tiers() -> list[dict]:
+    """Return all loyalty tiers ordered dynamically by sort_order ASC."""
+    async with _session() as s:
+        res = await s.execute(
+            select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())
+        )
+        return [_tier_to_dict(t) for t in res.scalars().all()]
+
+
+async def get_tier(slug: str) -> dict | None:
+    """Return a single loyalty tier by slug or None if not found."""
+    async with _session() as s:
+        res = await s.execute(select(LoyaltyTier).where(LoyaltyTier.slug == slug))
+        tier = res.scalar_one_or_none()
+        return _tier_to_dict(tier) if tier is not None else None
+
+
+async def update_tier_config(
+    slug: str,
+    *,
+    price_toman: int | None = None,
+    min_points: int | None = None,
+    token_reward: int | None = None,
+    title_fa: str | None = None,
+    requires_admin_approval: bool | None = None,
+) -> dict:
+    """Update tier metadata with strict monotonic min_points & non-negative validation."""
+    if price_toman is not None and int(price_toman) < 0:
+        raise ValueError("price_toman cannot be negative")
+    if token_reward is not None and int(token_reward) < 0:
+        raise ValueError("token_reward cannot be negative")
+    if title_fa is not None and not title_fa.strip():
+        raise ValueError("title_fa cannot be empty")
+
+    updated_dict: dict = {}
+    async with _session() as s:
+        res = await s.execute(
+            select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())
+        )
+        tiers = list(res.scalars().all())
+        idx = next((i for i, t in enumerate(tiers) if t.slug == slug), -1)
+        if idx < 0:
+            raise ValueError(f"Unknown tier slug: {slug}")
+        target = tiers[idx]
+
+        if min_points is not None:
+            pts = int(min_points)
+            if pts < 0:
+                raise ValueError("min_points cannot be negative")
+            if target.sort_order == 1 and pts != 0:
+                raise ValueError("Tier with sort_order == 1 must keep min_points == 0")
+            if idx > 0 and pts <= tiers[idx - 1].min_points:
+                raise ValueError(
+                    f"min_points ({pts}) must be strictly greater than previous tier ({tiers[idx - 1].min_points})"
+                )
+            if idx < len(tiers) - 1 and pts >= tiers[idx + 1].min_points:
+                raise ValueError(
+                    f"min_points ({pts}) must be strictly less than next tier ({tiers[idx + 1].min_points})"
+                )
+            target.min_points = pts
+
+        if price_toman is not None:
+            target.price_toman = int(price_toman)
+        if token_reward is not None:
+            target.token_reward = int(token_reward)
+        if title_fa is not None:
+            target.title_fa = title_fa.strip()
+        if requires_admin_approval is not None:
+            target.requires_admin_approval = bool(requires_admin_approval)
+
+        await s.flush()
+        updated_dict = _tier_to_dict(target)
+
+    _notify_entitlement_change(None)
+    return updated_dict
+
+
+async def set_tier_feature(slug: str, feature_key: str, enabled: bool) -> dict:
+    """Toggle a controllable feature inside a tier's features_json template."""
+    meta = get_feature(feature_key)
+    if meta is None or is_core_feature(feature_key):
+        raise ValueError(f"Cannot configure core or unknown feature on tier: {feature_key}")
+
+    updated_dict: dict = {}
+    async with _session() as s:
+        res = await s.execute(select(LoyaltyTier).where(LoyaltyTier.slug == slug))
+        tier = res.scalar_one_or_none()
+        if tier is None:
+            raise ValueError(f"Unknown tier slug: {slug}")
+        features = _parse_tier_features(tier.features_json)
+        features[feature_key] = bool(enabled)
+        tier.features_json = json.dumps(features, sort_keys=True)
+        await s.flush()
+        updated_dict = _tier_to_dict(tier)
+
+    _notify_entitlement_change(None)
+    return updated_dict
+
+
+async def get_user_feature_overrides(user_id: int) -> dict[str, str]:
+    """Return {feature_key: 'allow'|'deny'} keyed by canonical users.id."""
+    async with _session() as s:
+        res = await s.execute(
+            select(UserFeatureOverride).where(UserFeatureOverride.user_id == user_id)
+        )
+        return {
+            r.feature_key: r.mode
+            for r in res.scalars().all()
+            if r.mode in ("allow", "deny")
+        }
+
+
+async def set_user_feature_override(
+    user_id: int, feature_key: str, mode: str
+) -> str | None:
+    """Set per-user feature override ('inherit'|'allow'|'deny') by canonical users.id."""
+    meta = get_feature(feature_key)
+    if meta is None or is_core_feature(feature_key):
+        raise ValueError(f"Cannot override core or unknown feature: {feature_key}")
+    if mode not in ("inherit", "allow", "deny"):
+        raise ValueError(f"Invalid override mode: {mode}")
+
+    async with _session() as s:
+        uid = await s.scalar(select(User.id).where(User.id == user_id))
+        if uid is None:
+            raise ValueError(f"Unknown user_id: {user_id}")
+        if mode == "inherit":
+            await s.execute(
+                delete(UserFeatureOverride).where(
+                    UserFeatureOverride.user_id == user_id,
+                    UserFeatureOverride.feature_key == feature_key,
+                )
+            )
+        else:
+            stmt = (
+                sqlite_insert(UserFeatureOverride)
+                .values(user_id=user_id, feature_key=feature_key, mode=mode)
+                .on_conflict_do_update(
+                    index_elements=["user_id", "feature_key"],
+                    set_={"mode": mode},
+                )
+            )
+            await s.execute(stmt)
+
+    _notify_entitlement_change(user_id)
+    return None if mode == "inherit" else mode
+
+
+async def get_system_settings_int(keys: list[str] | tuple[str, ...]) -> dict[str, int]:
+    """Fetch integer system settings for requested keys."""
+    if not keys:
+        return {}
+    async with _session() as s:
+        res = await s.execute(
+            select(SystemSetting).where(SystemSetting.key.in_(list(keys)))
+        )
+        out: dict[str, int] = {}
+        for row in res.scalars().all():
+            try:
+                out[row.key] = int(row.value)
+            except (ValueError, TypeError):
+                continue
+        return out
+
+
+async def set_system_setting_int(key: str, value: int) -> int:
+    """Upsert a non-negative integer system setting."""
+    if not key or not isinstance(key, str):
+        raise ValueError("Setting key must be a non-empty string")
+    iv = int(value)
+    if iv < 0:
+        raise ValueError(f"System setting {key} cannot be negative")
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(SystemSetting)
+            .values(key=key, value=str(iv))
+            .on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value": str(iv)},
+            )
+        )
+        await s.execute(stmt)
+    return iv

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -100,6 +101,7 @@ class User(Base):
     __table_args__ = (
         Index("idx_users_tgid", "telegram_id"),
         Index("idx_users_phone", "phone_hash"),
+        Index("idx_users_tier", "tier_slug"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -114,6 +116,20 @@ class User(Base):
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     has_ai_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     has_ai_prompt_access: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    tier_slug: Mapped[str] = mapped_column(String(16), default="starter", server_default="starter")
+    loyalty_points: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    activity_points_total: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    activity_points_today: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    activity_points_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    loyalty_months: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    renewal_streak: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    referral_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_renewal_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    activity_tokens_today: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    activity_tokens_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    highest_rewarded_tier_order: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    has_seen_onboarding: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
@@ -515,3 +531,85 @@ class AiMemory(Base):
             sqlite_where=sa_text("kind = 'msg' AND msg_id IS NOT NULL"),
         ),
     )
+
+
+class SystemSetting(Base):
+    __tablename__ = "system_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class GlobalFeatureFlag(Base):
+    __tablename__ = "global_feature_flags"
+
+    feature_key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+
+
+class LoyaltyTier(Base):
+    __tablename__ = "loyalty_tiers"
+
+    slug: Mapped[str] = mapped_column(String(16), primary_key=True)
+    title_fa: Mapped[str] = mapped_column(String(64), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    min_points: Mapped[int] = mapped_column(Integer, nullable=False)
+    price_toman: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    token_reward: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    requires_admin_approval: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1"
+    )
+    features_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+
+class UserFeatureOverride(Base):
+    __tablename__ = "user_feature_overrides"
+    __table_args__ = (
+        UniqueConstraint("user_id", "feature_key", name="uq_user_feature_override"),
+        Index("idx_ufo_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    feature_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)
+
+
+class LoyaltyUpgradeRequest(Base):
+    __tablename__ = "loyalty_upgrade_requests"
+    __table_args__ = (
+        Index("idx_lur_user_status", "user_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    from_tier: Mapped[str] = mapped_column(String(16), nullable=False)
+    to_tier: Mapped[str] = mapped_column(String(16), nullable=False)
+    points_snapshot: Mapped[int] = mapped_column(Integer, nullable=False)
+    activity_points_snapshot: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
+    status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
+    created_at: Mapped[float] = mapped_column(Float, nullable=False)
+    reviewed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class UserGameStat(Base):
+    __tablename__ = "user_game_stats"
+    __table_args__ = (
+        UniqueConstraint("user_id", "game_key", name="uq_user_game_stat"),
+        Index("idx_ugs_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    game_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    plays_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    wins_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_played_at: Mapped[float | None] = mapped_column(Float, nullable=True)
