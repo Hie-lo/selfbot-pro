@@ -804,3 +804,441 @@ def text_index() -> str:
                         f"<code>.راهنما {alias_by_key.get(sub, sub)}</code>"
                     )
     return "\n".join(lines)
+
+
+# ═══════════════════════════════════
+# فیلترینگ دسترس‌پذیر بر اساس سطح و دسترسی کاربر (Phase 3B)
+# تمام ثابت‌های بالا دست‌نخورده می‌مانند تا test_help_coverage.py سالم بماند.
+# ═══════════════════════════════════
+
+from collections.abc import Set as AbstractSet  # noqa: E402
+from core.feature_registry import (  # noqa: E402
+    feature_for_command as _registry_feature_for_command,
+    is_core_feature as _registry_is_core_feature,
+)
+
+ADMIN_ONLY_FEATURES: frozenset[str] = frozenset({"emoji_id"})
+
+_SECTION_REQUIREMENTS: dict[str, tuple[str, ...] | None] = {
+    "start": None,
+    "account": None,
+    "sub": None,
+    "mgmt": None,
+    "commands": None,
+    "faq": None,
+    "fw": ("forward_channel",),
+    "fw_cmd": ("forward_channel",),
+    "fw_panel": ("forward_channel",),
+    "fw_speed": ("forward_channel",),
+    "fw_cache": ("forward_channel",),
+    "fw_fix": ("forward_channel",),
+    "protect": ("anti_delete", "anti_edit", "timed_saver"),
+    "anti_delete": ("anti_delete",),
+    "anti_edit": ("anti_edit",),
+    "timed": ("timed_saver",),
+    "storage": ("anti_delete", "anti_edit", "timed_saver", "save_from_link", "channel_monitor"),
+    "save": ("save_from_link", "sticker_convert", "translate"),
+    "monitor": ("channel_monitor",),
+    "banner": ("banner",),
+    "fun": ("dice", "heart_animation", "typing_animation", "spam"),
+    "user": ("user_info",),
+    "enemy": ("auto_response",),
+    "ai": ("ai_reply", "ai_prompt"),
+}
+
+# نگاشت دقیق تمام سطرهای COMMANDS به feature_key متناظر
+_EXACT_CMD_FEATURE_MAP: dict[str, str] = {
+    ".راهنما": "help",
+    ".پنل": "panel",
+    ".وضعیت": "panel",
+    ".روشن ‹نام›": "panel",
+    ".خاموش ‹نام›": "panel",
+    ".فوروارد ‹مبدأ› به ‹مقصد›": "forward_channel",
+    ".فوروارد با آیدی ‹مبدأ› به ‹مقصد›": "forward_channel",
+    ".فوروارد بستن": "forward_channel",
+    ".فوروارد حذف": "forward_channel",
+    ".ذخیره ‹لینک پیام›": "save_from_link",
+    ".استیکر": "sticker_convert",
+    ".ترجمه / .tr ‹متن|ریپلای›": "translate",
+    ".مانیتور @منبع @مقصد": "channel_monitor",
+    ".مانیتور حذف @منبع": "channel_monitor",
+    ".لیست مانیتور": "channel_monitor",
+    ".تنظیم بنر ‹ثانیه›": "banner",
+    ".لیست بنر": "banner",
+    ".پاکسازی بنر": "banner",
+    ".تاس ‹عدد›": "dice",
+    ".تاس ‹ایموجی› ‹عدد›": "dice",
+    ".قلب ‹۱-۶›": "heart_animation",
+    ".بنویس ‹متن›": "typing_animation",
+    ".اسپم / .spam ‹عدد› ‹متن›": "spam",
+    ".ai / .پرامپت ‹سوال›": "ai_prompt",
+    ".ai روشن / .ai خاموش": "ai_reply",
+    ".ai شخص ‹جایگاه›": "ai_reply",
+    ".ai نام ‹اسم›": "ai_reply",
+    ".ai چرا": "ai_reply",
+    ".ai سکوت ‹۱-۸›": "ai_reply",
+    ".ai همه روشن": "ai_reply",
+    ".ai خودکار / .ai دستی": "ai_reply",
+    ".ai سرچ ‹متن›": "ai_reply",
+    ".ai حافظه / سبک‌سازی / فراموش کن": "ai_reply",
+    ".تنظیم مود ‹نام›": "ai_reply",
+    ".تنظیم سطح ‹۰-۳›": "ai_reply",
+    ".تنظیم ایموجی ‹۰-۳ یا ایموجی‌ها›": "ai_reply",
+    ".کاربر ‹آیدی عددی›": "user_info",
+    ".کاربر @یوزرنیم": "user_info",
+    ".کاربر ‹شماره›": "user_info",
+    ".کاربر سابقه": "user_info",
+    ".کاربر سابقه ‹اسم›": "user_info",
+    ".کاربر بازیابی": "user_info",
+    ".مالک": "user_info",
+    ".مالک ‹اسم|یوزرنیم|آیدی›": "user_info",
+    "⭐ ویژگی‌های ویژه (پنل)": "user_info",
+    ".کاربر ‹آیدی› پیام ‹متن›": "user_info",
+    ".کاربر ‹آیدی› پیش‌نویس ‹متن›": "user_info",
+    ".دشمن": "auto_response",
+    ".دشمن حذف": "auto_response",
+    ".لیست دشمن": "auto_response",
+    ".بکنش": "auto_response",
+    ".بس": "auto_response",
+}
+
+_ADMIN_HELP_COMMANDS: tuple[tuple[str, str, str], ...] = (
+    (".ایموجی / .emojiid", "استخراج آیدی ایموجی پرمیوم (ادمین)", "emoji_id"),
+)
+
+
+def _is_feat_visible(
+    feat_key: str, allowed_features: AbstractSet[str], is_admin: bool
+) -> bool:
+    if _registry_is_core_feature(feat_key):
+        return True
+    if feat_key in ADMIN_ONLY_FEATURES and not is_admin:
+        return False
+    return feat_key in allowed_features
+
+
+def command_feature_key(cmd_str: str) -> str | None:
+    """یافتن کلید قابلیت برای یک سطر از COMMANDS."""
+    if cmd_str in _EXACT_CMD_FEATURE_MAP:
+        return _EXACT_CMD_FEATURE_MAP[cmd_str]
+    return _registry_feature_for_command(cmd_str)
+
+
+def filter_help_commands(
+    commands: list[tuple[str, str]],
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+) -> list[tuple[str, str]]:
+    """فیلتر لیست دستورات بر اساس دسترسی کاربر و حذف دسته‌های خالی."""
+    groups: list[tuple[str, list[tuple[str, str]]]] = []
+    cur_header = ""
+    cur_items: list[tuple[str, str]] = []
+
+    for cmd, desc in commands:
+        if not desc:
+            if cur_items:
+                groups.append((cur_header, cur_items))
+            cur_header = cmd
+            cur_items = []
+            continue
+        fkey = command_feature_key(cmd)
+        if fkey and _is_feat_visible(fkey, allowed_features, is_admin):
+            cur_items.append((cmd, desc))
+
+    if cur_items:
+        groups.append((cur_header, cur_items))
+
+    if is_admin:
+        admin_rows = [
+            (cmd, desc)
+            for cmd, desc, fkey in _ADMIN_HELP_COMMANDS
+            if _is_feat_visible(fkey, allowed_features, is_admin=True)
+        ]
+        if admin_rows:
+            groups.append(("ابزار ادمین", admin_rows))
+
+    out: list[tuple[str, str]] = []
+    for hdr, items in groups:
+        if hdr:
+            out.append((hdr, ""))
+        out.extend(items)
+    return out
+
+
+def is_section_visible(
+    key: str,
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+) -> bool:
+    """بررسی قابل‌مشاهده بودن یک بخش راهنما برای کاربر (fail-closed)."""
+    if key == "main":
+        return True
+    if key not in SECTIONS:
+        return False
+    reqs = _SECTION_REQUIREMENTS.get(key)
+    if reqs is None:
+        return True
+    return any(_is_feat_visible(fk, allowed_features, is_admin) for fk in reqs)
+
+
+def get_visible_help_categories(
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+    parent: str = "main",
+) -> list[list[str]]:
+    """چیدمان دکمه‌های مجاز برای صفحه اصلی یا یک بخش فرزند (بدون سطر خالی)."""
+    raw_rows = MAIN_LAYOUT if parent == "main" else CHILDREN.get(parent, [])
+    out: list[list[str]] = []
+    for row in raw_rows:
+        kept = [
+            k for k in row if is_section_visible(k, allowed_features, is_admin=is_admin)
+        ]
+        if kept:
+            out.append(kept)
+    return out
+
+
+def layout_for_user(
+    key: str,
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+) -> tuple[list[list[str]], str | None]:
+    """چیدمان فیلترشده‌ی یک صفحه و کلید والد آن."""
+    if key == "main" or not is_section_visible(key, allowed_features, is_admin=is_admin):
+        return get_visible_help_categories(allowed_features, is_admin=is_admin, parent="main"), None
+    sec = SECTIONS.get(key)
+    if not sec:
+        return get_visible_help_categories(allowed_features, is_admin=is_admin, parent="main"), None
+    rows = get_visible_help_categories(allowed_features, is_admin=is_admin, parent=key)
+    return rows, sec.get("parent", "main")
+
+
+def resolve_section_for_user(
+    name: str,
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+) -> str | None:
+    """جست‌وجوی مستقیم بخش — بخش‌های غیرمجاز دقیقاً مثل بخش ناشناخته رد می‌شوند."""
+    key = resolve_section(name)
+    if not key:
+        return None
+    if not is_section_visible(key, allowed_features, is_admin=is_admin):
+        return None
+    return key
+
+
+def _render_save_section(allowed_features: AbstractSet[str]) -> str:
+    blocks: list[str] = []
+    if "save_from_link" in allowed_features:
+        blocks.append(
+            "🔗 <b>ذخیره از لینک</b>\n\n"
+            "<code>.ذخیره https://t.me/channel/123</code>\n"
+            "<code>.ذخیره https://t.me/c/1234567/89</code> — کانال خصوصی (اگر عضوی)\n\n"
+            "پیام (و کل آلبومش) در <b>همان چتی</b> که دستور را زدی ذخیره می‌شود.\n"
+            "🔒 کانال‌های محافظت‌شده (فوروارد بسته): فایل دانلود و دوباره ارسال می‌شود."
+        )
+    if "sticker_convert" in allowed_features:
+        blocks.append(
+            "🖼 <b>تبدیل استیکر</b>\n\n"
+            "روی یک استیکر ریپلای کن و بفرست: <code>.استیکر</code>\n"
+            "• استیکر معمولی ← عکس PNG\n"
+            "• استیکر ویدیویی ← گیف/ویدیو"
+        )
+    if "translate" in allowed_features:
+        blocks.append(
+            "🌐 <b>ترجمه هوشمند</b>\n\n"
+            "<code>.ترجمه Hello world</code> یا ریپلای روی پیام با <code>.ترجمه</code> / <code>.tr</code>"
+        )
+    return "\n\n".join(blocks)
+
+
+def _render_fun_section(allowed_features: AbstractSet[str]) -> str:
+    blocks: list[str] = []
+    if "dice" in allowed_features:
+        blocks.append(
+            "🎲 <b>تاس دلخواه</b>\n\n"
+            "<code>.تاس 6</code> — تاس با عدد دلخواه (۱ تا ۶)\n"
+            "<code>.تاس 🎯 6</code> · <code>.تاس 🎳 6</code> — ۱ تا ۶\n"
+            "<code>.تاس 🏀 5</code> · <code>.تاس ⚽ 5</code> — ۱ تا ۵\n"
+            "<code>.تاس 🎰 64</code> — اسلات، ۱ تا ۶۴\n"
+            "ریپلای روی پیام → تاس روی همان پیام می‌آید."
+        )
+    if "heart_animation" in allowed_features:
+        blocks.append(
+            "❤️ <b>قلب متحرک</b>\n\n"
+            "<code>.قلب</code> — یک قلب بزرگ که ۱۲ رنگ را آرام عوض می‌کند\n"
+            "<code>.قلب2</code> — زنجیره‌ای تا ۶ قلب 🖤 → 🖤💜 → …\n"
+            "<code>.قلب3</code> — ضربان رنگی (قلب بزرگ)\n"
+            "<code>.قلب4</code> — نفس (تپش)\n"
+            "<code>.قلب5</code> — قلب‌های صورتی خاص 💕💞💓💗💘💝\n"
+            "<code>.قلب6</code> — پنجره‌ی سه‌تایی 🩷 → 🩷❤️ → 🩷❤️🧡\n"
+            "🔢 عدد با کیبورد فارسی هم پشتیبانی می‌شود (<code>.قلب۳</code>)."
+        )
+    if "typing_animation" in allowed_features:
+        blocks.append(
+            "✍️ <b>انیمیشن تایپ</b>\n\n"
+            "<code>.بنویس سلام، خوبی؟</code> — متن با انیمیشن تایپ نوشته می‌شود "
+            "(کل انیمیشن حدود ۱.۵ ثانیه، چندخطی هم می‌شود)\n"
+            "ریپلای روی پیام → متن به همان پیام پاسخ می‌دهد."
+        )
+    if "spam" in allowed_features:
+        blocks.append(
+            "🔁 <b>اسپم متن</b>\n\n"
+            "<code>.اسپم 5 سلام</code> یا <code>.spam 5 hello</code> — ارسال چندباره‌ی متن "
+            "(حداکثر ۱۰۰ بار، با تاخیر ضدبن)"
+        )
+    return "\n\n".join(blocks)
+
+
+def _render_storage_section(allowed_features: AbstractSet[str]) -> str:
+    items = []
+    for k, label in (
+        ("anti_delete", "🗑 ضد حذف"),
+        ("anti_edit", "✏️ ضد ویرایش"),
+        ("timed_saver", "⏳ تایم‌دار"),
+        ("save_from_link", "🔗 ذخیره از لینک"),
+    ):
+        if k in allowed_features:
+            items.append(label)
+    lines = [
+        "📂 <b>ذخیره‌سازی — مقصد هر قابلیت</b>\n",
+        "ربات → «📂 ذخیره‌سازی» → انتخاب قابلیت → یکی از این‌ها:",
+        "• 💾 <b>Saved Messages</b> (پیش‌فرض)",
+        "• 📢 <b>چنل/گروه</b> — ارسال <code>@username</code> یا آیدی <code>-100…</code>",
+        "• 👑 <b>کانال‌ها و گروه‌های من</b> — لیست چت‌هایی که مالکشان هستی\n",
+    ]
+    if items:
+        lines.append("قابلیت‌های دارای مقصد: " + " · ".join(items) + "\n")
+    lines.append("💡 پیشنهاد: یک کانال خصوصی بساز و مقصد همه را همان بگذار تا Saved Messages شلوغ نشود.")
+    if "channel_monitor" in allowed_features:
+        lines.append("\nهمین منو: «📡 مانیتور کانال» هم دارد.")
+    return "\n".join(lines)
+
+
+def _render_mgmt_section(allowed_features: AbstractSet[str], *, is_admin: bool) -> str:
+    toggle_labels = [
+        label
+        for key, label in (
+            ("anti_delete", "ضد حذف"),
+            ("anti_edit", "ضد ویرایش"),
+            ("timed_saver", "تایم‌دار"),
+            ("banner", "بنر"),
+            ("auto_response", "دشمن"),
+            ("channel_monitor", "مانیتور"),
+            ("ai_reply", "هوش مصنوعی"),
+        )
+        if _is_feat_visible(key, allowed_features, is_admin)
+    ]
+    always_labels = [
+        label
+        for key, label in (
+            ("dice", "🎲 تاس"),
+            ("heart_animation", "❤️ قلب"),
+            ("typing_animation", "✍️ تایپ"),
+            ("save_from_link", "🔗 ذخیره از لینک"),
+            ("sticker_convert", "🖼 تبدیل استیکر"),
+            ("translate", "🌐 ترجمه"),
+            ("forward_channel", "📥 فوروارد"),
+            ("user_info", "👤 کاربر/مالک"),
+            ("spam", "🔁 اسپم"),
+        )
+        if _is_feat_visible(key, allowed_features, is_admin)
+    ]
+    lines = [
+        "⚙️ <b>مدیریت و دستورات پایه</b>\n",
+        "<code>.راهنما</code> — همین پنل دکمه‌ای",
+        "<code>.راهنما ‹بخش›</code> — مستقیم یک بخش",
+        "<code>.پنل</code> — وضعیت قابلیت‌های روشن/خاموش",
+        "<code>.وضعیت</code> — وضعیت سرور (RAM / CPU / تعداد کلاینت‌ها)",
+    ]
+    if toggle_labels:
+        lines.append("<code>.روشن ‹نام›</code> — روشن کردن قابلیت (نیاز به اشتراک فعال)")
+        lines.append("<code>.خاموش ‹نام›</code> — خاموش کردن قابلیت")
+        lines.append("\n<b>نام‌های قابل استفاده در روشن/خاموش:</b>\n" + " · ".join(toggle_labels))
+    if always_labels:
+        lines.append("\n<b>قابلیت‌های مستقیم (نیاز به روشن کردن ندارند):</b>\n" + " · ".join(always_labels))
+    if is_admin and _is_feat_visible("emoji_id", allowed_features, is_admin=True):
+        lines.append("\n<b>ابزار ادمین:</b>\n<code>.ایموجی</code> / <code>.emojiid</code> — استخراج document_id ایموجی پرمیوم")
+    return "\n".join(lines)
+
+
+def _render_ai_section(allowed_features: AbstractSet[str]) -> str:
+    has_reply = "ai_reply" in allowed_features
+    has_prompt = "ai_prompt" in allowed_features
+    prompt_block = (
+        "✨ <b>پرامپت مستقیم</b>: <code>.ai ‹سوال›</code> یا <code>.پرامپت ‹سوال›</code> "
+        "(متن، ریپلای، عکس یا ویس؛ با مصرف توکن پرامپت — پشتیبانی از بخش مخفی <code>[[...]]</code>)"
+    )
+    if has_reply:
+        base = SECTIONS["ai"]["text"]
+        if not has_prompt:
+            return base.split("\n\n✨ <b>پرامپت مستقیم</b>", 1)[0]
+        return base.split("\n\n✨ <b>پرامپت مستقیم</b>", 1)[0] + "\n\n" + prompt_block
+    if has_prompt:
+        return (
+            "🧠 <b>هوش مصنوعی — پرامپت مستقیم</b>\n\n"
+            + prompt_block
+            + "\n\n💡 برای تحلیل ریپلای روی پیام، روی آن پیام با <code>.پرامپت</code> یا <code>.ai</code> ریپلای بزن."
+        )
+    return MAIN_TEXT
+
+
+def section_text_for_user(
+    key: str,
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+) -> str:
+    """متن بخش راهنما با فیلتر کامل قابلیت‌های غیرمجاز (fail-closed)."""
+    if key == "main" or not is_section_visible(key, allowed_features, is_admin=is_admin):
+        return MAIN_TEXT
+    if key == "commands":
+        filtered = filter_help_commands(COMMANDS, allowed_features, is_admin=is_admin)
+        lines = ["📋 <b>فهرست همه‌ی دستورات</b>\n"]
+        for cmd, desc in filtered:
+            if not desc:
+                lines.append(f"\n<b>— {cmd} —</b>")
+            else:
+                lines.append(f"<code>{cmd}</code> — {desc}")
+        lines.append("\nبرای توضیح کامل هر مورد، بخش مربوطه را در راهنما باز کن.")
+        return "\n".join(lines)
+    if key == "save":
+        return _render_save_section(allowed_features)
+    if key == "fun":
+        return _render_fun_section(allowed_features)
+    if key == "storage":
+        return _render_storage_section(allowed_features)
+    if key == "mgmt":
+        return _render_mgmt_section(allowed_features, is_admin=is_admin)
+    if key == "ai":
+        return _render_ai_section(allowed_features)
+    return SECTIONS[key]["text"]
+
+
+def text_index_for_user(
+    allowed_features: AbstractSet[str] = frozenset(),
+    *,
+    is_admin: bool = False,
+) -> str:
+    """نسخه‌ی متنی فهرست بخش‌های مجاز برای کاربر."""
+    alias_by_key: dict[str, str] = {}
+    for alias, key in ALIASES.items():
+        alias_by_key.setdefault(key, alias)
+    lines = [MAIN_TEXT, "", "<b>بخش‌ها:</b>"]
+    for row in get_visible_help_categories(allowed_features, is_admin=is_admin, parent="main"):
+        for key in row:
+            lines.append(
+                f"{SECTIONS[key]['title']} → <code>.راهنما {alias_by_key.get(key, key)}</code>"
+            )
+            for sub_row in get_visible_help_categories(allowed_features, is_admin=is_admin, parent=key):
+                for sub in sub_row:
+                    lines.append(
+                        f"   ↳ {SECTIONS[sub]['title']} → "
+                        f"<code>.راهنما {alias_by_key.get(sub, sub)}</code>"
+                    )
+    return "\n".join(lines)

@@ -107,14 +107,25 @@ def special_list_kb(rows: list[tuple[int, str]], page: int, pages: int,
     return InlineKeyboardMarkup(buttons)
 
 
-def special_card_kb(idx: int, kind: str, page: int, owner_id: int | None,
-                    username: str | None) -> InlineKeyboardMarkup:
+def special_card_kb(
+    idx: int,
+    kind: str,
+    page: int,
+    owner_id: int | None,
+    username: str | None,
+    *,
+    show_forward: bool = True,
+    show_monitor: bool = True,
+) -> InlineKeyboardMarkup:
     """دکمه‌های کارت: دامپ، لیسن، پروفایل مالک، بازگشت (به همان صفحه)"""
     buttons: list[list] = []
-    buttons.append([
-        styled_button("📥 دامپ این چت", callback_data=f"sp:f:{idx}", style="primary"),
-        styled_button("👂 لیسن (مانیتور)", callback_data=f"sp:m:{idx}", style="primary"),
-    ])
+    act_row = []
+    if show_forward:
+        act_row.append(styled_button("📥 دامپ این چت", callback_data=f"sp:f:{idx}", style="primary"))
+    if show_monitor:
+        act_row.append(styled_button("👂 لیسن (مانیتور)", callback_data=f"sp:m:{idx}", style="primary"))
+    if act_row:
+        buttons.append(act_row)
     row = []
     if owner_id:
         row.append(styled_button("👤 پروفایل مالک",
@@ -221,6 +232,32 @@ async def route_special_callbacks(update: Update,
         await q.answer("خطا", show_alert=True)
         return
 
+    if action == "noop":
+        await q.answer()
+        return
+
+    from core import entitlements
+    allowed = await entitlements.get_effective_features(user["id"])
+
+    if "user_info" not in allowed:
+        await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        try:
+            from bot.handlers import main_kb_for_user
+            from bot.texts import t
+            from database import db
+            tg_id = update.effective_user.id if update.effective_user else 0
+            name = (update.effective_user.first_name if update.effective_user else None) or "کاربر"
+            session = await db.get_session(user["id"])
+            await q.edit_message_text(
+                t("welcome", name=name),
+                reply_markup=await main_kb_for_user(
+                    tg_id, session is not None, db_user_id=user["id"]
+                ),
+            )
+        except Exception:
+            pass
+        return
+
     # ── خانه‌ی ویژگی‌های ویژه ──
     if action == "menu":
         await q.answer()
@@ -231,10 +268,6 @@ async def route_special_callbacks(update: Update,
     if action == "own":
         await q.answer()
         await _edit(q, OWN_MENU_TEXT, kb=special_menu_kb())
-        return
-
-    if action == "noop":
-        await q.answer()
         return
 
     # از این‌جا به بعد همه به لیست چت‌ها نیاز دارند
@@ -298,13 +331,23 @@ async def route_special_callbacks(update: Update,
         # نوع و صفحه را از وضعیت بگیر تا «بازگشت» به همان لیستِ قبلی برگردد
         kind = KIND_OF.get(item.get("kind"), st.get("kind") or "ch")
         page = st.get("page") or 0
-        kb = special_card_kb(idx, kind, page, res.get("owner_id"),
-                             getattr(item.get("entity"), "username", None))
+        kb = special_card_kb(
+            idx,
+            kind,
+            page,
+            res.get("owner_id"),
+            getattr(item.get("entity"), "username", None),
+            show_forward=("forward_channel" in allowed),
+            show_monitor=("channel_monitor" in allowed),
+        )
         await _edit(q, res["text"], kb=kb)
         return
 
     # ── دامپ: وصل شدن به جریان فوروارد موجود ──
     if action == "f":
+        if "forward_channel" not in allowed:
+            await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+            return
         idx = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
         from core import forwarder
         item = forwarder.get_dialog(user["id"], idx) if idx is not None else None
@@ -325,6 +368,9 @@ async def route_special_callbacks(update: Update,
 
     # ── لیسن: انتخاب مقصد ──
     if action == "m":
+        if "channel_monitor" not in allowed:
+            await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+            return
         idx = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
         from core import forwarder
         item = forwarder.get_dialog(user["id"], idx) if idx is not None else None
@@ -345,6 +391,9 @@ async def route_special_callbacks(update: Update,
 
     # ── لیسن: ساخت مسیر ──
     if action == "mg":
+        if "channel_monitor" not in allowed:
+            await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+            return
         idx = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else None
         mode = parts[3] if len(parts) > 3 else "saved"
         from core import forwarder

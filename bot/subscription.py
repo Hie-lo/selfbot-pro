@@ -19,7 +19,13 @@ from config import (
     RECEIPT_MAX_MB,
 )
 from bot.texts import t
-from bot.keyboards import plans_kb, plan_confirm_kb, back_kb, admin_review_kb
+from bot.keyboards import (
+    plans_kb,
+    plan_confirm_kb,
+    back_kb,
+    admin_review_kb,
+    get_effective_plan_price,
+)
 from core.security import check_rate_limit, is_subscription_active
 from database import db
 
@@ -40,11 +46,21 @@ async def check_subscription(user: dict) -> bool:
     return is_subscription_active(user)
 
 
-def plans_summary() -> str:
+async def _user_tier_dict(user: dict | None) -> dict | None:
+    if not user:
+        return None
+    slug = user.get("tier_slug")
+    if not slug:
+        return None
+    return await db.get_tier(str(slug))
+
+
+def plans_summary(tier: dict | None = None) -> str:
     """لیست خوانا از پلن‌ها"""
     lines = []
-    for plan in PLANS.values():
-        lines.append(f"▪️ {plan['title']} — {plan['price']:,} تومان")
+    for key, plan in PLANS.items():
+        eff = get_effective_plan_price(key, tier, plan["price"])
+        lines.append(f"▪️ {plan['title']} — {eff:,} تومان")
     return "\n".join(lines)
 
 
@@ -71,6 +87,7 @@ async def cb_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = await get_or_create_user(update)
 
     has_sub = await check_subscription(user)
+    tier = await _user_tier_dict(user)
 
     if has_sub:
         text = t(
@@ -82,13 +99,14 @@ async def cb_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ).days
         text += f"\n⏳ روزهای باقی‌مانده: {days_left}"
     else:
-        text = t("no_subscription", price=f"{PLANS['1m']['price']:,}")
+        eff_1m = get_effective_plan_price("1m", tier, PLANS["1m"]["price"])
+        text = t("no_subscription", price=f"{eff_1m:,}")
 
-    text += "\n\n" + t("sub_choose_plan", plans=plans_summary())
+    text += "\n\n" + t("sub_choose_plan", plans=plans_summary(tier=tier))
 
     await query.edit_message_text(
         text,
-        reply_markup=plans_kb(PLANS),
+        reply_markup=plans_kb(PLANS, tier=tier),
         parse_mode="HTML",
     )
 
@@ -106,6 +124,10 @@ async def cb_buy_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    user = await db.get_user(update.effective_user.id) if update.effective_user else None
+    tier = await _user_tier_dict(user)
+    eff_price = get_effective_plan_price(plan_key, tier, plan["price"])
+
     # نکته: برای خرید اشتراک نیازی به اکانت متصل نیست
     # (کاربر جدید تا اشتراک نداشته باشد اجازه اتصال ندارد)
     bank = f"\n🏛 بانک: <b>{html.escape(BANK_NAME)}</b>" if BANK_NAME else ""
@@ -114,7 +136,7 @@ async def cb_buy_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         t(
             "sub_plan_detail",
             title=plan["title"],
-            price=f"{plan['price']:,}",
+            price=f"{eff_price:,}",
             days=plan["days"],
             card=html.escape(CARD_NUMBER),
             holder=html.escape(CARD_HOLDER),
@@ -153,11 +175,14 @@ async def cb_send_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    tier = await _user_tier_dict(user)
+    eff_price = get_effective_plan_price(plan_key, tier, plan["price"])
+
     context.user_data["awaiting_receipt"] = plan_key
     context.user_data["receipt_plan_title"] = plan["title"]
 
     await query.edit_message_text(
-        t("sub_ask_receipt", title=plan["title"], price=f"{plan['price']:,}"),
+        t("sub_ask_receipt", title=plan["title"], price=f"{eff_price:,}"),
         reply_markup=back_kb("subscription"),
         parse_mode="HTML",
     )
@@ -170,7 +195,7 @@ async def cb_send_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """دریافت عکس رسید و ارسال به ادمین"""
-    from bot.handlers import get_or_create_user, main_kb
+    from bot.handlers import get_or_create_user, main_kb_for_user
 
     user = await get_or_create_user(update)
     plan_key = context.user_data.get("awaiting_receipt")
@@ -205,7 +230,11 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
     if size_mb > RECEIPT_MAX_MB:
         await msg.reply_text(
             f"❌ حجم عکس زیاد است (حداکثر {RECEIPT_MAX_MB} مگابایت).",
-            reply_markup=main_kb(update.effective_user.id, bool(await db.get_session(user["id"]))),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id,
+                bool(await db.get_session(user["id"])),
+                db_user_id=user["id"],
+            ),
         )
         context.user_data.pop("awaiting_receipt", None)
         return
@@ -213,20 +242,24 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
     if not check_rate_limit(user["telegram_id"], "receipt", 3, 3600):
         await msg.reply_text(
             "🚫 تعداد درخواست‌ها زیاد است. کمی بعد تلاش کنید.",
-            reply_markup=main_kb(update.effective_user.id, True),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, True, db_user_id=user["id"]
+            ),
         )
         return
 
     context.user_data.pop("awaiting_receipt", None)
 
     file_id = msg.photo[-1].file_id if msg.photo else msg.document.file_id
+    tier = await _user_tier_dict(user)
+    eff_price = get_effective_plan_price(plan_key, tier, plan["price"])
 
     # ── ثبت درخواست در DB ──
     req = await db.create_subscription_request(
         user_id=user["id"],
         plan_key=plan_key,
         plan_title=plan["title"],
-        price=plan["price"],
+        price=eff_price,
         days=plan["days"],
         receipt_chat_id=msg.chat_id,
         receipt_msg_id=msg.message_id,
@@ -236,13 +269,15 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
     if not req:
         await msg.reply_text(
             t("sub_already_pending"),
-            reply_markup=main_kb(update.effective_user.id, True),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, True, db_user_id=user["id"]
+            ),
         )
         return
 
     await db.audit_log(
         user["id"], "subscription_request",
-        f"#{req['id']} {plan_key} {plan['price']}",
+        f"#{req['id']} {plan_key} {eff_price}",
     )
 
     await msg.reply_text(
@@ -250,10 +285,12 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
             "sub_receipt_received",
             req_id=req["id"],
             title=plan["title"],
-            price=f"{plan['price']:,}",
+            price=f"{eff_price:,}",
         ),
         parse_mode="HTML",
-        reply_markup=main_kb(update.effective_user.id, True),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, True, db_user_id=user["id"]
+        ),
     )
 
     await notify_admin(context, req, msg, user)

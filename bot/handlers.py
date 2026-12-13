@@ -4,6 +4,7 @@
 import html
 import asyncio
 import logging
+from typing import AbstractSet
 from bot.keyboards import monitor_menu_kb, mon_confirm_delete_kb
 from telegram import Update
 from telegram.error import NetworkError, TimedOut, RetryAfter
@@ -99,8 +100,9 @@ from core.security import (
 )
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
 from bot.translate_panel import cb_translate_pick, inline_translate
+from bot.user_profile import cb_user_profile
 from core.crypto import encrypt, decrypt
-from core import client_manager, access
+from core import client_manager, access, entitlements
 
 logger = logging.getLogger("bot.handlers")
 
@@ -117,10 +119,36 @@ logger = logging.getLogger("bot.handlers")
 # ═══════════════════════════════════
 
 
-def main_kb(tg_id: int, has_account: bool):
-    """منوی اصلی — دکمه پنل ادمین فقط برای ادمین"""
+def main_kb(
+    tg_id: int,
+    has_account: bool,
+    *,
+    allowed_features: AbstractSet[str] = frozenset(),
+):
+    """منوی اصلی fail-closed — برای ساخت async از main_kb_for_user استفاده کنید."""
     from bot.keyboards import main_menu_kb
-    return main_menu_kb(has_account, is_admin=is_admin_id(tg_id))
+    return main_menu_kb(
+        has_account,
+        is_admin=is_admin_id(tg_id),
+        allowed_features=allowed_features,
+    )
+
+
+async def main_kb_for_user(
+    tg_id: int,
+    has_account: bool,
+    db_user_id: int | None = None,
+):
+    """ساخت منوی اصلی فیلترشده بر اساس سطح و دسترسی‌های مؤثر کاربر."""
+    uid = db_user_id
+    if uid is None:
+        user = await db.get_user(tg_id)
+        uid = user["id"] if user else None
+    if uid is None:
+        allowed: AbstractSet[str] = frozenset()
+    else:
+        allowed = await entitlements.get_effective_features(int(uid))
+    return main_kb(tg_id, has_account, allowed_features=allowed)
 
 
 async def get_or_create_user(update: Update) -> dict:
@@ -169,7 +197,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = await db.get_session(user["id"])
     await update.message.reply_text(
         t("welcome", name=name),
-        reply_markup=main_kb(update.effective_user.id, session is not None),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, session is not None, db_user_id=user["id"]
+        ),
     )
 
 
@@ -186,7 +216,9 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = update.effective_user.first_name or "کاربر"
     await query.edit_message_text(
         t("welcome", name=name),
-        reply_markup=main_kb(update.effective_user.id, session is not None),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, session is not None, db_user_id=user["id"]
+        ),
     )
 
 
@@ -217,7 +249,9 @@ async def cb_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     plan_text = "✅ فعال" if has_sub else "❌ ندارید"
     await query.edit_message_text(
         t("panel_title", status=status, plan=plan_text),
-        reply_markup=main_kb(update.effective_user.id, True),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, True, db_user_id=user["id"]
+        ),
     )
 
 
@@ -241,11 +275,12 @@ async def cb_features(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not session:
         await query.edit_message_text(t("error_no_account"), reply_markup=back_kb())
         return
+    allowed = await entitlements.get_effective_features(user["id"])
     features = await db.get_features(user["id"])
     enabled_map = {f["feature_name"]: f["is_enabled"] for f in features}
     await query.edit_message_text(
         "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
-        reply_markup=features_kb(enabled_map),
+        reply_markup=features_kb(enabled_map, allowed_features=allowed),
         parse_mode="Markdown",
     )
 
@@ -277,6 +312,32 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("❌ این قابلیت پشتیبانی نمی‌شود", show_alert=True)
         return
 
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        allowed = await entitlements.get_effective_features(user["id"])
+        features = await db.get_features(user["id"])
+        enabled_map = {f["feature_name"]: f["is_enabled"] for f in features}
+        session = await db.get_session(user["id"])
+        from bot.keyboards import ALWAYS_ON_FEATURES, TOGGLEABLE_FEATURES
+        vis_keys = {f[0] for f in ALWAYS_ON_FEATURES + TOGGLEABLE_FEATURES}
+        if allowed & vis_keys:
+            await query.edit_message_text(
+                "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
+                reply_markup=features_kb(enabled_map, allowed_features=allowed),
+                parse_mode="Markdown",
+            )
+        else:
+            name = update.effective_user.first_name or "کاربر"
+            await query.edit_message_text(
+                t("welcome", name=name),
+                reply_markup=main_kb(
+                    update.effective_user.id,
+                    session is not None,
+                    allowed_features=allowed,
+                ),
+            )
+        return
+
     client = await get_client(user["id"])
     if not client:
         await query.answer("❌ اکانت متصل نیست", show_alert=True)
@@ -306,10 +367,11 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
     fname = ALL_FEATURES.get(feature_name, feature_name)
     await query.answer(f"{'✅' if new_state else '❌'} {fname}", show_alert=False)
 
+    allowed = await entitlements.get_effective_features(user["id"])
     enabled_map[feature_name] = new_state
     await query.edit_message_text(
         "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
-        reply_markup=features_kb(enabled_map),
+        reply_markup=features_kb(enabled_map, allowed_features=allowed),
         parse_mode="Markdown",
     )
 
@@ -327,9 +389,20 @@ async def cb_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not session:
         await query.edit_message_text(t("error_no_account"), reply_markup=back_kb())
         return
+    allowed = await entitlements.get_effective_features(user["id"])
     await query.edit_message_text(
         "📂 **مسیر ذخیره‌سازی**\n\nبرای هر قابلیت مقصد را مشخص کنید:",
-        reply_markup=storage_menu_kb(),
+        reply_markup=storage_menu_kb(allowed_features=allowed),
+        parse_mode="Markdown",
+    )
+
+
+async def _deny_storage_stale(query, update, user: dict) -> None:
+    await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+    allowed = await entitlements.get_effective_features(user["id"])
+    await query.edit_message_text(
+        "📂 **مسیر ذخیره‌سازی**\n\nبرای هر قابلیت مقصد را مشخص کنید:",
+        reply_markup=storage_menu_kb(allowed_features=allowed),
         parse_mode="Markdown",
     )
 
@@ -342,8 +415,11 @@ async def cb_storage_feature(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if feature_name not in valid_storage:
         await query.answer("❌ قابلیت نامعتبر است", show_alert=True)
         return
-    await query.answer()
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await _deny_storage_stale(query, update, user)
+        return
+    await query.answer()
     target = await db.get_storage_target(user["id"], feature_name)
     current = "تنظیم نشده"
     if target:
@@ -358,13 +434,17 @@ async def cb_storage_feature(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def cb_storage_target_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     try:
         feature_name = extract_storage_feature(query.data, "_saved")
     except ValueError:
+        await query.answer()
         await query.edit_message_text(t("error_general"), reply_markup=back_kb("storage"))
         return
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await _deny_storage_stale(query, update, user)
+        return
+    await query.answer()
     me_id = update.effective_user.id
     client = await client_manager.get_client(user["id"])
     if client:
@@ -391,16 +471,20 @@ async def cb_storage_target_saved(update: Update, context: ContextTypes.DEFAULT_
 # ============================================================
 async def cb_storage_target_custom(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()  # پاسخ فوری به تلگرام برای جلوگیری از لودینگ دکمه
-
     try:
         feature_name = extract_storage_feature(query.data, "_custom")
     except ValueError:
+        await query.answer()
         await query.edit_message_text(
             t("error_general"),
             reply_markup=back_kb("storage"),
         )
         return
+    user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await _deny_storage_stale(query, update, user)
+        return
+    await query.answer()  # پاسخ فوری به تلگرام برای جلوگیری از لودینگ دکمه
 
     context.user_data["awaiting_storage_target"] = feature_name
     safe_feature = html.escape(feature_name)
@@ -429,13 +513,17 @@ STORAGE_OWN_PER_PAGE = 8
 
 async def cb_storage_target_owned(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data  # starget_{feature}_own
     feature_name = data[len("starget_"):-len("_own")]
     if feature_name not in [k for k,_ in __import__("bot.keyboards", fromlist=["STORAGE_FEATURES"]).STORAGE_FEATURES]:
+        await query.answer()
         await query.edit_message_text(t("error_general"), reply_markup=back_kb("storage"))
         return
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await _deny_storage_stale(query, update, user)
+        return
+    await query.answer()
     from core import forwarder as fw
     try:
         items = await fw.load_dialogs(user["id"])
@@ -461,15 +549,19 @@ async def cb_storage_target_owned(update: Update, context: ContextTypes.DEFAULT_
 
 async def cb_storage_owned_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     import re
     m = re.match(r"^starget_(.+)_own_p(\d+)$", query.data)
     if not m:
+        await query.answer()
         await query.edit_message_text(t("error_general"), reply_markup=back_kb("storage"))
         return
     feature_name, page_str = m.group(1), m.group(2)
     page = int(page_str)
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await _deny_storage_stale(query, update, user)
+        return
+    await query.answer()
     from core import forwarder as fw
     try:
         items = await fw.load_dialogs(user["id"])
@@ -503,6 +595,9 @@ async def cb_storage_owned_pick(update: Update, context: ContextTypes.DEFAULT_TY
     feature_name, idx_str = m.group(1), m.group(2)
     idx = int(idx_str)
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        await _deny_storage_stale(query, update, user)
+        return
     from core import forwarder as fw
     from telethon import utils
     item = fw.get_dialog(user["id"], idx)
@@ -556,6 +651,17 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
     if not feature_name:
         return
 
+    if not await entitlements.is_feature_allowed(user["id"], feature_name):
+        context.user_data.pop("awaiting_storage_target", None)
+        session = await db.get_session(user["id"])
+        await update.message.reply_text(
+            "⛔ این بخش در دسترس نیست.",
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, session is not None, db_user_id=user["id"]
+            ),
+        )
+        return
+
     text = update.message.text.strip()
     safe_text = html.escape(text)
 
@@ -580,7 +686,9 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
     if not client:
         await update.message.reply_text(
             "❌ اکانت متصل نیست. ابتدا اکانت خود را وصل کنید.",
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         context.user_data.pop("awaiting_storage_target", None)
         return
@@ -649,7 +757,9 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
         f"✅ مسیر ذخیره‌سازی «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
         f"📂 نام مقصد: <b>{safe_title}</b>\n"
         f"🆔 آیدی عددی: <code>{target_id}</code>",
-        reply_markup=main_kb(update.effective_user.id, True),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, True, db_user_id=user["id"]
+        ),
         parse_mode="HTML",
     )
 
@@ -726,7 +836,9 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await safe_send(
             update.effective_chat,
             t("login_failed", error=str(e)),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         context.user_data.clear()
         return
@@ -737,7 +849,9 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await safe_send(
             update.effective_chat,
             t("login_failed", error="خطا در ارسال کد"),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         return
 
@@ -812,7 +926,9 @@ async def cb_code_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.edit_message_text(
         "❌ ورود لغو شد.",
-        reply_markup=main_kb(update.effective_user.id, False),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, False, db_user_id=user["id"]
+        ),
     )
 
 
@@ -836,7 +952,9 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         context.user_data.clear()
         await query.edit_message_text(
             t("login_failed", error=str(e)),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         return
     except Exception as e:
@@ -845,7 +963,9 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         context.user_data.clear()
         await query.edit_message_text(
             t("login_failed", error="کد اشتباه یا منقضی شده"),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         return
 
@@ -862,13 +982,17 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         await _finalize_and_save(user, context)
         await query.edit_message_text(
             t("login_success"),
-            reply_markup=main_kb(update.effective_user.id, True),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, True, db_user_id=user["id"]
+            ),
         )
     except Exception as e:
         logger.error(f"Finalize failed user {user['id']}: {type(e).__name__}: {e}")
         await query.edit_message_text(
             t("login_failed", error="خطا در ذخیره سشن"),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
 
 
@@ -973,7 +1097,9 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_send(
             update.effective_chat,
             t("login_failed", error="رمز دوعاملی اشتباه"),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         return
 
@@ -982,14 +1108,18 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_send(
             update.effective_chat,
             t("login_success"),
-            reply_markup=main_kb(update.effective_user.id, True),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, True, db_user_id=user["id"]
+            ),
         )
     except Exception as e:
         logger.error(f"Finalize 2FA failed user {user['id']}: {type(e).__name__}: {e}")
         await safe_send(
             update.effective_chat,
             t("login_failed", error="خطا در ذخیره سشن"),
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
 
 
@@ -1070,7 +1200,9 @@ async def cb_confirm_disconnect(update: Update, context: ContextTypes.DEFAULT_TY
     await db.audit_log(user["id"], "disconnect", "logout")
     await query.edit_message_text(
         "✅ اکانت قطع شد و session سلف‌بات از تلگرام هم خارج شد.",
-        reply_markup=main_kb(update.effective_user.id, False),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, False, db_user_id=user["id"]
+        ),
     )
 
 
@@ -1103,7 +1235,9 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = await db.get_session(user["id"])
     await update.message.reply_text(
         "❌ عملیات لغو شد.",
-        reply_markup=main_kb(update.effective_user.id, session is not None),
+        reply_markup=await main_kb_for_user(
+            update.effective_user.id, session is not None, db_user_id=user["id"]
+        ),
     )
 
 # ═══════════════════════════════════
@@ -1181,9 +1315,12 @@ STATE_MON_DEST = 11
 async def cb_monitor_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """نمایش لیست مسیرهای مانیتور"""
     query = update.callback_query
+    user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        await _deny_storage_stale(query, update, user)
+        return
     await query.answer()
 
-    user = await get_or_create_user(update)
     routes = await db.get_all_channel_routes(user["id"])
 
     await query.edit_message_text(
@@ -1205,6 +1342,9 @@ async def cb_mon_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("❌ شناسه مسیر نامعتبر است", show_alert=True)
         return
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        await _deny_storage_stale(query, update, user)
+        return
 
     new_state = await db.toggle_channel_route(user["id"], src_id)
     status = "فعال ✅" if new_state else "غیرفعال ❌"
@@ -1240,6 +1380,10 @@ async def cb_mon_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await query.answer("❌ شناسه مسیر نامعتبر است", show_alert=True)
         return
+    user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        await _deny_storage_stale(query, update, user)
+        return
     await query.answer()
     await query.edit_message_text(
         f"⚠️ آیا مسیر مانیتور `{src_id}` حذف شود?",
@@ -1257,6 +1401,9 @@ async def cb_mon_confirm_del(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.answer("❌ شناسه مسیر نامعتبر است", show_alert=True)
         return
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        await _deny_storage_stale(query, update, user)
+        return
 
     await db.delete_channel_route(user["id"], src_id)
 
@@ -1285,6 +1432,9 @@ async def cb_mon_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """شروع اضافه کردن مسیر جدید"""
     query = update.callback_query
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        await _deny_storage_stale(query, update, user)
+        return
     if not await check_subscription(user):
         await query.answer("❌ اشتراک فعال ندارید", show_alert=True)
         return
@@ -1303,6 +1453,20 @@ async def cb_mon_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """دریافت کانال منبع"""
+    user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        context.user_data.pop("awaiting_mon_source", None)
+        context.user_data.pop("awaiting_mon_dest", None)
+        context.user_data.pop("mon_source_ref", None)
+        session = await db.get_session(user["id"])
+        await update.message.reply_text(
+            "⛔ این بخش در دسترس نیست.",
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, session is not None, db_user_id=user["id"]
+            ),
+        )
+        return
+
     text = update.message.text.strip()
     safe_text = html.escape(text)
 
@@ -1334,6 +1498,19 @@ async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_
 async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """دریافت مقصد و ثبت مسیر"""
     user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+        context.user_data.pop("awaiting_mon_source", None)
+        context.user_data.pop("awaiting_mon_dest", None)
+        context.user_data.pop("mon_source_ref", None)
+        session = await db.get_session(user["id"])
+        await update.message.reply_text(
+            "⛔ این بخش در دسترس نیست.",
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, session is not None, db_user_id=user["id"]
+            ),
+        )
+        return
+
     src_ref = context.user_data.get("mon_source_ref", "")
     dst_ref = update.message.text.strip()
 
@@ -1341,7 +1518,9 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
     if not src_ref:
         await update.message.reply_text(
             "❌ منبع مشخص نیست. از اول شروع کنید.",
-            reply_markup=main_kb(update.effective_user.id, True),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, True, db_user_id=user["id"]
+            ),
         )
         context.user_data.clear()
         return
@@ -1361,7 +1540,9 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
     if not client:
         await update.message.reply_text(
             "❌ اکانت متصل نیست.",
-            reply_markup=main_kb(update.effective_user.id, False),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, False, db_user_id=user["id"]
+            ),
         )
         context.user_data.clear()
         return
@@ -1393,7 +1574,9 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
             f"✅ مسیر ثبت شد:\n"
             f"📥 منبع: <b>{safe_src_title}</b>\n"
             f"📤 مقصد: <b>{safe_dst_title}</b>",
-            reply_markup=main_kb(update.effective_user.id, True),
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, True, db_user_id=user["id"]
+            ),
             parse_mode="HTML",
         )
         logger.info(f"Monitor route added: {src_id} -> {dst_id}")
@@ -1682,6 +1865,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_mon_confirm_del, pattern=r"^mon_confirm_del_"))
 
     # سایر
+    app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
     app.add_handler(CallbackQueryHandler(cb_status, pattern="^status$"))
     app.add_handler(CallbackQueryHandler(cb_disconnect, pattern="^disconnect$"))

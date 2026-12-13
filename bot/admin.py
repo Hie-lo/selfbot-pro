@@ -20,7 +20,7 @@ from bot.keyboards import (
 )
 from bot.subscription import is_admin, check_subscription
 from core.security import calc_plan_expiry
-from core import access, loyalty
+from core import access, entitlements, loyalty
 from database import db
 
 logger = logging.getLogger("bot.admin")
@@ -416,15 +416,18 @@ async def render_admin_user(query, db_user_id: int):
     except Exception as e:
         logger.debug(f"loyalty summary line skipped: {e}")
 
+    ai_reply_on = await entitlements.is_feature_allowed(user["id"], "ai_reply")
+    ai_prompt_on = await entitlements.is_feature_allowed(user["id"], "ai_prompt")
+
     await query.edit_message_text(
         base_text,
         reply_markup=admin_user_kb(
             user["telegram_id"],
             bool(user.get("is_banned")),
             PLANS,
-            has_ai_access=bool(user.get("has_ai_access")),
+            has_ai_access=ai_reply_on,
             user_id=user["id"],
-            has_ai_prompt_access=bool(user.get("has_ai_prompt_access")),
+            has_ai_prompt_access=ai_prompt_on,
         ),
         parse_mode="HTML",
     )
@@ -557,10 +560,11 @@ async def cb_admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await render_admin_user(query, user["id"])
 
 
-async def _handle_admin_flag_toggle(
+async def _handle_admin_ai_entitlement_toggle(
     update: Update,
     prefix: str,
-    toggle_fn,
+    feature_key: str,
+    legacy_col: str,
     audit_key: str,
     on_alert: str,
     off_alert: str,
@@ -578,22 +582,36 @@ async def _handle_admin_flag_toggle(
     if not user:
         await query.answer("❌ کاربر پیدا نشد", show_alert=True)
         return
-    new_state = await toggle_fn(user["id"])
+
+    detail = await entitlements.get_feature_resolution_detail(user["id"], feature_key)
+    source = detail.get("source")
+    if source == "global_disabled":
+        await query.answer("⛔ این قابلیت توسط کلید سراسری خاموش است.", show_alert=True)
+        return
+    if source == "admin":
+        await query.answer("👑 ادمین همیشه به این قابلیت دسترسی دارد.", show_alert=True)
+        return
+
+    new_state = not bool(detail.get("allowed"))
+    mode = "allow" if new_state else "deny"
+    await db.set_user_feature_override(user["id"], feature_key, mode)
+    await db.update_user(user["telegram_id"], **{legacy_col: new_state})
     await db.audit_log(
         user["id"],
         audit_key,
-        f"new_state={new_state} by {update.effective_user.id}",
+        f"new_state={new_state} mode={mode} by {update.effective_user.id}",
     )
     await query.answer(on_alert if new_state else off_alert, show_alert=True)
     await render_admin_user(query, user["id"])
 
 
 async def cb_admin_ai_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """تغییر وضعیت دسترسی AI یک کاربر از پنل ادمین"""
-    await _handle_admin_flag_toggle(
+    """تغییر وضعیت دسترسی AI یک کاربر از پنل ادمین (همگام با override)"""
+    await _handle_admin_ai_entitlement_toggle(
         update,
         "admai_",
-        db.toggle_ai_access,
+        "ai_reply",
+        "has_ai_access",
         "admin_ai_access",
         "🟢 دسترسی AI فعال شد",
         "🔴 دسترسی AI غیرفعال شد",
@@ -601,11 +619,12 @@ async def cb_admin_ai_access(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def cb_admin_ai_prompt_access(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """تغییر وضعیت دسترسی پرامپت مستقیم AI (.ai / .پرامپت) از پنل ادمین"""
-    await _handle_admin_flag_toggle(
+    """تغییر وضعیت دسترسی پرامپت مستقیم AI (.ai / .پرامپت) از پنل ادمین (همگام با override)"""
+    await _handle_admin_ai_entitlement_toggle(
         update,
         "adm_ai_prompt:",
-        db.toggle_ai_prompt_access,
+        "ai_prompt",
+        "has_ai_prompt_access",
         "admin_ai_prompt_access",
         "✨ دسترسی پرامپت AI فعال شد",
         "🔴 دسترسی پرامپت AI غیرفعال شد",

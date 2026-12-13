@@ -2,29 +2,47 @@
 کیبوردهای inline ربات
 """
 
+from typing import AbstractSet
+
 from telegram import InlineKeyboardMarkup
 from bot.ui_theme import styled_button
 
 
 # ═══════ منوی اصلی ═══════
 
-def main_menu_kb(has_account: bool = False, is_admin: bool = False) -> InlineKeyboardMarkup:
+def main_menu_kb(
+    has_account: bool = False,
+    is_admin: bool = False,
+    *,
+    allowed_features: AbstractSet[str] = frozenset(),
+) -> InlineKeyboardMarkup:
     buttons = []
     if has_account:
-        # توجه: دکمه‌ی «⚙️ پنل مدیریت» (callback=panel) عمداً حذف شده؛ همان
-        # محتوا را پیام اصلی همین منو نشان می‌دهد و زدنش تغییری ایجاد نمی‌کرد.
-        # پنل داخل چت هم با دستور «.پنل» در دسترس است.
-        buttons.append([
-            styled_button("🧩 قابلیت‌ها", callback_data="features"),
-            styled_button("📂 ذخیره‌سازی", callback_data="storage"),
-        ])
-        buttons.append([
-            styled_button("🧠 هوش مصنوعی", callback_data="ai:menu", style="primary"),
-        ])
-        buttons.append([
-            styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary"),
-            styled_button("⭐ ویژگی‌های ویژه", callback_data="sp:menu", style="primary"),
-        ])
+        always_keys = {f[0] for f in ALWAYS_ON_FEATURES}
+        toggle_keys = {f[0] for f in TOGGLEABLE_FEATURES}
+        storage_keys = {f[0] for f in STORAGE_FEATURES} | {"channel_monitor"}
+
+        row1 = []
+        if allowed_features & (always_keys | toggle_keys):
+            row1.append(styled_button("🧩 قابلیت‌ها", callback_data="features"))
+        if allowed_features & storage_keys:
+            row1.append(styled_button("📂 ذخیره‌سازی", callback_data="storage"))
+        if row1:
+            buttons.append(row1)
+
+        if "ai_reply" in allowed_features:
+            buttons.append([
+                styled_button("🧠 هوش مصنوعی", callback_data="ai:menu", style="primary"),
+            ])
+
+        row3 = []
+        if "forward_channel" in allowed_features:
+            row3.append(styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary"))
+        if "user_info" in allowed_features:
+            row3.append(styled_button("⭐ ویژگی‌های ویژه", callback_data="sp:menu", style="primary"))
+        if row3:
+            buttons.append(row3)
+
         buttons.append([
             styled_button("📊 وضعیت", callback_data="status"),
             styled_button("🔌 قطع اکانت", callback_data="disconnect", style="danger"),
@@ -33,6 +51,9 @@ def main_menu_kb(has_account: bool = False, is_admin: bool = False) -> InlineKey
         buttons.append([
             styled_button("🔗 اتصال اکانت", callback_data="connect", style="primary"),
         ])
+    buttons.append([
+        styled_button("👤 پروفایل من", callback_data="user_profile", style="primary"),
+    ])
     buttons.append([
         styled_button("💎 اشتراک", callback_data="subscription"),
         styled_button("📖 راهنما", callback_data="help"),
@@ -118,37 +139,43 @@ TOGGLEABLE_FEATURES = [
 ALL_FEATURES = {f[0]: f[1] for f in ALWAYS_ON_FEATURES + TOGGLEABLE_FEATURES}
 
 
-def features_kb(enabled_features: dict) -> InlineKeyboardMarkup:
+def features_kb(
+    enabled_features: dict,
+    *,
+    allowed_features: AbstractSet[str] = frozenset(),
+) -> InlineKeyboardMarkup:
     buttons = []
 
-    # همیشه روشن
-    buttons.append([
-        styled_button("── همیشه فعال ──", callback_data="noop"),
-    ])
-    for feat_key, feat_name, cmd in ALWAYS_ON_FEATURES:
-        cmd_text = f" ({cmd})" if cmd else ""
+    visible_always = [f for f in ALWAYS_ON_FEATURES if f[0] in allowed_features]
+    if visible_always:
         buttons.append([
-            styled_button(
-                f"✅ {feat_name}{cmd_text}",
-                callback_data="noop",
-            )
+            styled_button("── همیشه فعال ──", callback_data="noop"),
         ])
+        for feat_key, feat_name, cmd in visible_always:
+            cmd_text = f" ({cmd})" if cmd else ""
+            buttons.append([
+                styled_button(
+                    f"✅ {feat_name}{cmd_text}",
+                    callback_data="noop",
+                )
+            ])
 
-    # قابل تنظیم
-    buttons.append([
-        styled_button("── قابل تنظیم ──", callback_data="noop"),
-    ])
-    for feat_key, feat_name, cmd in TOGGLEABLE_FEATURES:
-        is_on = enabled_features.get(feat_key, False)
-        status = "✅" if is_on else "❌"
-        cmd_text = f" ({cmd})" if cmd else ""
+    visible_toggleable = [f for f in TOGGLEABLE_FEATURES if f[0] in allowed_features]
+    if visible_toggleable:
         buttons.append([
-            styled_button(
-                f"{status} {feat_name}{cmd_text}",
-                callback_data=f"toggle_{feat_key}",
-                style="success" if is_on else None,
-            )
+            styled_button("── قابل تنظیم ──", callback_data="noop"),
         ])
+        for feat_key, feat_name, cmd in visible_toggleable:
+            is_on = enabled_features.get(feat_key, False)
+            status = "✅" if is_on else "❌"
+            cmd_text = f" ({cmd})" if cmd else ""
+            buttons.append([
+                styled_button(
+                    f"{status} {feat_name}{cmd_text}",
+                    callback_data=f"toggle_{feat_key}",
+                    style="success" if is_on else None,
+                )
+            ])
 
     buttons.append([
         styled_button("🔙 بازگشت", callback_data="back_main"),
@@ -166,22 +193,24 @@ STORAGE_FEATURES = [
 ]
 
 
-def storage_menu_kb() -> InlineKeyboardMarkup:
+def storage_menu_kb(*, allowed_features: AbstractSet[str] = frozenset()) -> InlineKeyboardMarkup:
     buttons = []
     for feat_key, feat_name in STORAGE_FEATURES:
+        if feat_key not in allowed_features:
+            continue
         buttons.append([
             styled_button(
                 f"📂 {feat_name}",
                 callback_data=f"storage_{feat_key}",
             )
         ])
-    # مانیتور کانال جداست
-    buttons.append([
-        styled_button(
-            "📡 مانیتور کانال (per-channel)",
-            callback_data="storage_monitor_menu",
-        )
-    ])
+    if "channel_monitor" in allowed_features:
+        buttons.append([
+            styled_button(
+                "📡 مانیتور کانال (per-channel)",
+                callback_data="storage_monitor_menu",
+            )
+        ])
     buttons.append([
         styled_button("🔙 بازگشت", callback_data="back_main"),
     ])
@@ -301,11 +330,26 @@ def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
 
 # ═══════ خرید اشتراک ═══════
 
-def plans_kb(plans: dict, price_suffix: str = "تومان") -> InlineKeyboardMarkup:
+def get_effective_plan_price(plan_key: str, tier: dict | None, base_price: int) -> int:
+    """قیمت موثر پلن با اعمال قیمت ماهانه سطح کاربر (در صورت > 0)."""
+    if plan_key == "1m" and tier is not None:
+        tier_price = int(tier.get("price_toman") or 0)
+        if tier_price > 0:
+            return tier_price
+    return int(base_price)
+
+
+def plans_kb(
+    plans: dict,
+    price_suffix: str = "تومان",
+    *,
+    tier: dict | None = None,
+) -> InlineKeyboardMarkup:
     """لیست پلن‌های قابل خرید"""
     buttons = []
     for key, plan in plans.items():
-        price = f"{plan['price']:,}"
+        eff = get_effective_plan_price(key, tier, plan["price"])
+        price = f"{eff:,}"
         buttons.append([
             styled_button(
                 f"💎 {plan['title']} — {price} {price_suffix}",

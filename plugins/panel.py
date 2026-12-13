@@ -17,7 +17,8 @@ import psutil
 from telethon import events
 
 from bot import help_content as H
-from core import runtime
+from config import ADMIN_TELEGRAM_ID
+from core import entitlements, runtime
 from database import db
 from plugins.base import BasePlugin
 
@@ -89,6 +90,25 @@ class PanelPlugin(BasePlugin):
     description = "پنل و راهنما"
     always_on = True
 
+    async def _panel_access(self) -> tuple[set[str], bool]:
+        try:
+            allowed = await entitlements.get_effective_features(self.user_id)
+        except Exception:
+            allowed = set()
+        is_adm = False
+        try:
+            u = await db.get_user_by_db_id(self.user_id)
+            is_adm = bool(u and ADMIN_TELEGRAM_ID and u.get("telegram_id") == ADMIN_TELEGRAM_ID)
+        except Exception:
+            pass
+        return allowed, is_adm
+
+    @staticmethod
+    def _is_visible_feature(feat_key: str, allowed, is_adm: bool) -> bool:
+        if feat_key == "emoji_id" and not is_adm:
+            return False
+        return feat_key in allowed
+
     async def start(self):
         # ثبت آیدی اکانت برای مجاز بودن inline query راهنما
         try:
@@ -103,25 +123,40 @@ class PanelPlugin(BasePlugin):
             if not event.out:
                 return
 
+            allowed, is_adm = await self._panel_access()
             features = await db.get_features(self.user_id)
             enabled = {f["feature_name"] for f in features if f["is_enabled"]}
 
-            text = "⚙️ **پنل مدیریت**\n\n── همیشه فعال ──\n"
-            for key in FEATURE_NAMES:
-                if key in ALWAYS_ON:
-                    text += f"  ✅ {FEATURE_NAMES[key]}\n"
+            always_lines = [
+                f"  ✅ {FEATURE_NAMES[key]}\n"
+                for key in FEATURE_NAMES
+                if key in ALWAYS_ON and self._is_visible_feature(key, allowed, is_adm)
+            ]
+            toggle_keys = [
+                key
+                for key in FEATURE_NAMES
+                if key not in ALWAYS_ON and self._is_visible_feature(key, allowed, is_adm)
+            ]
+            toggle_lines = [
+                f"  {'✅' if key in enabled else '❌'} {FEATURE_NAMES[key]}\n"
+                for key in toggle_keys
+            ]
 
-            text += "\n── قابل تنظیم ──\n"
-            for key, fname in FEATURE_NAMES.items():
-                if key in ALWAYS_ON:
-                    continue
-                status = "✅" if key in enabled else "❌"
-                text += f"  {status} {fname}\n"
+            text = "⚙️ **پنل مدیریت**\n"
+            if always_lines:
+                text += "\n── همیشه فعال ──\n" + "".join(always_lines)
+            if toggle_lines:
+                text += "\n── قابل تنظیم ──\n" + "".join(toggle_lines)
 
+            text += "\n── دستورات ──\n"
+            if toggle_keys:
+                sample = next(
+                    (k for k, v in _MANUAL_NAMES.items() if v == toggle_keys[0]),
+                    "ضد حذف",
+                )
+                text += f"  `.روشن {sample}` — روشن کردن\n"
+                text += f"  `.خاموش {sample}` — خاموش کردن\n"
             text += (
-                "\n── دستورات ──\n"
-                "  `.روشن ضد حذف` — روشن کردن\n"
-                "  `.خاموش ضد حذف` — خاموش کردن\n"
                 "  `.راهنما` — راهنمای کامل دکمه‌ای\n"
                 "  `.وضعیت` — وضعیت سرور\n"
             )
@@ -136,13 +171,15 @@ class PanelPlugin(BasePlugin):
         async def help_cmd(event):
             if not event.out:
                 return
+            allowed, is_adm = await self._panel_access()
             arg = (event.pattern_match.group(1) or "").strip()
             key = "main"
             if arg:
-                key = H.resolve_section(arg)
+                key = H.resolve_section_for_user(arg, allowed, is_admin=is_adm)
                 if not key:
                     await event.edit(
-                        f"❓ بخش «{arg[:40]}» پیدا نشد.\n\n" + H.text_index(),
+                        f"❓ بخش «{arg[:40]}» پیدا نشد.\n\n"
+                        + H.text_index_for_user(allowed, is_admin=is_adm),
                         parse_mode="html",
                     )
                     return
@@ -153,10 +190,10 @@ class PanelPlugin(BasePlugin):
 
             # حالت متنی (inline mode ربات خاموش است یا در دسترس نیست)
             if key == "main":
-                text = H.text_index()
+                text = H.text_index_for_user(allowed, is_admin=is_adm)
             else:
                 text = (
-                    H.section_text(key)
+                    H.section_text_for_user(key, allowed, is_admin=is_adm)
                     + "\n\n──────────────\n📖 فهرست بخش‌ها: <code>.راهنما</code>"
                 )
             text += f"\n\n<i>⚠️ نسخه‌ی دکمه‌ای در دسترس نبود: {reason}</i>"
@@ -174,8 +211,9 @@ class PanelPlugin(BasePlugin):
 
             feat_name = event.pattern_match.group(1).strip()
             feat_key = self._resolve_feature(feat_name)
+            allowed, is_adm = await self._panel_access()
 
-            if not feat_key:
+            if not feat_key or not self._is_visible_feature(feat_key, allowed, is_adm):
                 await event.edit(f"❌ قابلیت «{feat_name}» پیدا نشد.")
                 return
 
@@ -237,8 +275,9 @@ class PanelPlugin(BasePlugin):
 
             feat_name = event.pattern_match.group(1).strip()
             feat_key = self._resolve_feature(feat_name)
+            allowed, is_adm = await self._panel_access()
 
-            if not feat_key:
+            if not feat_key or not self._is_visible_feature(feat_key, allowed, is_adm):
                 await event.edit(f"❌ قابلیت «{feat_name}» پیدا نشد.")
                 return
 
@@ -264,6 +303,8 @@ class PanelPlugin(BasePlugin):
         # به‌نظر «خراب» می‌آمدند؛ اینجا علت را می‌گوید.
         async def off_hint(event):
             if not event.out:
+                return
+            if not await entitlements.is_feature_allowed(self.user_id, "auto_response"):
                 return
 
             from core.plugin_manager import get_active_plugins
@@ -297,6 +338,8 @@ class PanelPlugin(BasePlugin):
         #   • بقیه‌ی زیرفرمان‌ها پیام روشنِ راهنما می‌گیرند
         async def ai_off_hint(event):
             if not event.out:
+                return
+            if not await entitlements.is_feature_allowed(self.user_id, "ai_reply"):
                 return
             from core.plugin_manager import get_active_plugins, enable_plugin
             if "ai_reply" in get_active_plugins(self.user_id):
@@ -357,10 +400,16 @@ class PanelPlugin(BasePlugin):
             from core.client_manager import active_clients
             n_clients = len(active_clients)
 
+            allowed, is_adm = await self._panel_access()
             features = await db.get_features(self.user_id)
             enabled_count = sum(
                 1 for f in features
-                if f["is_enabled"] and f["feature_name"] not in ALWAYS_ON
+                if f["is_enabled"]
+                and f["feature_name"] not in ALWAYS_ON
+                and self._is_visible_feature(f["feature_name"], allowed, is_adm)
+            )
+            always_visible = sum(
+                1 for k in ALWAYS_ON if self._is_visible_feature(k, allowed, is_adm)
             )
 
             text = (
@@ -368,7 +417,7 @@ class PanelPlugin(BasePlugin):
                 f"👥 کلاینت‌های فعال: {n_clients}\n"
                 f"💾 RAM: {ram:.0f} MB\n"
                 f"⚡ CPU: {cpu:.1f}%\n"
-                f"🧩 قابلیت‌های روشن: {enabled_count + len(ALWAYS_ON)}\n"
+                f"🧩 قابلیت‌های روشن: {enabled_count + always_visible}\n"
             )
             await event.edit(text)
 

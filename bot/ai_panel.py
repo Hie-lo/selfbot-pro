@@ -354,6 +354,34 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else "menu"
     arg = parts[2] if len(parts) > 2 else ""
+
+    from core import entitlements
+    if not await entitlements.is_feature_allowed(user_id, "ai_reply"):
+        if context and getattr(context, "user_data", None) is not None:
+            for k in (
+                "awaiting_ai_persona",
+                "awaiting_ai_draft_edit",
+                "awaiting_ai_fact_edit",
+                "awaiting_ai_contact_name",
+            ):
+                context.user_data.pop(k, None)
+        await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        try:
+            from bot.handlers import main_kb_for_user
+            from bot.texts import t
+            tg_id = update.effective_user.id if update.effective_user else 0
+            name = (update.effective_user.first_name if update.effective_user else None) or "کاربر"
+            session = await db.get_session(user_id)
+            await q.edit_message_text(
+                t("welcome", name=name),
+                reply_markup=await main_kb_for_user(
+                    tg_id, session is not None, db_user_id=user_id
+                ),
+            )
+        except Exception:
+            pass
+        return True
+
     cfg = await _ai_config(user_id)
 
     from plugins.ai_reply import DEFAULT_CONFIG
@@ -745,6 +773,14 @@ async def cb_ai_draft(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return False
 
     action, draft_id = data.split(":", 1)
+
+    from core import entitlements
+    if not await entitlements.is_feature_allowed(user_id, "ai_reply"):
+        if context and getattr(context, "user_data", None) is not None:
+            context.user_data.pop("awaiting_ai_draft_edit", None)
+        await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        return True
+
     draft = get_draft(draft_id)
     if not draft:
         await q.answer("این پیش‌نویس منقضی شده", show_alert=True)
@@ -794,6 +830,31 @@ async def handle_ai_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
     ورودی‌های متنی مربوط به AI در پیوی ربات (پرسونا / ویرایش پیش‌نویس)
     خروجی: True اگر مصرف شد.
     """
+    has_ai_state = any(
+        context.user_data.get(k)
+        for k in (
+            "awaiting_ai_persona",
+            "awaiting_ai_draft_edit",
+            "awaiting_ai_fact_edit",
+            "awaiting_ai_contact_name",
+        )
+    )
+    if not has_ai_state:
+        return False
+
+    from core import entitlements
+    if not await entitlements.is_feature_allowed(user_id, "ai_reply"):
+        for k in (
+            "awaiting_ai_persona",
+            "awaiting_ai_draft_edit",
+            "awaiting_ai_fact_edit",
+            "awaiting_ai_contact_name",
+        ):
+            context.user_data.pop(k, None)
+        if update.message:
+            await update.message.reply_text("⛔ این بخش در دسترس نیست.")
+        return True
+
     text = (update.message.text or "").strip()
 
     if context.user_data.get("awaiting_ai_persona"):

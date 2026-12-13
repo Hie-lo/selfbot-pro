@@ -89,11 +89,39 @@ def _state(context: ContextTypes.DEFAULT_TYPE) -> dict:
     return st
 
 
+async def _is_fwd_allowed(user: dict) -> bool:
+    from core import entitlements
+    return await entitlements.is_feature_allowed(int(user["id"]), "forward_channel")
+
+
+async def _deny_fwd_cb(query, update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict) -> None:
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("awaiting_fwd_search", None)
+        context.user_data.pop("awaiting_fwd_manual", None)
+    await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+    try:
+        from bot.handlers import main_kb_for_user
+        from bot.texts import t
+        tg_id = update.effective_user.id if update.effective_user else 0
+        name = (update.effective_user.first_name if update.effective_user else None) or "کاربر"
+        session = await db.get_session(user["id"])
+        await query.edit_message_text(
+            t("welcome", name=name),
+            reply_markup=await main_kb_for_user(
+                tg_id, session is not None, db_user_id=user["id"]
+            ),
+        )
+    except Exception:
+        pass
+
+
 async def _ready(user: dict) -> str | None:
     """
     آماده بودن کاربر برای فوروارد.
     خروجی: None = آماده | متن خطا
     """
+    if not await _is_fwd_allowed(user):
+        return "⛔ این بخش در دسترس نیست."
     if not await check_subscription(user):
         return "❌ اشتراک فعال ندارید"
     if not await get_client(user["id"]):
@@ -320,10 +348,13 @@ async def cb_fwd_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_fwd_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
+    await query.answer()
 
     st = _state(context)
     target = "dst" if query.data.startswith("fwd_dst_") else "src"
@@ -340,6 +371,9 @@ async def cb_fwd_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
 
     st = _state(context)
     target = "dst" if query.data.startswith("fwd_dst_") else "src"
@@ -373,6 +407,9 @@ async def cb_fwd_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
 
     st = _state(context)
     st["chats_only"] = not st["chats_only"]
@@ -391,6 +428,11 @@ async def cb_fwd_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_fwd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """درخواست نام چت برای جستجو"""
     query = update.callback_query
+    from bot.handlers import get_or_create_user
+    user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
     await query.answer()
 
     st = _state(context)
@@ -405,10 +447,13 @@ async def cb_fwd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_fwd_clear_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
+    await query.answer()
 
     st = _state(context)
     st["query"] = ""
@@ -427,6 +472,9 @@ async def cb_fwd_dst_saved(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
 
     st = _state(context)
     if not st.get("src"):
@@ -448,6 +496,11 @@ async def cb_fwd_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
     (برای مبدأ و مقصد — callback: fwd_src_manual / fwd_dst_manual)
     """
     query = update.callback_query
+    from bot.handlers import get_or_create_user
+    user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
     await query.answer()
 
     st = _state(context)
@@ -545,6 +598,9 @@ async def cb_fwd_opt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
 
     st = _state(context)
     st["chat_id"] = query.message.chat_id
@@ -595,6 +651,9 @@ async def cb_fwd_go(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        await _deny_fwd_cb(query, update, context, user)
+        return
 
     st = _state(context)
     src, dst = st.get("src"), st.get("dst")
@@ -1069,6 +1128,10 @@ async def handle_fwd_search_input(update: Update, context: ContextTypes.DEFAULT_
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        if update.message:
+            await update.message.reply_text("⛔ این بخش در دسترس نیست.")
+        return
 
     text = (update.message.text or "").strip()[:40]
 
@@ -1116,6 +1179,10 @@ async def handle_fwd_manual_input(update: Update, context: ContextTypes.DEFAULT_
 
     from bot.handlers import get_or_create_user
     user = await get_or_create_user(update)
+    if not await _is_fwd_allowed(user):
+        if update.message:
+            await update.message.reply_text("⛔ این بخش در دسترس نیست.")
+        return
 
     text = (update.message.text or "").strip()
 

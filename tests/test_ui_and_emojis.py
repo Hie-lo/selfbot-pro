@@ -96,8 +96,10 @@ def test_ui_theme():
         pass
 
     # 2) بررسی رنگ‌بندی معنایی بدون تغییر callback_data
-    mm = {b.callback_data: b.to_dict().get("style") for row in main_menu_kb(True, True).inline_keyboard for b in row}
-    assert mm["admin"] == "primary" and mm["disconnect"] == "danger" and mm.get("features") is None
+    from core.feature_registry import FEATURES
+    all_keys = frozenset(FEATURES)
+    mm = {b.callback_data: b.to_dict().get("style") for row in main_menu_kb(True, True, allowed_features=all_keys).inline_keyboard for b in row}
+    assert mm["admin"] == "primary" and mm["disconnect"] == "danger" and mm["user_profile"] == "primary" and mm.get("features") is None
 
     am = {b.callback_data: b.to_dict().get("style") for row in admin_menu_kb().inline_keyboard for b in row}
     assert am["admin_toggle_trans_engine"] == "primary" and am.get("back_main") is None
@@ -105,7 +107,7 @@ def test_ui_theme():
     au = {b.callback_data: b.to_dict().get("style") for row in admin_user_kb(10, False, {}, has_ai_access=True, user_id=5, has_ai_prompt_access=False).inline_keyboard for b in row}
     assert au["admai_5"] == "success" and au.get("adm_ai_prompt:5") is None and au["admban_10"] == "danger"
 
-    fk = {b.callback_data: b.to_dict().get("style") for row in features_kb({"banner": True, "anti_delete": False}).inline_keyboard for b in row}
+    fk = {b.callback_data: b.to_dict().get("style") for row in features_kb({"banner": True, "anti_delete": False}, allowed_features=all_keys).inline_keyboard for b in row}
     assert fk["toggle_banner"] == "success" and fk.get("toggle_anti_delete") is None
 
     ck = {b.callback_data: b.to_dict().get("style") for row in confirm_kb("ok").inline_keyboard for b in row}
@@ -114,7 +116,7 @@ def test_ui_theme():
     tm = {b.callback_data: b.to_dict().get("style") for row in translate_markup("tok", 99, ["fa", "en"], active_lang="fa").inline_keyboard for b in row}
     assert tm["tr:fa:tok:99"] == "success" and tm.get("tr:en:tok:99") is None and tm["tr:x:tok:99"] == "danger"
 
-    hm = {b.callback_data: b.to_dict().get("style") for row in help_markup("main", 99).inline_keyboard for b in row}
+    hm = {b.callback_data: b.to_dict().get("style") for row in help_markup("main", 99, allowed_features=all_keys, is_admin=True).inline_keyboard for b in row}
     assert hm["hlp:x:99"] == "danger"
 
     aim = {b.callback_data: b.to_dict().get("style") for row in ai_menu_kb(all_private=True, fallback=False).inline_keyboard for b in row}

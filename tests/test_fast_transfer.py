@@ -310,7 +310,7 @@ async def main():
     from bot.keyboards import storage_menu_kb
     assert "recents" not in _H.SECTIONS
     assert ".recents" not in _H.SECTIONS["commands"]["text"]
-    assert "recents_clear" not in str(storage_menu_kb())
+    assert "recents_clear" not in str(storage_menu_kb(allowed_features={"anti_delete", "anti_edit", "timed_saver", "save_from_link", "channel_monitor"}))
 
     print("Fast transfer & recents cleanup unit tests passed OK")
 

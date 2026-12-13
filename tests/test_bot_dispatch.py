@@ -220,7 +220,8 @@ async def main():
 
     # ۳.۶) دکمه‌ی بی‌خاصیت «پنل مدیریت» حذف شده و بقیه‌ی دکمه‌ها هستند
     from bot.keyboards import main_menu_kb
-    kb = str(main_menu_kb(has_account=True, is_admin=False))
+    from core.feature_registry import FEATURES
+    kb = str(main_menu_kb(has_account=True, is_admin=False, allowed_features=set(FEATURES)))
     results.append(("دکمه‌ی «پنل مدیریت» حذف شده", "پنل مدیریت" not in kb, kb[:100]))
     results.append(("دکمه‌های مفید منو سرجایشان هستند",
                     all(k in kb for k in ("features", "storage", "ai:menu",

@@ -293,6 +293,13 @@ async def cb_user(update, context, user_id: int) -> bool:
             await q.answer("بسته شد")
         return True
 
+    from core import entitlements
+    if not await entitlements.is_feature_allowed(user_id, "user_info"):
+        if context and getattr(context, "user_data", None) is not None:
+            context.user_data.pop("awaiting_user_msg", None)
+        await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        return True
+
     plugin = _plugin(user_id)
 
     if action == "draft":
@@ -492,6 +499,13 @@ async def handle_user_text(update, context, user_id: int) -> bool:
     uid = context.user_data.get("awaiting_user_msg")
     if not uid:
         return False
+
+    from core import entitlements
+    if not await entitlements.is_feature_allowed(user_id, "user_info"):
+        context.user_data.pop("awaiting_user_msg", None)
+        if update.message:
+            await update.message.reply_text("⛔ این بخش در دسترس نیست.")
+        return True
 
     text = (update.message.text or "").strip()[:MAX_TEXT]
     if not text:

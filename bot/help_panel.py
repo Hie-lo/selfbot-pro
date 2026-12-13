@@ -19,6 +19,7 @@ callback_data:  hlp:<section>:<owner_tg_id>
   owner = 0 → داخل چت خصوصی ربات (فقط خود کاربر آن را می‌بیند)
 """
 
+from collections.abc import Set as AbstractSet
 import logging
 
 from telegram import (
@@ -33,7 +34,8 @@ from telegram.ext import ContextTypes
 
 from bot import help_content as H
 from bot.ui_theme import styled_button
-from core import runtime
+from config import ADMIN_TELEGRAM_ID
+from core import entitlements, runtime
 from database import db
 
 logger = logging.getLogger("bot.help")
@@ -46,9 +48,43 @@ def _cb(key: str, owner: int) -> str:
     return f"hlp:{key}:{owner}"
 
 
-def help_markup(key: str, owner: int = 0) -> InlineKeyboardMarkup:
-    """ساخت کیبورد یک صفحه‌ی راهنما"""
-    rows_keys, parent = H.layout_for(key)
+async def _resolve_help_access(tg_id: int) -> tuple[AbstractSet[str], bool]:
+    """برگرداندن (دسترسی‌های موثر، ادمین بودن) به شکل fail-closed."""
+    is_adm = bool(ADMIN_TELEGRAM_ID and tg_id == ADMIN_TELEGRAM_ID)
+    db_uid = runtime.selfbot_accounts.get(tg_id)
+    if db_uid is None:
+        try:
+            u = await db.get_user(tg_id)
+            db_uid = u["id"] if u else None
+        except Exception:
+            db_uid = None
+    elif not is_adm:
+        try:
+            u = await db.get_user_by_db_id(db_uid)
+            if u and ADMIN_TELEGRAM_ID and u.get("telegram_id") == ADMIN_TELEGRAM_ID:
+                is_adm = True
+        except Exception:
+            pass
+    if db_uid is None:
+        return frozenset(), is_adm
+    try:
+        allowed = await entitlements.get_effective_features(db_uid)
+    except Exception:
+        allowed = frozenset()
+    return allowed, is_adm
+
+
+def help_markup(
+    key: str,
+    owner: int = 0,
+    *,
+    allowed_features: AbstractSet[str] = frozenset(),
+    is_admin: bool = False,
+) -> InlineKeyboardMarkup:
+    """ساخت کیبورد یک صفحه‌ی راهنما (فیلترشده بر اساس دسترسی کاربر)"""
+    rows_keys, parent = H.layout_for_user(
+        key, allowed_features, is_admin=is_admin
+    )
     rows: list[list] = []
 
     for row in rows_keys:
@@ -64,7 +100,7 @@ def help_markup(key: str, owner: int = 0) -> InlineKeyboardMarkup:
         nav.append(styled_button("🏠 صفحه اصلی", callback_data=_cb("main", owner)))
     if owner:
         nav.append(styled_button("✖️ بستن", callback_data=_cb(CLOSE_KEY, owner), style="danger"))
-    elif key == "main":
+    elif key == "main" or parent is None:
         nav.append(styled_button("🔙 منوی ربات", callback_data="back_main"))
     if nav:
         rows.append(nav)
@@ -96,14 +132,21 @@ async def _edit(query, text: str, markup: InlineKeyboardMarkup) -> None:
 async def cb_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    await _edit(query, H.MAIN_TEXT, help_markup("main", 0))
+    allowed, is_adm = await _resolve_help_access(update.effective_user.id)
+    await _edit(
+        query,
+        H.MAIN_TEXT,
+        help_markup("main", 0, allowed_features=allowed, is_admin=is_adm),
+    )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/help در چت ربات"""
+    allowed, is_adm = await _resolve_help_access(update.effective_user.id)
     await update.message.reply_text(
-        H.MAIN_TEXT, parse_mode="HTML",
-        reply_markup=help_markup("main", 0),
+        H.MAIN_TEXT,
+        parse_mode="HTML",
+        reply_markup=help_markup("main", 0, allowed_features=allowed, is_admin=is_adm),
         link_preview_options=_NO_PREVIEW,
     )
 
@@ -131,12 +174,26 @@ async def cb_help_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _edit(query, "📖 راهنمای SelfBot Pro (بسته شد)", _collapsed_markup(owner))
         return
 
-    if key != "main" and key not in H.SECTIONS:
-        await query.answer("بخش پیدا نشد", show_alert=True)
+    target_tg = owner or query.from_user.id
+    allowed, is_adm = await _resolve_help_access(target_tg)
+
+    if key != "main" and (
+        key not in H.SECTIONS or not H.is_section_visible(key, allowed, is_admin=is_adm)
+    ):
+        await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        await _edit(
+            query,
+            H.MAIN_TEXT,
+            help_markup("main", owner, allowed_features=allowed, is_admin=is_adm),
+        )
         return
 
     await query.answer()
-    await _edit(query, H.section_text(key), help_markup(key, owner))
+    await _edit(
+        query,
+        H.section_text_for_user(key, allowed, is_admin=is_adm),
+        help_markup(key, owner, allowed_features=allowed, is_admin=is_adm),
+    )
 
 
 # ═══════════════════════════════════
@@ -167,21 +224,24 @@ async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await iq.answer([], cache_time=60, is_personal=True)
         return
 
+    owner = iq.from_user.id
+    allowed, is_adm = await _resolve_help_access(owner)
+
     parts = (iq.query or "").split(maxsplit=1)
     key = "main"
     if len(parts) > 1:
-        key = H.resolve_section(parts[1]) or "main"
+        key = H.resolve_section_for_user(parts[1], allowed, is_admin=is_adm) or "main"
 
-    owner = iq.from_user.id
     title = "📖 راهنمای SelfBot Pro" if key == "main" else f"📖 {H.section_title(key)}"
     result = InlineQueryResultArticle(
         id=f"help-{key}",
         title=title,
         description="راهنمای کامل با دکمه‌های شیشه‌ای",
         input_message_content=InputTextMessageContent(
-            H.section_text(key), parse_mode="HTML",
+            H.section_text_for_user(key, allowed, is_admin=is_adm),
+            parse_mode="HTML",
             link_preview_options=_NO_PREVIEW,
         ),
-        reply_markup=help_markup(key, owner),
+        reply_markup=help_markup(key, owner, allowed_features=allowed, is_admin=is_adm),
     )
     await iq.answer([result], cache_time=30, is_personal=True)

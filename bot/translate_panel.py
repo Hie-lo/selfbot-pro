@@ -29,8 +29,24 @@ from telegram.ext import ContextTypes
 
 from bot.help_panel import _allowed_inline
 from bot.ui_theme import styled_button
-from core import ai_providers, runtime
+from core import ai_providers, entitlements, runtime
 from database import db
+
+
+async def _is_translate_allowed(owner_tg_id: int, entry: dict | None = None) -> bool:
+    uid = (entry or {}).get("user_db_id") or runtime.selfbot_accounts.get(owner_tg_id)
+    if uid is None:
+        try:
+            u = await db.get_user(owner_tg_id)
+            uid = u["id"] if u else None
+        except Exception:
+            uid = None
+    if uid is None:
+        return False
+    try:
+        return await entitlements.is_feature_allowed(int(uid), "translate")
+    except Exception:
+        return False
 
 logger = logging.getLogger("bot.translate")
 
@@ -297,6 +313,11 @@ async def cb_translate_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ متن این ترجمه منقضی شده — دوباره .ترجمه بفرست.", show_alert=True)
         return
 
+    target_owner = owner or (query.from_user.id if query.from_user else 0)
+    if not await _is_translate_allowed(target_owner, entry):
+        await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+        return
+
     lang_info = LANG_CATALOG.get(lang_code)
     if not lang_info:
         await query.answer("زبان انتخاب‌شده معتبر نیست.", show_alert=True)
@@ -357,6 +378,9 @@ async def inline_translate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     token = parts[1].strip() if len(parts) > 1 else ""
     entry = get_cached_translation(token) if token else None
     if not entry or entry.get("owner") != iq.from_user.id:
+        await iq.answer([], cache_time=0, is_personal=True)
+        return
+    if not await _is_translate_allowed(iq.from_user.id, entry):
         await iq.answer([], cache_time=0, is_personal=True)
         return
 

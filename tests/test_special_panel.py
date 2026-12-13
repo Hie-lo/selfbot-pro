@@ -262,6 +262,14 @@ async def main():
 
     H.get_or_create_user = _get_or_create
 
+    import core.entitlements as ent_mod
+    from core.feature_registry import FEATURES
+    _all_keys = frozenset(FEATURES)
+    orig_get_eff = ent_mod.get_effective_features
+    async def _fake_get_eff(uid):
+        return _all_keys
+    ent_mod.get_effective_features = _fake_get_eff
+
     # کش چت‌ها را پر کن (مثل کاری که پنل می‌کند)
     items = await FW.load_dialogs(1, force=True)
     check("لیست چت‌ها ساخته می‌شود", len(items) == 5, str(len(items)))
@@ -271,7 +279,7 @@ async def main():
 
     # ── ۱) منوی اصلی ──
     from bot.keyboards import main_menu_kb
-    kb_main = str(main_menu_kb(has_account=True, is_admin=False))
+    kb_main = str(main_menu_kb(has_account=True, is_admin=False, allowed_features=_all_keys))
     flat = kb_main.replace("\u200c", "")          # نیم‌فاصله‌ها را نادیده بگیر
     check("دکمه‌ی «⭐ ویژگی‌های ویژه» در منوی اصلی هست",
           "sp:menu" in kb_main and "ویژگی" in flat, kb_main[:120])
