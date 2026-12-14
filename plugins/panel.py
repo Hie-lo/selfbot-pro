@@ -47,6 +47,7 @@ FEATURE_NAMES = {
     "spam": "🔁 اسپم متن",
     "ai_prompt": "✨ پرامپت مستقیم AI",
     "emoji_id": "✨ استخراج ایموجی پرمیوم",
+    "name_clock": "🕒 ساعت کنار اسم",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -82,6 +83,8 @@ _MANUAL_NAMES = {
     "اسپم": "spam",
     "پرامپت": "ai_prompt",
     "ایموجی": "emoji_id",
+    "ساعت": "name_clock",
+    "ساعت کنار اسم": "name_clock",
 }
 
 
@@ -111,6 +114,7 @@ class PanelPlugin(BasePlugin):
 
     async def start(self):
         # ثبت آیدی اکانت برای مجاز بودن inline query راهنما
+        self._clock_peer_cache = [None]
         try:
             me = await self.client.get_me()
             self._account_id = me.id
@@ -242,6 +246,12 @@ class PanelPlugin(BasePlugin):
             await db.set_feature(self.user_id, feat_key, True)
             await db.audit_log(self.user_id, "feature_toggle", f"{feat_key} -> ON (chat)")
 
+            if feat_key == "name_clock":
+                from core.plugin_manager import get_active_plugins
+                nc_plugin = get_active_plugins(self.user_id).get("name_clock")
+                if nc_plugin is not None:
+                    await nc_plugin.notify_state_changed(True)
+
             # «🧠 پاسخ هوشمند» تازه روشن شده ولی خودِ این چت هم باید در
             # فهرست مخاطبین بیاید — وگرنه کاربر فکر می‌کند «.روشن ai فقط
             # قابلیت را روشن می‌کند و اینجا جواب نمی‌دهد».
@@ -286,6 +296,15 @@ class PanelPlugin(BasePlugin):
                 return
 
             await db.set_feature(self.user_id, feat_key, False)
+
+            if feat_key == "name_clock":
+                from core.plugin_manager import get_active_plugins
+                nc_plugin = get_active_plugins(self.user_id).get("name_clock")
+                if nc_plugin is not None:
+                    await nc_plugin.notify_state_changed(False)
+                else:
+                    from plugins.name_clock import NameClockPlugin
+                    await NameClockPlugin.recover_stale_clock_if_needed(self.user_id, self.client)
 
             from core.plugin_manager import disable_plugin
             await disable_plugin(self.user_id, feat_key)
@@ -424,6 +443,27 @@ class PanelPlugin(BasePlugin):
         self._add_handler(
             status_cmd,
             events.NewMessage(pattern=r"^\.وضعیت$", outgoing=True),
+        )
+
+        # ── .ساعت (وقتی پلاگین name_clock خاموش است یا تازه نصب شده) ──
+        async def clock_launcher_cmd(event):
+            if not event.out:
+                return
+            from core.plugin_manager import get_active_plugins
+            if "name_clock" in get_active_plugins(self.user_id):
+                return
+            from plugins.name_clock import execute_clock_command
+            await execute_clock_command(
+                self.client,
+                self.user_id,
+                event,
+                plugin=None,
+                bot_peer_cache=self._clock_peer_cache,
+            )
+
+        self._add_handler(
+            clock_launcher_cmd,
+            events.NewMessage(pattern=r"^\.ساعت(?:\s+(.+))?$", outgoing=True),
         )
 
         self.logger.info("loaded")

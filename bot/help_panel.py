@@ -48,8 +48,10 @@ def _cb(key: str, owner: int) -> str:
     return f"hlp:{key}:{owner}"
 
 
-async def _resolve_help_access(tg_id: int) -> tuple[AbstractSet[str], bool]:
-    """برگرداندن (دسترسی‌های موثر، ادمین بودن) به شکل fail-closed."""
+async def _resolve_help_access_with_uid(
+    tg_id: int,
+) -> tuple[AbstractSet[str], bool, int | None]:
+    """برگرداندن (دسترسی‌های موثر، ادمین بودن، users.id) به شکل fail-closed."""
     is_adm = bool(ADMIN_TELEGRAM_ID and tg_id == ADMIN_TELEGRAM_ID)
     db_uid = runtime.selfbot_accounts.get(tg_id)
     if db_uid is None:
@@ -66,11 +68,17 @@ async def _resolve_help_access(tg_id: int) -> tuple[AbstractSet[str], bool]:
         except Exception:
             pass
     if db_uid is None:
-        return frozenset(), is_adm
+        return frozenset(), is_adm, None
     try:
         allowed = await entitlements.get_effective_features(db_uid)
     except Exception:
         allowed = frozenset()
+    return allowed, is_adm, int(db_uid)
+
+
+async def _resolve_help_access(tg_id: int) -> tuple[AbstractSet[str], bool]:
+    """برگرداندن (دسترسی‌های موثر، ادمین بودن) به شکل fail-closed."""
+    allowed, is_adm, _ = await _resolve_help_access_with_uid(tg_id)
     return allowed, is_adm
 
 
@@ -80,12 +88,32 @@ def help_markup(
     *,
     allowed_features: AbstractSet[str] = frozenset(),
     is_admin: bool = False,
+    db_user_id: int | None = None,
 ) -> InlineKeyboardMarkup:
     """ساخت کیبورد یک صفحه‌ی راهنما (فیلترشده بر اساس دسترسی کاربر)"""
     rows_keys, parent = H.layout_for_user(
         key, allowed_features, is_admin=is_admin
     )
     rows: list[list] = []
+
+    if key == "clock" and "name_clock" in allowed_features:
+        if db_user_id is not None:
+            mode = "hi" if owner else "hp"
+            rows.append([
+                styled_button(
+                    "⚙️ تنظیمات و پیش‌نمایش",
+                    callback_data=f"nc:m:{mode}:{int(db_user_id)}",
+                    style="primary",
+                )
+            ])
+        elif not owner:
+            rows.append([
+                styled_button(
+                    "⚙️ تنظیمات و پیش‌نمایش",
+                    callback_data="nc:menu",
+                    style="primary",
+                )
+            ])
 
     for row in rows_keys:
         rows.append([
@@ -132,21 +160,21 @@ async def _edit(query, text: str, markup: InlineKeyboardMarkup) -> None:
 async def cb_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    allowed, is_adm = await _resolve_help_access(update.effective_user.id)
+    allowed, is_adm, db_uid = await _resolve_help_access_with_uid(update.effective_user.id)
     await _edit(
         query,
         H.MAIN_TEXT,
-        help_markup("main", 0, allowed_features=allowed, is_admin=is_adm),
+        help_markup("main", 0, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
     )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/help در چت ربات"""
-    allowed, is_adm = await _resolve_help_access(update.effective_user.id)
+    allowed, is_adm, db_uid = await _resolve_help_access_with_uid(update.effective_user.id)
     await update.message.reply_text(
         H.MAIN_TEXT,
         parse_mode="HTML",
-        reply_markup=help_markup("main", 0, allowed_features=allowed, is_admin=is_adm),
+        reply_markup=help_markup("main", 0, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
         link_preview_options=_NO_PREVIEW,
     )
 
@@ -175,7 +203,7 @@ async def cb_help_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     target_tg = owner or query.from_user.id
-    allowed, is_adm = await _resolve_help_access(target_tg)
+    allowed, is_adm, db_uid = await _resolve_help_access_with_uid(target_tg)
 
     if key != "main" and (
         key not in H.SECTIONS or not H.is_section_visible(key, allowed, is_admin=is_adm)
@@ -184,7 +212,7 @@ async def cb_help_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _edit(
             query,
             H.MAIN_TEXT,
-            help_markup("main", owner, allowed_features=allowed, is_admin=is_adm),
+            help_markup("main", owner, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
         )
         return
 
@@ -192,7 +220,7 @@ async def cb_help_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _edit(
         query,
         H.section_text_for_user(key, allowed, is_admin=is_adm),
-        help_markup(key, owner, allowed_features=allowed, is_admin=is_adm),
+        help_markup(key, owner, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
     )
 
 
@@ -225,7 +253,7 @@ async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     owner = iq.from_user.id
-    allowed, is_adm = await _resolve_help_access(owner)
+    allowed, is_adm, db_uid = await _resolve_help_access_with_uid(owner)
 
     parts = (iq.query or "").split(maxsplit=1)
     key = "main"
@@ -242,6 +270,6 @@ async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             link_preview_options=_NO_PREVIEW,
         ),
-        reply_markup=help_markup(key, owner, allowed_features=allowed, is_admin=is_adm),
+        reply_markup=help_markup(key, owner, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
     )
     await iq.answer([result], cache_time=30, is_personal=True)

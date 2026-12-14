@@ -445,12 +445,12 @@ async def run_all():
                     for alias in node.names:
                         assert alias.name not in ("entitlements", "loyalty")
 
-        # 2) All 18 controllable features in core/feature_registry.py are guarded in plugins/
+        # 2) All 19 controllable features in core/feature_registry.py are guarded in plugins/
         plugins_blob = "\n".join(
             p.read_text(encoding="utf-8") for p in (ROOT / "plugins").glob("*.py")
         )
         ctrl = list_controllable_features()
-        assert len(ctrl) == 18
+        assert len(ctrl) == 19
         for feat in ctrl:
             assert (
                 f'_is_entitled("{feat.key}")' in plugins_blob

@@ -43,6 +43,7 @@ _PLUGIN_IMPORTS = {
     "SpamPlugin": ("plugins.spam", "SpamPlugin"),
     "AIPromptPlugin": ("plugins.ai_prompt", "AIPromptPlugin"),
     "EmojiIdPlugin": ("plugins.emoji_id", "EmojiIdPlugin"),
+    "NameClockPlugin": ("plugins.name_clock", "NameClockPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -72,6 +73,7 @@ TOGGLEABLE_PLUGINS = {
     "auto_response": AutoResponsePlugin,
     "channel_monitor": ChannelMonitorPlugin,
     "ai_reply": AiReplyPlugin,
+    "name_clock": NameClockPlugin,
 }
 
 # پلاگین‌هایی که ایمپورت نشدند کنار گذاشته می‌شوند (به‌جای کرش برنامه)
@@ -123,6 +125,13 @@ async def load_plugins_for_user(user_db_id: int, client: TelegramClient):
                 continue
             _active_plugins[user_db_id][name] = plugin
             loaded.append(name)
+
+    nc_cls = TOGGLEABLE_PLUGINS.get("name_clock")
+    if nc_cls is not None and "name_clock" not in _active_plugins[user_db_id]:
+        try:
+            await nc_cls.recover_stale_clock_if_needed(user_db_id, client)
+        except Exception as e:
+            logger.debug(f"User {user_db_id}: stale clock recovery skipped: {e}")
 
     if loaded:
         logger.info(f"User {user_db_id}: loaded [{', '.join(loaded)}]")

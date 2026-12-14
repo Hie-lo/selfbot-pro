@@ -49,7 +49,7 @@ async def _reset_fresh_db() -> None:
 
 
 def test_registry_integrity():
-    assert len(FEATURES) == 20
+    assert len(FEATURES) == 21
     command_corpus = "\n".join(c[0] for c in HELP_COMMANDS if c[1])
 
     for key, meta in FEATURES.items():

@@ -368,6 +368,19 @@ SECTIONS: dict[str, dict] = {
             "• بنرها بعد از ری‌استارت سرور هم ادامه پیدا می‌کنند."
         ),
     },
+    "clock": {
+        "title": "🕒 ساعت کنار اسم",
+        "parent": "main",
+        "text": (
+            "🕒 <b>ساعت کنار اسم</b> — ساعت زنده تهران روی نام خانوادگی\n\n"
+            "• <code>.ساعت</code> — باز کردن پنل پیش‌نمایش زنده و انتخاب فونت (۸ فونت)\n"
+            "• <code>.ساعت روشن</code> / <code>.ساعت خاموش</code> — روشن و خاموش سریع\n"
+            "• <code>.ساعت فونت ‹۱-۸›</code> — تغییر فونت ساعت\n\n"
+            "🛡 <b>ایمنی و حفاظت ضدبن:</b>\n"
+            "• ساعت فقط به انتهای نام خانوادگی اضافه می‌شود و <b>نام کوچک هرگز تغییر نمی‌کند</b>.\n"
+            "• نام خانوادگی اصلی شما ذخیره می‌شود و با آفلاین شدن یا خاموش کردن، خودکار برمی‌گردد."
+        ),
+    },
     "fun": {
         "title": "🎲 سرگرمی (تاس / قلب)",
         "parent": "main",
@@ -633,6 +646,10 @@ COMMANDS: list[tuple[str, str]] = [
     (".تنظیم بنر ‹ثانیه›", "ریپلای: ارسال تکراری"),
     (".لیست بنر", "بنرهای این چت"),
     (".پاکسازی بنر", "حذف بنرهای این چت"),
+    ("🕒 ساعت کنار اسم", ""),
+    (".ساعت", "پنل پیش‌نمایش و تنظیم فونت ساعت"),
+    (".ساعت روشن / .ساعت خاموش", "روشن و خاموش کردن ساعت کنار اسم"),
+    (".ساعت فونت ‹۱-۸›", "انتخاب یکی از ۸ فونت ساعت"),
     ("سرگرمی", ""),
     (".تاس ‹عدد›", "تاس دلخواه"),
     (".تاس ‹ایموجی› ‹عدد›", "🎯🎳🏀⚽🎰"),
@@ -704,7 +721,8 @@ MAIN_LAYOUT: list[list[str]] = [
     ["protect"],
     ["storage", "save"],
     ["monitor", "banner"],
-    ["fun", "ai"],
+    ["fun", "clock"],
+    ["ai"],
     ["enemy", "user"],
     ["faq"],
 ]
@@ -736,6 +754,7 @@ ALIASES: dict[str, str] = {
     "ذخیره": "save", "لینک": "save", "استیکر": "save",
     "مانیتور": "monitor",
     "بنر": "banner",
+    "ساعت": "clock", "ساعت کنار اسم": "clock",
     "سرگرمی": "fun", "تاس": "fun", "قلب": "fun",
     "کاربر": "user", "آیدی": "user", "پروفایل": "user", "کاربر با آیدی": "user",
     "مالک": "user", "گروه": "user", "کانال": "user", "مالک گروه": "user",
@@ -840,6 +859,7 @@ _SECTION_REQUIREMENTS: dict[str, tuple[str, ...] | None] = {
     "save": ("save_from_link", "sticker_convert", "translate"),
     "monitor": ("channel_monitor",),
     "banner": ("banner",),
+    "clock": ("name_clock",),
     "fun": ("dice", "heart_animation", "typing_animation", "spam"),
     "user": ("user_info",),
     "enemy": ("auto_response",),
@@ -866,6 +886,9 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".تنظیم بنر ‹ثانیه›": "banner",
     ".لیست بنر": "banner",
     ".پاکسازی بنر": "banner",
+    ".ساعت": "name_clock",
+    ".ساعت روشن / .ساعت خاموش": "name_clock",
+    ".ساعت فونت ‹۱-۸›": "name_clock",
     ".تاس ‹عدد›": "dice",
     ".تاس ‹ایموجی› ‹عدد›": "dice",
     ".قلب ‹۱-۶›": "heart_animation",
@@ -1131,6 +1154,7 @@ def _render_mgmt_section(allowed_features: AbstractSet[str], *, is_admin: bool) 
             ("auto_response", "دشمن"),
             ("channel_monitor", "مانیتور"),
             ("ai_reply", "هوش مصنوعی"),
+            ("name_clock", "ساعت"),
         )
         if _is_feat_visible(key, allowed_features, is_admin)
     ]

@@ -104,6 +104,7 @@ from core.security import (
     hash_phone,
 )
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
+from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import cb_user_profile, cb_user_profile_actions
 from bot.onboarding import (
@@ -307,7 +308,7 @@ async def cb_features(update: Update, context: ContextTypes.DEFAULT_TYPE):
     enabled_map = {f["feature_name"]: f["is_enabled"] for f in features}
     await query.edit_message_text(
         "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
-        reply_markup=features_kb(enabled_map, allowed_features=allowed),
+        reply_markup=features_kb(enabled_map, allowed_features=allowed, db_user_id=user["id"]),
         parse_mode="Markdown",
     )
 
@@ -350,7 +351,7 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if allowed & vis_keys:
             await query.edit_message_text(
                 "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
-                reply_markup=features_kb(enabled_map, allowed_features=allowed),
+                reply_markup=features_kb(enabled_map, allowed_features=allowed, db_user_id=user["id"]),
                 parse_mode="Markdown",
             )
         else:
@@ -398,7 +399,7 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
     enabled_map[feature_name] = new_state
     await query.edit_message_text(
         "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
-        reply_markup=features_kb(enabled_map, allowed_features=allowed),
+        reply_markup=features_kb(enabled_map, allowed_features=allowed, db_user_id=user["id"]),
         parse_mode="Markdown",
     )
 
@@ -1926,6 +1927,7 @@ def register_handlers(app: Application):
 
     # سایر
     app.add_handler(CallbackQueryHandler(cb_onboarding, pattern=r"^ob:"))
+    app.add_handler(CallbackQueryHandler(cb_name_clock, pattern=r"^nc:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
@@ -1936,6 +1938,9 @@ def register_handlers(app: Application):
 
     # راهنمای inline (پشتوانه‌ی `.راهنما` در همه‌ی چت‌ها)
     app.add_handler(InlineQueryHandler(inline_help, pattern=r"^help"))
+
+    # پنل ساعت کنار اسم inline (پشتوانه‌ی `.ساعت`)
+    app.add_handler(InlineQueryHandler(inline_name_clock, pattern=INLINE_CLOCK_PATTERN))
 
     # ترجمه هوشمند inline (پشتوانه‌ی `.ترجمه` و `.tr`)
     app.add_handler(CallbackQueryHandler(cb_translate_pick, pattern=r"^tr:"))

@@ -140,7 +140,7 @@ class _FakeCmdEvent:
         self.deleted = True
 
 
-def test_all_18_features_guarded_in_plugins():
+def test_all_19_features_guarded_in_plugins():
     from core.plugin_manager import _PLUGIN_IMPORTS
     cls_to_file = {cls_name: mod.replace(".", os.sep) + ".py" for mod, cls_name in _PLUGIN_IMPORTS.values()}
     plugin_key_to_file = {}
@@ -152,14 +152,14 @@ def test_all_18_features_guarded_in_plugins():
             plugin_key_to_file[m.group(1)] = (fpath, src)
 
     controllable = list_controllable_features()
-    assert len(controllable) == 18
+    assert len(controllable) == 19
     for feat in controllable:
         assert feat.key in plugin_key_to_file, f"No plugin file found for {feat.key}"
         fpath, src = plugin_key_to_file[feat.key]
         assert f'_is_entitled("{feat.key}")' in src or f"'{feat.key}'" in src and "is_feature_allowed" in src, (
             f"Missing entitlement guard for {feat.key} in {fpath}"
         )
-    print("  ✓ test_all_18_features_guarded_in_plugins (all 18 controllable keys verified)")
+    print("  ✓ test_all_19_features_guarded_in_plugins (all 19 controllable keys verified)")
 
 
 async def test_silent_fail_closed_and_instant_activation():
@@ -537,7 +537,7 @@ async def test_ai_prompt_token_economy_and_refunds():
 
 async def _main():
     try:
-        test_all_18_features_guarded_in_plugins()
+        test_all_19_features_guarded_in_plugins()
         await test_silent_fail_closed_and_instant_activation()
         await test_ai_cross_isolation_and_zero_tokens_for_reply()
         await test_ai_prompt_token_economy_and_refunds()

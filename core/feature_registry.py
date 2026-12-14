@@ -111,6 +111,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("sticker_convert",),
         help_commands=(".استیکر",),
     ),
+    "name_clock": FeatureMeta(
+        key="name_clock",
+        title_fa="ساعت کنار اسم",
+        category="tools",
+        is_core=False,
+        min_default_tier_order=2,
+        plugin_names=("name_clock",),
+        help_commands=(".ساعت", ".ساعت روشن", ".ساعت خاموش", ".ساعت فونت"),
+    ),
 
     # ── سطح ۳: وفادار (loyal) ──
     "anti_delete": FeatureMeta(

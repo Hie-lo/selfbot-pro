@@ -372,6 +372,33 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
+        # ۶) مهاجرت یک‌باره‌ی Phase 7 (فعال‌سازی name_clock از سطح ۲ به بالا)
+        migrated_v7 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v7_name_clock"
+            )
+        )
+        if migrated_v7 != "1":
+            tiers_v7 = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            for tr in tiers_v7:
+                feats = _parse_tier_features(tr.features_json)
+                if int(tr.sort_order) >= 2:
+                    if not feats.get("name_clock"):
+                        feats["name_clock"] = True
+                        tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+                elif "name_clock" not in feats:
+                    feats["name_clock"] = False
+                    tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v7_name_clock", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
 
 async def close_db() -> None:
     """Dispose SQLAlchemy engine cleanly."""
@@ -942,6 +969,58 @@ async def is_feature_enabled(user_id: int, feature_name: str) -> bool:
             )
         )
         return bool(val)
+
+
+async def get_feature_entry(user_id: int, feature_name: str) -> dict | None:
+    """خواندن ردیف FeatureToggle یک قابلیت مشخص برای کاربر (یا None)."""
+    async with _session() as s:
+        obj = await s.scalar(
+            select(FeatureToggle).where(
+                FeatureToggle.user_id == user_id,
+                FeatureToggle.feature_name == feature_name,
+            )
+        )
+        return row_to_dict(obj)
+
+
+async def update_feature_config(
+    user_id: int,
+    feature_name: str,
+    patch: dict,
+    *,
+    is_enabled: bool | None = None,
+) -> dict:
+    """ادغام اتمیک `patch` درون `FeatureToggle.config_json` بدون از دست رفتن فیلدهای هم‌زمان."""
+    now = utcnow()
+    async with _session() as s:
+        obj = await s.scalar(
+            select(FeatureToggle).where(
+                FeatureToggle.user_id == user_id,
+                FeatureToggle.feature_name == feature_name,
+            )
+        )
+        if obj is None:
+            merged = dict(patch or {})
+            enabled_val = bool(is_enabled) if is_enabled is not None else False
+            obj = FeatureToggle(
+                user_id=user_id,
+                feature_name=feature_name,
+                is_enabled=enabled_val,
+                config_json=merged,
+                updated_at=now,
+            )
+            s.add(obj)
+            await s.flush()
+            return row_to_dict(obj) or {}
+
+        base_cfg = dict(obj.config_json) if isinstance(obj.config_json, dict) else {}
+        base_cfg.update(patch or {})
+        obj.config_json = base_cfg
+        if is_enabled is not None:
+            obj.is_enabled = bool(is_enabled)
+        obj.updated_at = now
+        await s.flush()
+        return row_to_dict(obj) or {}
 
 
 _GLOBAL_TRANS_FEATURE = "global_trans_engine"

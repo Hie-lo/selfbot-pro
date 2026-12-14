@@ -132,6 +132,7 @@ TOGGLEABLE_FEATURES = [
     ("channel_monitor", "📡 مانیتور کانال", ".مانیتور"),
     ("auto_response", "💬 پاسخ خودکار", ".دشمن"),
     ("ai_reply", "🧠 پاسخ هوشمند AI", ".ai"),
+    ("name_clock", "🕒 ساعت کنار اسم", ".ساعت"),
 ]
 
 # همه قابلیت‌ها
@@ -142,6 +143,7 @@ def features_kb(
     enabled_features: dict,
     *,
     allowed_features: AbstractSet[str] = frozenset(),
+    db_user_id: int | None = None,
 ) -> InlineKeyboardMarkup:
     buttons = []
 
@@ -168,10 +170,15 @@ def features_kb(
             is_on = enabled_features.get(feat_key, False)
             status = "✅" if is_on else "❌"
             cmd_text = f" ({cmd})" if cmd else ""
+            cb = (
+                (f"nc:m:p:{db_user_id}" if db_user_id is not None else "nc:menu")
+                if feat_key == "name_clock"
+                else f"toggle_{feat_key}"
+            )
             buttons.append([
                 styled_button(
                     f"{status} {feat_name}{cmd_text}",
-                    callback_data=f"toggle_{feat_key}",
+                    callback_data=cb,
                     style="success" if is_on else None,
                 )
             ])
