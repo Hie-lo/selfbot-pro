@@ -64,9 +64,12 @@ from database.models import (
     UserDirectory,
     UserFeatureOverride,
     UserGameStat,
+    UserPurchasedFeature,
     row_to_dict,
     utcnow,
 )
+
+_ADMIN_ONLY_FEATURE_KEYS: frozenset[str] = frozenset({"emoji_id"})
 
 logger = logging.getLogger("database")
 
@@ -108,6 +111,9 @@ _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("activity_tokens_day", "VARCHAR(10)"),
     ("highest_rewarded_tier_order", "INTEGER DEFAULT 1"),
     ("has_seen_onboarding", "BOOLEAN DEFAULT 0"),
+    ("trial_used", "BOOLEAN DEFAULT 0"),
+    ("referred_by_user_id", "INTEGER"),
+    ("referral_rewarded", "BOOLEAN DEFAULT 0"),
 )
 
 _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -115,6 +121,15 @@ _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("token_reward", "INTEGER DEFAULT 0"),
     ("requires_admin_approval", "BOOLEAN DEFAULT 1"),
     ("features_json", "TEXT DEFAULT '{}'"),
+)
+
+_GLOBAL_FLAG_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("is_point_locked", "BOOLEAN DEFAULT 0"),
+    ("unlock_point_cost", "INTEGER DEFAULT 0"),
+)
+
+_LUR_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("points_reserved", "INTEGER DEFAULT 0"),
 )
 
 DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
@@ -132,11 +147,11 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
 
 DEFAULT_LOYALTY_TIERS: tuple[tuple[str, str, int, int, int], ...] = (
     ("starter", "ساده", 1, 0, 0),
-    ("active", "فعال", 2, 30, 3),
-    ("loyal", "وفادار", 3, 80, 5),
-    ("regular", "مشتری ثابت", 4, 180, 8),
-    ("pro", "حرفه‌ای", 5, 350, 12),
-    ("vip", "ویژه", 6, 600, 20),
+    ("active", "فعال", 2, 100, 3),
+    ("loyal", "وفادار", 3, 180, 5),
+    ("regular", "مشتری ثابت", 4, 300, 8),
+    ("pro", "حرفه‌ای", 5, 450, 12),
+    ("vip", "ویژه", 6, 650, 20),
 )
 
 
@@ -189,8 +204,31 @@ async def init_db() -> None:
                     sa_text(f"ALTER TABLE loyalty_tiers ADD COLUMN {col_name} {col_def}")
                 )
 
+        gf_info = await conn.execute(sa_text("PRAGMA table_info(global_feature_flags)"))
+        existing_gf_cols = {row[1] for row in gf_info.fetchall()}
+        for col_name, col_def in _GLOBAL_FLAG_MIGRATION_COLS:
+            if col_name not in existing_gf_cols:
+                await conn.execute(
+                    sa_text(
+                        f"ALTER TABLE global_feature_flags ADD COLUMN {col_name} {col_def}"
+                    )
+                )
+
+        lur_info = await conn.execute(sa_text("PRAGMA table_info(loyalty_upgrade_requests)"))
+        existing_lur_cols = {row[1] for row in lur_info.fetchall()}
+        for col_name, col_def in _LUR_MIGRATION_COLS:
+            if col_name not in existing_lur_cols:
+                await conn.execute(
+                    sa_text(
+                        f"ALTER TABLE loyalty_upgrade_requests ADD COLUMN {col_name} {col_def}"
+                    )
+                )
+
         await conn.execute(
             sa_text("CREATE INDEX IF NOT EXISTS idx_users_tier ON users(tier_slug)")
+        )
+        await conn.execute(
+            sa_text("CREATE INDEX IF NOT EXISTS idx_users_ref ON users(referred_by_user_id)")
         )
 
     if ADMIN_TELEGRAM_ID:
@@ -280,6 +318,60 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
+        # ۵) مهاجرت یک‌باره‌ی Phase 6A (ترجمه در سطح ۱، آستانه‌ی یکنواخت، و trial_used کاربران قدیمی)
+        migrated_v6a = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v6a_applied"
+            )
+        )
+        if migrated_v6a != "1":
+            tiers_all = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            defaults_by_order = {
+                so: mp for _, _, so, mp, _ in DEFAULT_LOYALTY_TIERS
+            }
+            for tr in tiers_all:
+                if tr.slug == "starter":
+                    feats = _parse_tier_features(tr.features_json)
+                    if not feats.get("translate"):
+                        feats["translate"] = True
+                        tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+                    break
+
+            if len(tiers_all) >= 2 and int(tiers_all[1].min_points) <= 30:
+                tiers_all[1].min_points = 100
+            for idx in range(2, len(tiers_all)):
+                prev_mp = int(tiers_all[idx - 1].min_points)
+                if int(tiers_all[idx].min_points) <= prev_mp:
+                    def_mp = defaults_by_order.get(
+                        int(tiers_all[idx].sort_order), prev_mp + 80
+                    )
+                    tiers_all[idx].min_points = max(def_mp, prev_mp + 80)
+
+            await s.execute(
+                update(User)
+                .where(
+                    or_(
+                        User.id.in_(select(AccountSession.user_id)),
+                        and_(
+                            User.plan.is_not(None),
+                            User.plan != "",
+                            User.plan != "free",
+                        ),
+                        User.loyalty_points > 0,
+                    )
+                )
+                .values(trial_used=True)
+            )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v6a_applied", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
 
 async def close_db() -> None:
     """Dispose SQLAlchemy engine cleanly."""
@@ -324,6 +416,8 @@ def _user_to_dict(obj) -> dict | None:
     if d is None:
         return None
     d["has_seen_onboarding"] = bool(d.get("has_seen_onboarding", False))
+    d["trial_used"] = bool(d.get("trial_used", False))
+    d["referral_rewarded"] = bool(d.get("referral_rewarded", False))
     return d
 
 
@@ -373,6 +467,7 @@ _USER_COLUMNS = {
     "renewal_streak", "referral_count", "last_renewal_at",
     "ai_tokens", "activity_tokens_today", "activity_tokens_day",
     "highest_rewarded_tier_order", "has_seen_onboarding",
+    "trial_used", "referred_by_user_id", "referral_rewarded",
 }
 
 _ENTITLEMENT_USER_FIELDS = {
@@ -563,12 +658,88 @@ async def set_user_plan(
     plan: str,
     expires_at=None,
 ) -> None:
+    values: dict = {"plan": plan, "plan_expires_at": expires_at}
+    if plan not in (None, "", "free", "trial"):
+        values["trial_used"] = True
     async with _session() as s:
         await s.execute(
             update(User)
             .where(User.telegram_id == telegram_id)
-            .values(plan=plan, plan_expires_at=expires_at)
+            .values(**values)
         )
+
+
+async def activate_free_trial(user_id: int, days: int = 7) -> dict:
+    """فعالسازی اتمیک تست رایگان یک‌باره بر اساس users.id (فقط پس از اتصال موفق)."""
+    if isinstance(days, bool) or int(days) <= 0:
+        raise ValueError(f"days must be > 0, got {days!r}")
+    now = utcnow()
+    exp = now + timedelta(days=int(days))
+    async with _session() as s:
+        res = await s.execute(
+            update(User)
+            .where(
+                User.id == int(user_id),
+                User.trial_used.is_(False),
+                or_(
+                    User.plan.is_(None),
+                    User.plan == "",
+                    User.plan == "free",
+                    User.plan_expires_at.is_(None),
+                    User.plan_expires_at <= now,
+                ),
+            )
+            .values(plan="trial", plan_expires_at=exp, trial_used=True)
+            .returning(User.plan_expires_at)
+        )
+        new_exp = res.scalar_one_or_none()
+        if new_exp is None:
+            return {"activated": False}
+        return {"activated": True, "plan_expires_at": new_exp}
+
+
+async def bind_user_referrer(invitee_user_id: int, referrer_user_id: int) -> bool:
+    """اتصال ضدتقلب معرف به کاربر کاملاً جدید (بر اساس users.id)."""
+    uid = int(invitee_user_id)
+    ref_id = int(referrer_user_id)
+    if uid == ref_id or uid <= 0 or ref_id <= 0:
+        return False
+    async with _session() as s:
+        ref_row = (
+            await s.execute(
+                select(User.id, User.is_banned, User.referred_by_user_id).where(
+                    User.id == ref_id
+                )
+            )
+        ).one_or_none()
+        if (
+            ref_row is None
+            or bool(ref_row[1])
+            or (ref_row[2] is not None and int(ref_row[2]) == uid)
+        ):
+            return False
+
+        has_sess = await s.scalar(
+            select(AccountSession.id).where(AccountSession.user_id == uid).limit(1)
+        )
+        if has_sess is not None:
+            return False
+
+        res = await s.execute(
+            update(User)
+            .where(
+                User.id == uid,
+                User.is_banned.is_(False),
+                User.referred_by_user_id.is_(None),
+                User.referral_rewarded.is_(False),
+                User.has_seen_onboarding.is_(False),
+                User.trial_used.is_(False),
+                User.loyalty_points == 0,
+                or_(User.plan.is_(None), User.plan == "", User.plan == "free"),
+            )
+            .values(referred_by_user_id=ref_id)
+        )
+        return res.rowcount == 1
 
 
 # ═══════ Sessions ═══════
@@ -696,7 +867,7 @@ async def get_users_by_db_ids(ids: list[int]) -> list[dict]:
         return []
     async with _session() as s:
         res = await s.execute(select(User).where(User.id.in_(list(ids))))
-        return [row_to_dict(u) for u in res.scalars().all()]
+        return [_user_to_dict(u) for u in res.scalars().all()]
 
 
 # ═══════ Features ═══════
@@ -2340,6 +2511,101 @@ async def get_global_feature_flags() -> dict[str, bool]:
         return {r.feature_key: bool(r.enabled) for r in res.scalars().all()}
 
 
+async def list_global_feature_flags_full() -> dict[str, dict]:
+    """Return full global flag payloads including point-lock metadata."""
+    async with _session() as s:
+        res = await s.execute(select(GlobalFeatureFlag))
+        return {
+            r.feature_key: {
+                "enabled": bool(r.enabled),
+                "is_point_locked": bool(r.is_point_locked),
+                "unlock_point_cost": int(r.unlock_point_cost or 0),
+            }
+            for r in res.scalars().all()
+        }
+
+
+async def get_global_feature_flag_details() -> dict[str, dict]:
+    """Alias for `list_global_feature_flags_full`."""
+    return await list_global_feature_flags_full()
+
+
+async def set_global_feature_point_lock(
+    feature_key: str,
+    is_point_locked: bool,
+    unlock_point_cost: int | None = None,
+) -> dict:
+    """Configure point-lock toggle and cost on a non-core, non-admin global feature flag."""
+    meta = get_feature(feature_key)
+    if (
+        meta is None
+        or is_core_feature(feature_key)
+        or feature_key in _ADMIN_ONLY_FEATURE_KEYS
+    ):
+        raise ValueError(
+            f"Cannot configure point-lock for core, admin-only, or unknown feature: {feature_key}"
+        )
+
+    locked = bool(is_point_locked)
+    if unlock_point_cost is not None:
+        if isinstance(unlock_point_cost, bool):
+            raise ValueError(f"Invalid unlock_point_cost: {unlock_point_cost!r}")
+        cost_val = int(unlock_point_cost)
+        if locked and not (1 <= cost_val <= 1_000_000):
+            raise ValueError("Point-locked feature unlock_point_cost must be between 1 and 1,000,000")
+        if not locked and not (0 <= cost_val <= 1_000_000):
+            raise ValueError("unlock_point_cost must be between 0 and 1,000,000")
+
+    async with _session() as s:
+        existing = await s.get(GlobalFeatureFlag, feature_key)
+        existing_enabled = bool(existing.enabled) if existing is not None else True
+        existing_cost = int(existing.unlock_point_cost or 0) if existing is not None else 0
+
+        if unlock_point_cost is not None:
+            new_cost = int(unlock_point_cost)
+        elif locked and existing_cost <= 0:
+            new_cost = 25
+        else:
+            new_cost = existing_cost
+
+        stmt = (
+            sqlite_insert(GlobalFeatureFlag)
+            .values(
+                feature_key=feature_key,
+                enabled=existing_enabled,
+                is_point_locked=locked,
+                unlock_point_cost=new_cost,
+            )
+            .on_conflict_do_update(
+                index_elements=["feature_key"],
+                set_={
+                    "is_point_locked": locked,
+                    "unlock_point_cost": new_cost,
+                },
+            )
+        )
+        await s.execute(stmt)
+
+    _notify_entitlement_change(None)
+    return {
+        "feature_key": feature_key,
+        "enabled": existing_enabled,
+        "is_point_locked": locked,
+        "unlock_point_cost": new_cost,
+    }
+
+
+async def get_user_purchased_features(user_id: int) -> set[str]:
+    """Return feature keys unlocked permanently with loyalty points for `users.id`."""
+    async with _session() as s:
+        res = await s.execute(
+            select(UserPurchasedFeature.feature_key).where(
+                UserPurchasedFeature.user_id == int(user_id)
+            )
+        )
+        return {str(fk) for fk in res.scalars().all()}
+
+
 async def set_global_feature_flag(feature_key: str, enabled: bool) -> bool:
     """Enable/disable a controllable feature globally; rejects core or unknown keys."""
     meta = get_feature(feature_key)
@@ -2569,7 +2835,8 @@ def _build_broadcast_conditions(
         now = utcnow()
         conditions.extend([
             User.plan.is_not(None),
-            User.plan != "free",
+            User.plan != "",
+            User.plan.notin_(["free", "trial"]),
             User.plan_expires_at.is_not(None),
             User.plan_expires_at > now,
         ])

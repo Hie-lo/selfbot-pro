@@ -235,11 +235,11 @@ async def run_all():
         assert "ساده" in txt2_c  # safe fallback to tiers[0]
         await db.update_user(2001, tier_slug="starter")
 
-        for k in ("dice", "heart_animation", "typing_animation"):
+        for k in ("dice", "heart_animation", "typing_animation", "translate"):
             await db.set_user_feature_override(uid, k, "deny")
         txt2_empty, _ = await ob.render_onboarding_step(SimpleNamespace(id=2001, first_name="A"), await db.get_user_by_id(uid), 2)
         assert "پروفایل من" in txt2_empty and ".راهنما" in txt2_empty
-        for k in ("dice", "heart_animation", "typing_animation"):
+        for k in ("dice", "heart_animation", "typing_animation", "translate"):
             await db.set_user_feature_override(uid, k, "inherit")
 
         # 3) ob:done marks seen & transitions to main menu; next /start goes directly to main menu
@@ -284,8 +284,13 @@ async def run_all():
         u_deep = await db.create_user(2004, "Deep", "dp")
         m_deep = _FakeMsg(2004, "/start ref_99")
         await handlers_mod.cmd_start(_msg_upd(m_deep, 2004), _Ctx(args=["ref_99"]))
-        assert "۱/۳" not in m_deep.replies[-1][0]
-        assert (await db.get_user_by_id(u_deep["id"]))["has_seen_onboarding"] is False
+        assert "۱/۳" in m_deep.replies[-1][0]  # ref_<id> DOES NOT suppress Onboarding Step 0!
+
+        u_deep_other = await db.create_user(2009, "DeepOther", "dpo")
+        m_deep_other = _FakeMsg(2009, "/start promo_abc")
+        await handlers_mod.cmd_start(_msg_upd(m_deep_other, 2009), _Ctx(args=["promo_abc"]))
+        assert "۱/۳" not in m_deep_other.replies[-1][0]
+        assert (await db.get_user_by_id(u_deep_other["id"]))["has_seen_onboarding"] is False
 
         # Existing customer by session
         u_ex_sess = await db.create_user(2005, "ExSess", "es")
@@ -347,62 +352,61 @@ async def run_all():
         _TR_RE = r"^\.(?:ترجمه|tr)(?:\s+([\s\S]+))?$"
         _PR_RE = r"^\.(?:ai|پرامپت)(?:\s+([\s\S]+))?$"
 
-        # At starter: translate & ai_prompt silently blocked at runtime + hidden in .راهنما & Bot panels
-        ev_tr_locked = _FakeSBEvent(".ترجمه hello", pattern=_TR_RE, chat_id=e2e_tg)
-        await tr_cmd(ev_tr_locked)
-        assert not sb.inline_queries and not ev_tr_locked.edits
+        # At starter: translate IS allowed (Tier 1), ai_prompt & save_from_link silently blocked + hidden
+        ev_tr_ok0 = _FakeSBEvent(".ترجمه hello", pattern=_TR_RE, chat_id=e2e_tg)
+        await tr_cmd(ev_tr_ok0)
+        assert len(sb.inline_queries) == 1
+        sb.inline_queries.clear()
 
         ev_pr_locked = _FakeSBEvent(".پرامپت سلام", pattern=_PR_RE, chat_id=e2e_tg)
         await pr_cmd(ev_pr_locked)
         assert not ev_pr_locked.edits and not ev_pr_locked.replies
 
         starter_eff = await entitlements.get_effective_features(e2e_id)
-        assert "translate" not in starter_eff and "ai_prompt" not in starter_eff
-        assert "ترجمه" not in help_content.text_index_for_user(starter_eff, is_admin=False)
+        assert "translate" in starter_eff and "save_from_link" not in starter_eff and "ai_prompt" not in starter_eff
+        assert ".ترجمه" in help_content.section_text_for_user("commands", starter_eff, is_admin=False)
+        assert ".ذخیره" not in help_content.section_text_for_user("commands", starter_eff, is_admin=False)
+        assert "ضد حذف" not in help_content.text_index_for_user(starter_eff, is_admin=False)
         assert "storage" not in str(keyboards_mod.main_menu_kb(True, False, allowed_features=starter_eff))
 
-        # Custom starter price_toman = 149,000 applied to 1m subscription UI
+        # Unified PLANS pricing in subscription UI (ignores tier price_toman)
         await db.update_tier_config("starter", price_toman=149000)
         q_sub = _FakeQuery("subscription", e2e_tg)
         await sub_mod.cb_subscription(_cb_upd(q_sub, e2e_tg), _Ctx())
-        assert "149,000" in q_sub.edits[-1][0] and "149,000" in str(q_sub.edits[-1][1])
+        p1_str = f"{PLANS['1m']['price']:,}"
+        assert p1_str in q_sub.edits[-1][0] and p1_str in str(q_sub.edits[-1][1])
+        assert "149,000" not in q_sub.edits[-1][0]
 
-        # Month 1 grant (30d -> +10 pts, still starter, no upgrade yet)
+        # Month 1 grant (30d -> +10 pts AND instant Tier-2 jump to 'active'!)
         bot_adm = _FakeBot()
         exp1 = calc_plan_expiry(30, None)
         await db.update_user(e2e_tg, plan="premium", plan_expires_at=exp1)
-        await ae.on_subscription_granted(bot_adm, e2e_id, 30, None)
-        assert (await db.get_user_by_id(e2e_id))["loyalty_points"] == 10
+        await ae.on_subscription_granted(bot_adm, e2e_id, 30, None, previous_plan="free")
+        u_after_sub1 = await db.get_user_by_id(e2e_id)
+        assert u_after_sub1["loyalty_points"] == 10
+        assert u_after_sub1["tier_slug"] == "active"
+        assert u_after_sub1["ai_tokens"] == 3  # active tier token_reward == 3
         assert len(await loyalty.list_pending_upgrade_requests()) == 0
 
-        # 3-month renewal within grace period (90d -> +30 + 5 streak = +35 -> 45 >= 30 -> pending upgrade to active!)
-        exp2 = calc_plan_expiry(90, exp1)
-        await db.update_user(e2e_tg, plan="premium", plan_expires_at=exp2)
-        await ae.on_subscription_granted(bot_adm, e2e_id, 90, exp1)
-        assert (await db.get_user_by_id(e2e_id))["loyalty_points"] == 45
-        pend = await loyalty.list_pending_upgrade_requests()
-        assert len(pend) == 1 and pend[0]["user_id"] == e2e_id and pend[0]["to_tier"] == "active"
-
-        # Admin approves pending upgrade -> DM sent, token_reward(3) granted, cache invalidated
-        req_id = pend[0]["id"]
-        q_app = _FakeQuery(f"ae:upga:{req_id}:n", 42)
-        ctx_app = _Ctx(bot=bot_adm)
-        await ae.cb_admin_entitlements(_cb_upd(q_app, 42, first_name="Adm"), ctx_app)
-        u_after_upg = await db.get_user_by_id(e2e_id)
-        assert u_after_upg["tier_slug"] == "active"
-        assert u_after_upg["ai_tokens"] == 3  # active tier token_reward == 3
-        assert any(m["chat_id"] == e2e_tg and "فعال" in m["text"] for m in bot_adm.sent)
-
-        # Immediately without restart: translate now works at runtime AND appears in .راهنما & Bot panels!
-        ev_tr_ok = _FakeSBEvent(".ترجمه hello world", pattern=_TR_RE, chat_id=e2e_tg)
-        await tr_cmd(ev_tr_ok)
-        assert len(sb.inline_queries) == 1
+        # Immediately without restart: Tier-2 features unlocked in .راهنما & Bot panels!
         active_eff = await entitlements.get_effective_features(e2e_id)
-        assert "translate" in active_eff
+        assert "save_from_link" in active_eff
         assert "ذخیره از لینک / استیکر" in help_content.text_index_for_user(active_eff, is_admin=False)
         assert ".ترجمه" in help_content.section_text_for_user("commands", active_eff, is_admin=False)
         assert "hlp:save:" in str(help_panel.help_markup("main", e2e_tg, allowed_features=active_eff))
         assert "storage" in str(keyboards_mod.main_menu_kb(True, False, allowed_features=active_eff))
+
+        # Earn points toward Tier 3 (loyal=180), request upgrade & admin approves -> DM sent + 5 tokens granted
+        await loyalty.adjust_user_loyalty_points(e2e_id, 180)
+        req_res = await loyalty.request_tier_upgrade(e2e_id)
+        req_id = req_res["request"]["id"]
+        q_app = _FakeQuery(f"ae:upga:{req_id}:n", 42)
+        ctx_app = _Ctx(bot=bot_adm)
+        await ae.cb_admin_entitlements(_cb_upd(q_app, 42, first_name="Adm"), ctx_app)
+        u_after_upg = await db.get_user_by_id(e2e_id)
+        assert u_after_upg["tier_slug"] == "loyal"
+        assert u_after_upg["ai_tokens"] == 8  # 3 (active) + 5 (loyal)
+        assert any(m["chat_id"] == e2e_tg and "وفادار" in m["text"] for m in bot_adm.sent)
 
         # Grant override allow on ai_prompt -> deducts 1 token on success, refunds 1 on AI failure
         await db.set_user_feature_override(e2e_id, "ai_prompt", "allow")
@@ -419,12 +423,12 @@ async def run_all():
         ev_pr_ok = _FakeSBEvent(".پرامپت یک سوال", pattern=_PR_RE, chat_id=e2e_tg)
         await pr_cmd(ev_pr_ok)
         assert "پاسخ تست" in ev_pr_ok.edits[-1]
-        assert (await db.get_user_by_id(e2e_id))["ai_tokens"] == 2  # 3 - 1
+        assert (await db.get_user_by_id(e2e_id))["ai_tokens"] == 7  # 8 - 1
 
         fail_ai = True
         ev_pr_err = _FakeSBEvent(".پرامپت خطا", pattern=_PR_RE, chat_id=e2e_tg)
         await pr_cmd(ev_pr_err)
-        assert (await db.get_user_by_id(e2e_id))["ai_tokens"] == 2  # 2 - 1 + 1 refunded
+        assert (await db.get_user_by_id(e2e_id))["ai_tokens"] == 7  # 7 - 1 + 1 refunded
 
         # Static architecture audit:
         # 1) database/db.py has ZERO imports of core.entitlements or core.loyalty

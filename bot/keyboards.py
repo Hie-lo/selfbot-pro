@@ -330,26 +330,14 @@ def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
 
 # ═══════ خرید اشتراک ═══════
 
-def get_effective_plan_price(plan_key: str, tier: dict | None, base_price: int) -> int:
-    """قیمت موثر پلن با اعمال قیمت ماهانه سطح کاربر (در صورت > 0)."""
-    if plan_key == "1m" and tier is not None:
-        tier_price = int(tier.get("price_toman") or 0)
-        if tier_price > 0:
-            return tier_price
-    return int(base_price)
-
-
 def plans_kb(
     plans: dict,
     price_suffix: str = "تومان",
-    *,
-    tier: dict | None = None,
 ) -> InlineKeyboardMarkup:
     """لیست پلن‌های قابل خرید"""
     buttons = []
     for key, plan in plans.items():
-        eff = get_effective_plan_price(key, tier, plan["price"])
-        price = f"{eff:,}"
+        price = f"{int(plan['price']):,}"
         buttons.append([
             styled_button(
                 f"💎 {plan['title']} — {price} {price_suffix}",

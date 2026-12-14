@@ -279,14 +279,14 @@ async def test_global_tiers_and_economy_flows():
     assert (await db.get_tier("active"))["price_toman"] == 150000
     assert bot.edited[-1]["message_id"] == 77
 
-    # 4) Monotonic min_points validation & update
+    # 4) Monotonic min_points validation & update (active=100, loyal=180)
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:minp", 42, message_id=78, chat_id=42)), ctx)
-    m_bad_minp = _FakeMessage("80", 42)  # >= loyal (80)
+    m_bad_minp = _FakeMessage("180", 42)  # >= loyal (180)
     await ae.handle_ae_text_input(_msg_upd(m_bad_minp), ctx)
     assert "ae_input" in ctx.user_data and "خطا" in m_bad_minp.replies[-1]["text"]
 
-    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("40", 42)), ctx)
-    assert (await db.get_tier("active"))["min_points"] == 40
+    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("120", 42)), ctx)
+    assert (await db.get_tier("active"))["min_points"] == 120
 
     # Toggle approval & tier feature
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:appr", 42)), ctx)
@@ -368,8 +368,8 @@ async def test_user_tristate_manual_tier_and_deltas():
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery(f"ae:up:{uid}", 42, message_id=89, chat_id=42)), ctx)
     await ae.handle_ae_text_input(_msg_upd(_FakeMessage("+40", 42)), ctx)
     assert (await db.get_user_by_id(uid))["loyalty_points"] == 40
-    # Pending request notification sent to ADMIN_TELEGRAM_ID (42)
-    assert any(m["chat_id"] == 42 and "درخواست ارتقای سطح جدید" in m["text"] for m in bot.sent)
+    # Phase 6A: adjust_user_loyalty_points does NOT auto-create upgrade requests
+    assert await loyalty.list_pending_upgrade_requests() == []
     print("  ✓ test_user_tristate_manual_tier_and_deltas")
 
 
@@ -377,11 +377,13 @@ async def test_upgrades_list_push_and_subscription_hook():
     await _reset_fresh_db()
     await db.create_user(42, "Admin", "adm")
 
-    # Create 6 users reaching threshold -> 2 pages in ae:upg (per_page=5)
+    # Create 6 users reaching loyal threshold (180 pts from active) -> 2 pages in ae:upg (per_page=5)
     users = []
     for i in range(6):
         u = await db.create_user(8000 + i, f"U{i}", f"u{i}")
-        await loyalty.adjust_user_loyalty_points(u["id"], 90)
+        await loyalty.set_user_tier_manual(u["id"], "active")
+        await loyalty.adjust_user_loyalty_points(u["id"], 200)
+        await loyalty.request_tier_upgrade(u["id"])
         users.append(u)
 
     # Deny anti_edit & global-disable timed_saver on users[5] (the sole item on page 1!)
@@ -434,9 +436,10 @@ async def test_upgrades_list_push_and_subscription_hook():
     q_app = _FakeQuery(f"adm_ok_{req_sub['id']}", 42)
     bot_sub = _FakeBot()
     await admin_mod.cb_admin_approve(_cb_upd(q_app), _ctx(bot=bot_sub))
-    # 3m (90d -> 3 months) = 30 pts -> crosses 'active' (30)! Admin receives upgrade notification!
+    # 3m (90d -> 3 months) = 30 pts + instant zero-cost Tier-2 jump to 'active'!
     assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 30
-    assert any(m["chat_id"] == 42 and "درخواست ارتقای سطح جدید" in m["text"] for m in bot_sub.sent)
+    assert (await db.get_user_by_id(sub_u["id"]))["tier_slug"] == "active"
+    assert any(m["chat_id"] == 8999 and "تبریک" in m["text"] for m in bot_sub.sent)
 
     # Manual grant (admsub_8999_1m) captures prev_expiry BEFORE _grant_subscription -> streak bonus!
     q_grant = _FakeQuery("admsub_8999_1m", 42)

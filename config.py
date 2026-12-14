@@ -54,10 +54,9 @@ MAX_CLIENTS: int = int(os.getenv("MAX_CLIENTS_PER_SERVER", "20"))
 
 # پلن‌های قابل خرید — key: کلید داخلی
 PLANS: dict[str, dict] = {
-    "1m": {"title": "۱ ماهه", "days": 30, "price": 150_000},
-    "3m": {"title": "۳ ماهه", "days": 90, "price": 400_000},
-    "6m": {"title": "۶ ماهه", "days": 180, "price": 750_000},
-    "12m": {"title": "۱۲ ماهه", "days": 365, "price": 1_300_000},
+    "1m": {"title": "۱ ماهه", "days": 30, "price": 300_000},
+    "3m": {"title": "۳ ماهه", "days": 90, "price": 837_000},
+    "6m": {"title": "۶ ماهه", "days": 180, "price": 1_500_000},
 }
 
 # برای سازگاری با نسخه قبلی

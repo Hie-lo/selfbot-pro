@@ -213,7 +213,7 @@ async def test_silent_fail_closed_and_instant_activation():
     await ae_edit(ev_ed)
     assert len(sb_ae.sent) == 1 and "before" in sb_ae.sent[0][1]
 
-    # 3) translate: tier 1 (starter) -> disallowed -> silent; override allow -> works
+    # 3) translate: tier 1 (starter) -> allowed by default in Phase 6A; deny override -> silent; allow -> works
     await db.update_user(6001, tier_slug="starter")
     runtime.bot_username = "helper_bot"
     sb_tr = _FakeClient()
@@ -221,10 +221,11 @@ async def test_silent_fail_closed_and_instant_activation():
     await tr.start()
     tr_cmd = next(fn for fn, _ in sb_tr.handlers)
     ev_tr = _FakeCmdEvent(".ترجمه hello", pattern=r"^\.(?:ترجمه|tr)(?:\s+([\s\S]+))?$")
+    await db.set_user_feature_override(uid, "translate", "deny")
     await tr_cmd(ev_tr)
     assert ev_tr.edits == [] and ev_tr.deleted is False and sb_tr.inline_queries == []
 
-    await db.set_user_feature_override(uid, "translate", "allow")
+    await db.set_user_feature_override(uid, "translate", "inherit")
     await tr_cmd(ev_tr)
     assert len(sb_tr.inline_queries) == 1 and ev_tr.deleted is True
 

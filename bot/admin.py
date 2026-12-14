@@ -18,7 +18,7 @@ from bot.keyboards import (
     admin_user_kb,
     back_kb,
 )
-from bot.subscription import is_admin, check_subscription
+from bot.subscription import is_admin, check_subscription, plan_label
 from core.security import calc_plan_expiry
 from core import access, entitlements, loyalty
 from database import db
@@ -204,11 +204,14 @@ async def cb_admin_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("❌ کاربر پیدا نشد", show_alert=True)
         return
     prev_expiry = user.get("plan_expires_at")
+    prev_plan = user.get("plan")
     expires = await _grant_subscription(user, req["days"])
 
     try:
         from bot.admin_entitlements import on_subscription_granted
-        await on_subscription_granted(context.bot, user["id"], req["days"], prev_expiry)
+        await on_subscription_granted(
+            context.bot, user["id"], req["days"], prev_expiry, previous_plan=prev_plan
+        )
     except Exception as e:
         logger.warning(f"on_subscription_granted on approve failed: {e}")
 
@@ -394,7 +397,7 @@ async def render_admin_user(query, db_user_id: int):
             f" (@{user['username']})" if user.get("username") else ""
         ),
         tg_id=user["telegram_id"],
-        plan=user.get("plan") or "free",
+        plan=plan_label(user.get("plan")),
         expires=expires if has_sub else "—",
         status=status,
         features=enabled,
@@ -453,10 +456,13 @@ async def cb_admin_grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     prev_expiry = user.get("plan_expires_at")
+    prev_plan = user.get("plan")
     expires = await _grant_subscription(user, plan["days"])
     try:
         from bot.admin_entitlements import on_subscription_granted
-        await on_subscription_granted(context.bot, user["id"], plan["days"], prev_expiry)
+        await on_subscription_granted(
+            context.bot, user["id"], plan["days"], prev_expiry, previous_plan=prev_plan
+        )
     except Exception as e:
         logger.warning(f"on_subscription_granted on grant failed: {e}")
     await db.audit_log(

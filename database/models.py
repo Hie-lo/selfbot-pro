@@ -102,6 +102,7 @@ class User(Base):
         Index("idx_users_tgid", "telegram_id"),
         Index("idx_users_phone", "phone_hash"),
         Index("idx_users_tier", "tier_slug"),
+        Index("idx_users_ref", "referred_by_user_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -130,6 +131,9 @@ class User(Base):
     activity_tokens_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
     highest_rewarded_tier_order: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     has_seen_onboarding: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    trial_used: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    referred_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    referral_rewarded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
@@ -545,6 +549,8 @@ class GlobalFeatureFlag(Base):
 
     feature_key: Mapped[str] = mapped_column(String(32), primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
+    is_point_locked: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    unlock_point_cost: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
 
 class LoyaltyTier(Base):
@@ -593,6 +599,7 @@ class LoyaltyUpgradeRequest(Base):
     activity_points_snapshot: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0"
     )
+    points_reserved: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="pending", server_default="pending")
     created_at: Mapped[float] = mapped_column(Float, nullable=False)
     reviewed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -613,3 +620,19 @@ class UserGameStat(Base):
     plays_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     wins_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_played_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class UserPurchasedFeature(Base):
+    __tablename__ = "user_purchased_features"
+    __table_args__ = (
+        UniqueConstraint("user_id", "feature_key", name="uq_user_purchased_feature"),
+        Index("idx_upf_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    feature_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    points_spent: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    purchased_at: Mapped[float] = mapped_column(Float, nullable=False)

@@ -4,6 +4,7 @@
 import html
 import asyncio
 import logging
+import re
 from typing import AbstractSet
 from bot.keyboards import monitor_menu_kb, mon_confirm_delete_kb
 from telegram import Update
@@ -212,6 +213,8 @@ async def render_main_menu_for_user(tg_user, user: dict):
 
 register_main_menu_renderer(render_main_menu_for_user)
 
+_REF_START_RE = re.compile(r"^ref_([1-9]\d{0,9})$")
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(context, "user_data", None):
@@ -219,6 +222,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("bc_draft", None)
     user = await get_or_create_user(update)
     args = getattr(context, "args", None)
+    if args and not is_admin_id(update.effective_user.id):
+        m = _REF_START_RE.match(str(args[0] or "").strip())
+        if m:
+            try:
+                bound = await db.bind_user_referrer(int(user["id"]), int(m.group(1)))
+                if bound:
+                    user = await db.get_user(update.effective_user.id) or user
+            except Exception as exc:
+                logger.debug(f"bind_user_referrer skipped: {exc}")
     show_ob, mark_seen = await should_auto_onboard(
         user, update.effective_user.id, args=args
     )
@@ -802,9 +814,11 @@ async def cb_connect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     user = await get_or_create_user(update)
+    if user.get("is_banned"):
+        return
 
     has_sub = await check_subscription(user)
-    if not has_sub:
+    if not has_sub and bool(user.get("trial_used", False)):
         await query.edit_message_text(
             t("no_subscription", price=f"{MONTHLY_PRICE_TOMAN:,}"),
             reply_markup=back_kb(),
@@ -1008,9 +1022,12 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
 
     # لاگین موفق
     try:
-        await _finalize_and_save(user, context)
+        trial_activated = await _finalize_and_save(user, context)
+        ok_text = t("login_success")
+        if trial_activated:
+            ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
         await query.edit_message_text(
-            t("login_success"),
+            ok_text,
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, True, db_user_id=user["id"]
             ),
@@ -1133,10 +1150,13 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        await _finalize_and_save(user, context)
+        trial_activated = await _finalize_and_save(user, context)
+        ok_text = t("login_success")
+        if trial_activated:
+            ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
         await safe_send(
             update.effective_chat,
-            t("login_success"),
+            ok_text,
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, True, db_user_id=user["id"]
             ),
@@ -1152,7 +1172,7 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE):
+async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE) -> bool:
     session_string = await client_manager.finalize_login(user["id"])
 
     try:
@@ -1167,6 +1187,9 @@ async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE):
         )
         await db.update_session_status(user["id"], "connected")
         await db.audit_log(user["id"], "login_success", "")
+        trial_res = await db.activate_free_trial(user["id"], days=7)
+        if trial_res.get("activated"):
+            await db.audit_log(user["id"], "free_trial_activated", "7d")
     except Exception:
         from core.plugin_manager import unload_all_for_user
         try:
@@ -1185,6 +1208,7 @@ async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE):
         raise
 
     context.user_data.clear()
+    return bool(trial_res.get("activated"))
 
 
 # ═══════════════════════════════════
@@ -1299,11 +1323,14 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # اگر اشتراک فعلی هنوز فعال است، روزها به آن اضافه می‌شود
     prev_expiry = user.get("plan_expires_at")
+    prev_plan = user.get("plan")
     expires = calc_plan_expiry(days, prev_expiry)
-    await db.update_user(target_id, plan="premium", plan_expires_at=expires)
+    await db.set_user_plan(target_id, "premium", expires)
     await db.audit_log(user["id"], "subscription_activated", f"days={days}")
     try:
-        await on_subscription_granted(context.bot, user["id"], days, prev_expiry)
+        await on_subscription_granted(
+            context.bot, user["id"], days, prev_expiry, previous_plan=prev_plan
+        )
     except Exception as e:
         logger.warning(f"on_subscription_granted on /activate failed: {e}")
     state = await access.sync_user(user["id"])

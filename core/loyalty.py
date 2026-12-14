@@ -20,14 +20,19 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from config import ADMIN_TELEGRAM_ID
 from core import entitlements
+from core.feature_registry import get_feature, is_core_feature
 from database import db
 from database.models import (
+    GlobalFeatureFlag,
     LoyaltyTier,
     LoyaltyUpgradeRequest,
     User,
     UserGameStat,
+    UserPurchasedFeature,
     row_to_dict,
 )
+
+_ADMIN_ONLY_FEATURES: frozenset[str] = frozenset({"emoji_id"})
 
 ALLOWED_LOYALTY_RULE_KEYS: tuple[str, ...] = (
     "points_per_month",
@@ -289,6 +294,37 @@ async def award_activity_tokens(
 # ═══════ 3. Loyalty & Activity Points ═══════
 
 
+async def _supersede_and_refund_pending_in_tx(
+    session,
+    user: User,
+    *,
+    now_ts_f: float,
+    exclude_request_id: int | None = None,
+) -> int:
+    """Supersede pending requests (except `exclude_request_id`) and refund their escrowed points."""
+    sup_stmt = (
+        update(LoyaltyUpgradeRequest)
+        .where(
+            LoyaltyUpgradeRequest.user_id == user.id,
+            LoyaltyUpgradeRequest.status == "pending",
+        )
+        .values(status="superseded", reviewed_at=now_ts_f)
+    )
+    if exclude_request_id is not None:
+        sup_stmt = sup_stmt.where(LoyaltyUpgradeRequest.id != int(exclude_request_id))
+    sup_stmt = sup_stmt.returning(LoyaltyUpgradeRequest.points_reserved)
+    reserved_rows = (await session.execute(sup_stmt)).scalars().all()
+    refund_total = sum(max(0, int(r or 0)) for r in reserved_rows)
+    if refund_total > 0:
+        await session.execute(
+            update(User)
+            .where(User.id == user.id)
+            .values(loyalty_points=User.loyalty_points + refund_total)
+        )
+        await session.refresh(user)
+    return refund_total
+
+
 async def _apply_tier_transition_in_tx(
     session,
     user: User,
@@ -298,7 +334,7 @@ async def _apply_tier_transition_in_tx(
     now_ts_f: float,
     exclude_request_id: int | None = None,
 ) -> int:
-    """Move `user` to `target_tier`, grant one-time tier reward tokens, and supersede covered pending requests."""
+    """Move `user` to `target_tier`, grant one-time tier reward tokens, and supersede+refund pending requests."""
     user.tier_slug = target_tier.slug
     highest = int(user.highest_rewarded_tier_order or 1)
     tokens_awarded = sum(
@@ -310,22 +346,12 @@ async def _apply_tier_transition_in_tx(
         user.ai_tokens = int(user.ai_tokens or 0) + tokens_awarded
     user.highest_rewarded_tier_order = max(highest, int(target_tier.sort_order))
 
-    covered_slugs = [
-        t.slug for t in all_tiers if int(t.sort_order) <= int(target_tier.sort_order)
-    ]
-    if covered_slugs:
-        sup_stmt = (
-            update(LoyaltyUpgradeRequest)
-            .where(
-                LoyaltyUpgradeRequest.user_id == user.id,
-                LoyaltyUpgradeRequest.status == "pending",
-                LoyaltyUpgradeRequest.to_tier.in_(covered_slugs),
-            )
-            .values(status="superseded", reviewed_at=now_ts_f)
-        )
-        if exclude_request_id is not None:
-            sup_stmt = sup_stmt.where(LoyaltyUpgradeRequest.id != exclude_request_id)
-        await session.execute(sup_stmt)
+    await _supersede_and_refund_pending_in_tx(
+        session,
+        user,
+        now_ts_f=now_ts_f,
+        exclude_request_id=exclude_request_id,
+    )
     return tokens_awarded
 
 
@@ -468,9 +494,10 @@ async def award_subscription_loyalty(
     months: int,
     *,
     previous_expiry_ts: float | int | datetime | None = None,
+    previous_plan: str | None = None,
     now_ts: float | int | datetime | None = None,
 ) -> dict:
-    """Award loyalty points and streak bonus for subscription purchase/renewal."""
+    """Award loyalty points, renewal streak, and zero-cost Tier-2 jump on first paid sub."""
     if isinstance(months, bool) or int(months) <= 0:
         raise ValueError(f"months must be > 0, got {months!r}")
     uid = int(user_id)
@@ -480,31 +507,83 @@ async def award_subscription_loyalty(
     rules = await get_loyalty_rules()
 
     async with _get_user_lock(uid):
+        tiers_snapshot: list[tuple[str, int]] = []
+        cur_tier_slug = ""
         async with _tx() as s:
             user = await s.get(User, uid)
             if user is None:
                 raise ValueError(f"User {uid} not found")
 
-            user.loyalty_months = int(user.loyalty_months or 0) + m_int
+            had_paid_months = int(user.loyalty_months or 0) > 0
+            not_from_trial = (previous_plan or "") != "trial"
             grace_secs = int(rules["streak_grace_days"]) * 86400.0
-            if prev_f is not None and now_f <= (prev_f + grace_secs):
+            if (
+                had_paid_months
+                and not_from_trial
+                and prev_f is not None
+                and now_f <= (prev_f + grace_secs)
+            ):
                 user.renewal_streak = max(1, int(user.renewal_streak or 0)) + 1
                 bonus_applied = int(rules["streak_bonus_points"])
             else:
                 user.renewal_streak = 1
                 bonus_applied = 0
 
+            user.loyalty_months = int(user.loyalty_months or 0) + m_int
             points_added = m_int * int(rules["points_per_month"]) + bonus_applied
-            user.loyalty_points = int(user.loyalty_points or 0) + points_added
             user.last_renewal_at = now_f
             await s.flush()
 
-            total_points = int(user.loyalty_points)
+            res_lp = await s.execute(
+                update(User)
+                .where(User.id == uid)
+                .values(loyalty_points=User.loyalty_points + points_added)
+                .returning(User.loyalty_points)
+            )
+            total_points = int(res_lp.scalar_one())
+            await s.refresh(user)
             streak = int(user.renewal_streak)
+            cur_tier_slug = str(user.tier_slug or "")
 
-        upgrade_result = await _check_and_create_upgrade_request_unlocked(
-            uid, allow_reopen_rejected=True, now_ts=now_f
-        )
+            tiers_all = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            tiers_snapshot = [(t.slug, int(t.sort_order)) for t in tiers_all]
+
+        upgrade_result: dict | None = None
+        cur_order = next((so for sl, so in tiers_snapshot if sl == cur_tier_slug), None)
+        if cur_order is None and tiers_snapshot:
+            cur_tier_slug, cur_order = tiers_snapshot[0]
+        tier2_slug = next((sl for sl, so in tiers_snapshot if so == 2), None)
+
+        if cur_order == 1 and tier2_slug is not None:
+            before = await entitlements.get_effective_features(uid)
+            tokens_awarded = 0
+            async with _tx() as s:
+                u_tx = await s.get(User, uid)
+                if u_tx is None:
+                    raise ValueError(f"User {uid} not found")
+                tiers_tx = list(
+                    (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                    .scalars()
+                    .all()
+                )
+                t2 = next((t for t in tiers_tx if int(t.sort_order) == 2), None)
+                if t2 is not None:
+                    tokens_awarded = await _apply_tier_transition_in_tx(
+                        s, u_tx, t2, tiers_tx, now_ts_f=now_f
+                    )
+            entitlements.invalidate_user(uid)
+            after = await entitlements.get_effective_features(uid)
+            upgrade_result = {
+                "status": "auto_approved",
+                "from_tier": cur_tier_slug,
+                "to_tier": tier2_slug,
+                "newly_unlocked": sorted(after - before),
+                "tokens_awarded": tokens_awarded,
+            }
 
     return {
         "points_added": points_added,
@@ -522,7 +601,7 @@ async def award_activity_points(
     source: str = "activity",
     now_ts: float | int | datetime | None = None,
 ) -> dict:
-    """Award anti-farming activity points capped daily (UTC) and check upgrade eligibility."""
+    """Award anti-farming activity points capped daily (UTC) without auto-creating upgrade requests."""
     del source
     if isinstance(points, bool) or int(points) <= 0:
         raise ValueError(f"points must be > 0, got {points!r}")
@@ -551,31 +630,28 @@ async def award_activity_points(
             user.activity_points_today = used_today + granted
             if granted > 0:
                 user.activity_points_total = int(user.activity_points_total or 0) + granted
-                user.loyalty_points = int(user.loyalty_points or 0) + granted
             await s.flush()
 
+            if granted > 0:
+                res_lp = await s.execute(
+                    update(User)
+                    .where(User.id == uid)
+                    .values(loyalty_points=User.loyalty_points + granted)
+                    .returning(User.loyalty_points)
+                )
+                total_points = int(res_lp.scalar_one())
+                await s.refresh(user)
+            else:
+                total_points = int(user.loyalty_points or 0)
+
             remaining_today = max(0, cap - int(user.activity_points_today))
-            total_points = int(user.loyalty_points or 0)
-
-        if granted == 0:
-            return {
-                "points_added": 0,
-                "capped": True,
-                "remaining_today": 0,
-                "total_points": total_points,
-                "upgrade_result": None,
-            }
-
-        upgrade_result = await _check_and_create_upgrade_request_unlocked(
-            uid, allow_reopen_rejected=False, now_ts=now_f
-        )
 
     return {
         "points_added": granted,
         "capped": granted < req_pts,
         "remaining_today": remaining_today,
         "total_points": total_points,
-        "upgrade_result": upgrade_result,
+        "upgrade_result": None,
     }
 
 
@@ -585,12 +661,12 @@ async def adjust_user_loyalty_points(
     *,
     now_ts: float | int | datetime | None = None,
 ) -> dict:
-    """Admin manual adjustment of loyalty_points (floored at 0, bypasses daily cap)."""
+    """Admin manual adjustment of loyalty_points (floored at 0, bypasses daily cap, never auto-upgrades)."""
+    del now_ts
     if isinstance(delta, bool):
         raise ValueError(f"Invalid delta: {delta!r}")
     uid = int(user_id)
     d = int(delta)
-    now_f = _to_utc_ts(now_ts)
 
     async with _get_user_lock(uid):
         async with _tx() as s:
@@ -605,19 +681,289 @@ async def adjust_user_loyalty_points(
                 raise ValueError(f"User {uid} not found")
             total_points = int(new_pts)
 
-        upgrade_result = None
-        if d > 0:
-            upgrade_result = await _check_and_create_upgrade_request_unlocked(
-                uid, allow_reopen_rejected=True, now_ts=now_f
-            )
-
     return {
         "total_points": total_points,
-        "upgrade_result": upgrade_result,
+        "upgrade_result": None,
     }
 
 
-# ═══════ 4. Atomic Upgrade Approval Workflow ═══════
+# ═══════ 4. Spendable Points Escrow Upgrade, Point-Locks & Referrals ═══════
+
+
+async def request_tier_upgrade(
+    user_id: int,
+    *,
+    now_ts: float | int | datetime | None = None,
+) -> dict:
+    """Spend loyalty points from wallet to upgrade to next tier (or escrow while pending admin approval)."""
+    uid = int(user_id)
+    now_f = _to_utc_ts(now_ts)
+
+    async with _get_user_lock(uid):
+        factory = db.get_session_factory()
+        async with factory() as s:
+            user = await s.get(User, uid)
+            if user is None:
+                raise ValueError(f"User {uid} not found")
+            tiers = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            current_tier = _resolve_tier(tiers, user.tier_slug)
+            idx = next(i for i, t in enumerate(tiers) if t.slug == current_tier.slug)
+            if idx + 1 >= len(tiers):
+                raise ValueError("شما هم‌اکنون در بالاترین سطح وفاداری هستید.")
+            next_tier = tiers[idx + 1]
+
+            has_pending = await s.scalar(
+                select(LoyaltyUpgradeRequest.id)
+                .where(
+                    LoyaltyUpgradeRequest.user_id == uid,
+                    LoyaltyUpgradeRequest.status == "pending",
+                )
+                .limit(1)
+            )
+            if has_pending is not None:
+                raise ValueError("شما هم‌اکنون یک درخواست ارتقای در انتظار تایید دارید.")
+
+        cost = max(0, int(next_tier.min_points))
+
+        if not bool(next_tier.requires_admin_approval):
+            before = await entitlements.get_effective_features(uid)
+            tokens_awarded = 0
+            final_points = 0
+            async with _tx() as s:
+                u_tx = await s.get(User, uid)
+                if u_tx is None:
+                    raise ValueError(f"User {uid} not found")
+                has_pend_tx = await s.scalar(
+                    select(LoyaltyUpgradeRequest.id)
+                    .where(
+                        LoyaltyUpgradeRequest.user_id == uid,
+                        LoyaltyUpgradeRequest.status == "pending",
+                    )
+                    .limit(1)
+                )
+                if has_pend_tx is not None:
+                    raise ValueError("شما هم‌اکنون یک درخواست ارتقای در انتظار تایید دارید.")
+
+                tiers_tx = list(
+                    (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                    .scalars()
+                    .all()
+                )
+                target_tx = next((t for t in tiers_tx if t.slug == next_tier.slug), None)
+                if target_tx is None:
+                    raise ValueError(f"Unknown target tier: {next_tier.slug}")
+
+                if cost > 0:
+                    res_ded = await s.execute(
+                        update(User)
+                        .where(User.id == uid, User.loyalty_points >= cost)
+                        .values(loyalty_points=User.loyalty_points - cost)
+                        .returning(User.loyalty_points)
+                    )
+                    if res_ded.scalar_one_or_none() is None:
+                        raise ValueError("امتیاز کافی برای ارتقای سطح ندارید.")
+                    await s.refresh(u_tx)
+
+                tokens_awarded = await _apply_tier_transition_in_tx(
+                    s, u_tx, target_tx, tiers_tx, now_ts_f=now_f
+                )
+                final_points = int(u_tx.loyalty_points or 0)
+
+            entitlements.invalidate_user(uid)
+            after = await entitlements.get_effective_features(uid)
+            return {
+                "status": "auto_approved",
+                "from_tier": current_tier.slug,
+                "to_tier": next_tier.slug,
+                "points_spent": cost,
+                "remaining_points": final_points,
+                "tokens_awarded": tokens_awarded,
+                "newly_unlocked": sorted(after - before),
+            }
+
+        created_req: dict = {}
+        remaining_points = 0
+        async with _tx() as s:
+            u_tx = await s.get(User, uid)
+            if u_tx is None:
+                raise ValueError(f"User {uid} not found")
+            has_pend_tx = await s.scalar(
+                select(LoyaltyUpgradeRequest.id)
+                .where(
+                    LoyaltyUpgradeRequest.user_id == uid,
+                    LoyaltyUpgradeRequest.status == "pending",
+                )
+                .limit(1)
+            )
+            if has_pend_tx is not None:
+                raise ValueError("شما هم‌اکنون یک درخواست ارتقای در انتظار تایید دارید.")
+
+            pre_pts = int(u_tx.loyalty_points or 0)
+            act_snap = int(u_tx.activity_points_total or 0)
+            if cost > 0:
+                res_ded = await s.execute(
+                    update(User)
+                    .where(User.id == uid, User.loyalty_points >= cost)
+                    .values(loyalty_points=User.loyalty_points - cost)
+                    .returning(User.loyalty_points)
+                )
+                rem = res_ded.scalar_one_or_none()
+                if rem is None:
+                    raise ValueError("امتیاز کافی برای ارتقای سطح ندارید.")
+                remaining_points = int(rem)
+            else:
+                remaining_points = pre_pts
+
+            req_obj = LoyaltyUpgradeRequest(
+                user_id=uid,
+                from_tier=current_tier.slug,
+                to_tier=next_tier.slug,
+                points_snapshot=pre_pts,
+                activity_points_snapshot=act_snap,
+                points_reserved=cost,
+                status="pending",
+                created_at=now_f,
+            )
+            s.add(req_obj)
+            await s.flush()
+            created_req = row_to_dict(req_obj) or {}
+
+        return {
+            "status": "pending",
+            "request": created_req,
+            "points_reserved": cost,
+            "remaining_points": remaining_points,
+        }
+
+
+async def purchase_locked_feature(
+    user_id: int,
+    feature_key: str,
+    *,
+    now_ts: float | int | datetime | None = None,
+) -> dict:
+    """Atomically spend `User.loyalty_points` to unlock a tier-available `point_locked` feature."""
+    uid = int(user_id)
+    fkey = (feature_key or "").strip()
+    meta = get_feature(fkey)
+    if (
+        meta is None
+        or is_core_feature(fkey)
+        or fkey in _ADMIN_ONLY_FEATURES
+    ):
+        raise ValueError("این قابلیت قابل خرید نیست.")
+    now_f = _to_utc_ts(now_ts)
+
+    async with _get_user_lock(uid):
+        detail = await entitlements.get_feature_resolution_detail(uid, fkey)
+        src = detail.get("source")
+        if src == "missing_user":
+            raise ValueError(f"User {uid} not found")
+        if detail.get("allowed"):
+            raise ValueError("این قابلیت هم‌اکنون برای شما فعال است.")
+        if src != "point_locked":
+            raise ValueError("این قابلیت در سطح فعلی شما قابل خرید نیست.")
+
+        async with _tx() as s:
+            u_exists = await s.scalar(select(User.id).where(User.id == uid))
+            if u_exists is None:
+                raise ValueError(f"User {uid} not found")
+
+            flag = await s.get(GlobalFeatureFlag, fkey)
+            if (
+                flag is None
+                or not bool(flag.enabled)
+                or not bool(flag.is_point_locked)
+            ):
+                raise ValueError("این قابلیت در سطح فعلی شما قابل خرید نیست.")
+
+            already = await s.scalar(
+                select(UserPurchasedFeature.id).where(
+                    UserPurchasedFeature.user_id == uid,
+                    UserPurchasedFeature.feature_key == fkey,
+                )
+            )
+            if already is not None:
+                raise ValueError("این قابلیت هم‌اکنون برای شما فعال است.")
+
+            cost = int(flag.unlock_point_cost or 0)
+            if cost <= 0:
+                raise ValueError("قیمت امتیازی این قابلیت هنوز تنظیم نشده است.")
+
+            res_ded = await s.execute(
+                update(User)
+                .where(User.id == uid, User.loyalty_points >= cost)
+                .values(loyalty_points=User.loyalty_points - cost)
+                .returning(User.loyalty_points)
+            )
+            rem = res_ded.scalar_one_or_none()
+            if rem is None:
+                raise ValueError("امتیاز کافی برای خرید این قابلیت ندارید.")
+
+            s.add(
+                UserPurchasedFeature(
+                    user_id=uid,
+                    feature_key=fkey,
+                    points_spent=cost,
+                    purchased_at=now_f,
+                )
+            )
+            remaining_points = int(rem)
+
+        entitlements.invalidate_user(uid)
+
+    return {
+        "feature_key": fkey,
+        "points_spent": cost,
+        "remaining_points": remaining_points,
+    }
+
+
+async def award_referral_loyalty(invitee_user_id: int) -> dict | None:
+    """Atomically pay one-time referral reward to referrer on invitee's first paid subscription."""
+    uid = int(invitee_user_id)
+    rules = await get_loyalty_rules()
+    pts = max(0, int(rules["referral_points"]))
+
+    async with _tx() as s:
+        res_inv = await s.execute(
+            update(User)
+            .where(
+                User.id == uid,
+                User.referred_by_user_id.is_not(None),
+                User.referral_rewarded.is_(False),
+            )
+            .values(referral_rewarded=True)
+            .returning(User.referred_by_user_id)
+        )
+        ref_id = res_inv.scalar_one_or_none()
+        if ref_id is None:
+            return None
+
+        res_ref = await s.execute(
+            update(User)
+            .where(User.id == int(ref_id), User.is_banned.is_(False))
+            .values(
+                loyalty_points=User.loyalty_points + pts,
+                referral_count=User.referral_count + 1,
+            )
+            .returning(User.telegram_id, User.loyalty_points, User.referral_count)
+        )
+        ref_row = res_ref.one_or_none()
+        if ref_row is None:
+            return None
+
+        return {
+            "referrer_user_id": int(ref_id),
+            "referrer_telegram_id": int(ref_row[0]),
+            "points_awarded": pts,
+            "referral_count": int(ref_row[2]),
+            "new_points": int(ref_row[1]),
+        }
 
 
 async def approve_upgrade_request(
@@ -667,14 +1013,22 @@ async def approve_upgrade_request(
             to_tier_slug = target_tier.slug
 
             if int(current_tier.sort_order) >= int(target_tier.sort_order):
-                await s.execute(
+                res_sup = await s.execute(
                     update(LoyaltyUpgradeRequest)
                     .where(
                         LoyaltyUpgradeRequest.id == rid,
                         LoyaltyUpgradeRequest.status == "pending",
                     )
                     .values(status="superseded", reviewed_at=now_f)
+                    .returning(LoyaltyUpgradeRequest.points_reserved)
                 )
+                pts_res = max(0, int(res_sup.scalar_one_or_none() or 0))
+                if pts_res > 0:
+                    await s.execute(
+                        update(User)
+                        .where(User.id == target_uid)
+                        .values(loyalty_points=User.loyalty_points + pts_res)
+                    )
                 stale = True
             else:
                 res = await s.execute(
@@ -743,7 +1097,16 @@ async def reject_upgrade_request(
             updated = res.scalar_one_or_none()
             if updated is None:
                 raise ValueError(f"Upgrade request {rid} is not pending")
-            return row_to_dict(updated) or {}
+            pts_refund = max(0, int(updated.points_reserved or 0))
+            if pts_refund > 0:
+                await s.execute(
+                    update(User)
+                    .where(User.id == target_uid)
+                    .values(loyalty_points=User.loyalty_points + pts_refund)
+                )
+            out = row_to_dict(updated) or {}
+            out["points_refunded"] = pts_refund
+            return out
 
 
 async def list_pending_upgrade_requests() -> list[dict]:
@@ -946,15 +1309,22 @@ async def get_user_profile_summary(user_id: int) -> dict:
         idx = next(i for i, t in enumerate(tiers) if t.slug == current_tier.slug)
         next_tier = tiers[idx + 1] if (idx + 1) < len(tiers) else None
 
-        pending_to = await s.scalar(
-            select(LoyaltyUpgradeRequest.to_tier)
-            .where(
-                LoyaltyUpgradeRequest.user_id == uid,
-                LoyaltyUpgradeRequest.status == "pending",
+        pend_row = (
+            await s.execute(
+                select(
+                    LoyaltyUpgradeRequest.to_tier,
+                    LoyaltyUpgradeRequest.points_reserved,
+                )
+                .where(
+                    LoyaltyUpgradeRequest.user_id == uid,
+                    LoyaltyUpgradeRequest.status == "pending",
+                )
+                .order_by(LoyaltyUpgradeRequest.id.desc())
+                .limit(1)
             )
-            .order_by(LoyaltyUpgradeRequest.id.desc())
-            .limit(1)
-        )
+        ).one_or_none()
+        pending_to = pend_row[0] if pend_row is not None else None
+        pending_reserved = max(0, int(pend_row[1] or 0)) if pend_row is not None else 0
 
         game_rows = (
             await s.execute(
@@ -965,15 +1335,20 @@ async def get_user_profile_summary(user_id: int) -> dict:
         ).scalars().all()
 
     lp = int(user.loyalty_points or 0)
-    if next_tier is None:
+    next_tier_cost = max(0, int(next_tier.min_points)) if next_tier is not None else 0
+    if next_tier is None or pending_to is not None:
         points_needed_for_next = 0
         progress_percent = 100
     else:
-        nxt_min = int(next_tier.min_points)
-        points_needed_for_next = max(0, nxt_min - lp)
+        points_needed_for_next = max(0, next_tier_cost - lp)
         progress_percent = (
-            min(100, max(0, round(lp * 100 / nxt_min))) if nxt_min > 0 else 100
+            min(100, max(0, round(lp * 100 / next_tier_cost))) if next_tier_cost > 0 else 100
         )
+
+    can_request_upgrade = bool(
+        next_tier is not None and pending_to is None and lp >= next_tier_cost
+    )
+    purchasable_features_count = len(await entitlements.list_purchasable_features(uid))
 
     games = [
         {
@@ -992,6 +1367,10 @@ async def get_user_profile_summary(user_id: int) -> dict:
         "total_tiers": len(tiers),
         "next_tier": _tier_dict(next_tier) if next_tier is not None else None,
         "pending_upgrade_to": pending_to,
+        "pending_points_reserved": pending_reserved if pending_to is not None else 0,
+        "can_request_upgrade": can_request_upgrade,
+        "next_tier_upgrade_cost": next_tier_cost,
+        "purchasable_features_count": purchasable_features_count,
         "loyalty_points": lp,
         "activity_points_total": int(user.activity_points_total or 0),
         "points_needed_for_next": points_needed_for_next,

@@ -215,8 +215,9 @@ async def on_subscription_granted(
     user_id: int,
     days: int,
     previous_expiry_ts,
+    previous_plan: str | None = None,
 ) -> dict | None:
-    """هوک مشترک اعطای امتیاز وفاداری هنگام تایید رسید یا تمدید دستی اشتراک (فقط >= 25 روز)."""
+    """هوک مشترک اعطای امتیاز وفاداری و پاداش دعوت هنگام تایید/تمدید اشتراک (فقط >= 25 روز)."""
     if int(days or 0) < 25:
         return None
     months = max(1, round(int(days) / 30))
@@ -224,22 +225,54 @@ async def on_subscription_granted(
         int(user_id),
         months,
         previous_expiry_ts=previous_expiry_ts,
+        previous_plan=previous_plan,
     )
     upg = res.get("upgrade_result")
     if upg and upg.get("status") == "pending":
-        await notify_admins_upgrade_request(bot, upg["request"])
+        try:
+            await notify_admins_upgrade_request(bot, upg["request"])
+        except Exception as exc:
+            logger.warning(f"notify_admins_upgrade_request failed: {exc}")
     elif upg and upg.get("status") == "auto_approved":
-        u = await db.get_user_by_id(int(user_id))
-        tiers_map = {tier["slug"]: tier["title_fa"] for tier in await db.list_tiers()}
-        to_title = str(tiers_map.get(upg["to_tier"], upg["to_tier"]))
-        if u:
-            await _send_congratulation_dm(
-                bot,
-                u.get("telegram_id"),
-                to_title,
-                upg.get("newly_unlocked") or [],
-                int(upg.get("tokens_awarded") or 0),
+        try:
+            u = await db.get_user_by_id(int(user_id))
+            tiers_map = {tier["slug"]: tier["title_fa"] for tier in await db.list_tiers()}
+            to_title = str(tiers_map.get(upg["to_tier"], upg["to_tier"]))
+            if u:
+                await _send_congratulation_dm(
+                    bot,
+                    u.get("telegram_id"),
+                    to_title,
+                    upg.get("newly_unlocked") or [],
+                    int(upg.get("tokens_awarded") or 0),
+                )
+        except Exception as exc:
+            logger.warning(f"invitee auto_approved DM failed: {exc}")
+
+    ref_res: dict | None = None
+    try:
+        ref_res = await loyalty.award_referral_loyalty(int(user_id))
+    except Exception as exc:
+        logger.warning(f"award_referral_loyalty failed: {exc}")
+
+    if ref_res and ref_res.get("referrer_telegram_id") and bot is not None:
+        try:
+            await bot.send_message(
+                chat_id=int(ref_res["referrer_telegram_id"]),
+                text=(
+                    "🤝 <b>پاداش دعوت موفق!</b>\n\n"
+                    "کاربری که با لینک شما عضو شده بود اولین اشتراک خود را فعال کرد و "
+                    f"<b>+{int(ref_res['points_awarded']):,}</b> امتیاز وفاداری دریافت کردید.\n"
+                    f"⭐ موجودی فعلی امتیاز شما: <b>{int(ref_res['new_points']):,}</b>"
+                ),
+                parse_mode="HTML",
             )
+        except Exception as exc:
+            logger.warning(
+                f"Referrer congratulation DM to {ref_res.get('referrer_telegram_id')} failed: {exc}"
+            )
+
+    res["referral_result"] = ref_res
     return res
 
 

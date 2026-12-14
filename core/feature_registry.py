@@ -82,6 +82,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("emoji_id",),
         help_commands=(),
     ),
+    "translate": FeatureMeta(
+        key="translate",
+        title_fa="ترجمه هوشمند",
+        category="tools",
+        is_core=False,
+        min_default_tier_order=1,
+        plugin_names=("translate",),
+        help_commands=(".ترجمه", ".tr"),
+    ),
 
     # ── سطح ۲: فعال (active) ──
     "save_from_link": FeatureMeta(
@@ -101,15 +110,6 @@ FEATURES: dict[str, FeatureMeta] = {
         min_default_tier_order=2,
         plugin_names=("sticker_convert",),
         help_commands=(".استیکر",),
-    ),
-    "translate": FeatureMeta(
-        key="translate",
-        title_fa="ترجمه هوشمند",
-        category="tools",
-        is_core=False,
-        min_default_tier_order=2,
-        plugin_names=("translate",),
-        help_commands=(".ترجمه", ".tr"),
     ),
 
     # ── سطح ۳: وفادار (loyal) ──

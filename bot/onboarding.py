@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from typing import Callable
 
 from telegram import InlineKeyboardMarkup, Update
@@ -24,6 +25,7 @@ from database import db
 logger = logging.getLogger("bot.onboarding")
 
 _ADMIN_ONLY_FEATURES: frozenset[str] = frozenset({"emoji_id"})
+_REF_ARG_RE = re.compile(r"^ref_([1-9]\d{0,9})$")
 _MAX_LISTED_FEATURES = 5
 _MAIN_MENU_RENDERER: Callable | None = None
 
@@ -57,7 +59,8 @@ async def should_auto_onboard(
     تشخیص نمایش خودکار تور شروع در /start:
     خروجی: (show_onboarding, mark_seen_silently)
     """
-    if is_admin(tg_id) or bool(user.get("has_seen_onboarding", False)) or bool(args):
+    non_ref_args = [a for a in (args or []) if not _REF_ARG_RE.match(str(a or ""))]
+    if is_admin(tg_id) or bool(user.get("has_seen_onboarding", False)) or bool(non_ref_args):
         return False, False
 
     db_user_id = int(user["id"])

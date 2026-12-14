@@ -88,9 +88,12 @@ def format_user_profile_card(
             days_left = max(0, (expires_at - datetime.now(timezone.utc)).days)
         except Exception:
             days_left = 0
-        sub_line = f"🟢 فعال (تا <code>{html.escape(str(expires_at)[:10])}</code> — {days_left} روز مانده)"
+        if (user.get("plan") or "") == "trial":
+            sub_line = f"🎁 تست رایگان ۷ روزه (تا <code>{html.escape(str(expires_at)[:10])}</code> — {days_left} روز مانده)"
+        else:
+            sub_line = f"🟢 فعال (تا <code>{html.escape(str(expires_at)[:10])}</code> — {days_left} روز مانده)"
     elif has_active_sub:
-        sub_line = "🟢 فعال"
+        sub_line = "🎁 تست رایگان ۷ روزه" if (user.get("plan") or "") == "trial" else "🟢 فعال"
     else:
         sub_line = "🔴 غیرفعال"
 
@@ -118,10 +121,6 @@ def format_user_profile_card(
     if pending_tier_title_fa:
         safe_pending = html.escape(str(pending_tier_title_fa))
         lines.append(f"⏳ درخواست ارتقاء به سطح <b>{safe_pending}</b> در انتظار تایید ادمین است.")
-
-    price_toman = int(tier.get("price_toman") or 0)
-    if price_toman > 0:
-        lines.append(f"💎 تعرفه ویژه ماهانه سطح شما: <b>{price_toman:,} تومان</b>")
 
     lines.extend([
         "",

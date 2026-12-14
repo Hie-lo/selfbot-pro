@@ -398,12 +398,12 @@ async def run_all():
             await loyalty.adjust_user_tokens(uid, 15)
             await loyalty.record_game_result(uid, "dice", won=True)
             await loyalty.record_game_result(uid, "dart", won=False)
+            await loyalty.request_tier_upgrade(uid)
             cur_u = await db.get_user_by_db_id(uid)
             cur_summary = await loyalty.get_user_profile_summary(uid)
             pend_slug = cur_summary["pending_upgrade_to"]
-            assert pend_slug is not None
+            assert pend_slug == "active"
             pend_tier = await db.get_tier(pend_slug)
-            await db.update_tier_config(cur_u["tier_slug"], price_toman=125000)
             entitlements.invalidate_all()
 
             q_prof = _FakeQuery("user_profile", 1001)
@@ -414,7 +414,6 @@ async def run_all():
             prof_html, prof_kb, _ = q_prof.edits[-1]
             assert "پروفایل من" in prof_html
             assert html.escape("تست <A>") in prof_html
-            assert "125,000" in prof_html  # tier price_toman shown
             assert "🎲 تاس" in prof_html and "🎯 دارت" in prof_html
             assert ".پرامپت" not in prof_html and ".ai" not in prof_html  # ai_prompt locked!
             # Check pending_upgrade_to shows title_fa, not raw English slug!
@@ -438,32 +437,33 @@ async def run_all():
             await user_profile.cb_user_profile(_make_update(777777, query=q_missing), _FakeContext())
             assert q_missing.answers[-1] == ("ابتدا ربات را با /start راه‌اندازی کنید.", True)
 
-            # ── 6) LoyaltyTier.price_toman end-to-end subscription flow ──
-            # starter tier has price_toman=125000 (1m=125,000, 3m stays base PLANS["3m"]["price"])
+            # ── 6) Unified PLANS pricing end-to-end subscription flow (ignores tier price_toman) ──
+            await db.update_tier_config(cur_u["tier_slug"], price_toman=125000)
             q_sub = _FakeQuery("subscription", 1001)
             await sub_mod.cb_subscription(_make_update(1001, query=q_sub), _FakeContext())
             sub_txt, sub_kb_obj, _ = q_sub.edits[-1]
-            assert "125,000" in sub_txt
-            assert "125,000" in str(sub_kb_obj)
+            p1_str = f"{PLANS['1m']['price']:,}"
+            assert p1_str in sub_txt and p1_str in str(sub_kb_obj)
+            assert "125,000" not in sub_txt
             assert f"{PLANS['3m']['price']:,}" in str(sub_kb_obj)
 
             q_buy = _FakeQuery("buyplan_1m", 1001)
             await sub_mod.cb_buy_plan(_make_update(1001, query=q_buy), _FakeContext())
-            assert "125,000" in q_buy.edits[-1][0]
+            assert p1_str in q_buy.edits[-1][0]
 
             ctx_rcpt = _FakeContext()
             q_sr = _FakeQuery("sendreceipt_1m", 1001)
             await sub_mod.cb_send_receipt(_make_update(1001, query=q_sr), ctx_rcpt)
-            assert "125,000" in q_sr.edits[-1][0]
+            assert p1_str in q_sr.edits[-1][0]
             assert ctx_rcpt.user_data["awaiting_receipt"] == "1m"
 
             msg_rcpt = _FakeMessage(photo=[SimpleNamespace(file_id="f123", file_size=1024)])
             await sub_mod.handle_receipt_photo(_make_update(1001, message=msg_rcpt), ctx_rcpt)
-            assert "125,000" in msg_rcpt.replies[-1][0]
+            assert p1_str in msg_rcpt.replies[-1][0]
             last_req = await db.get_last_request(uid)
-            assert last_req["price"] == 125000
+            assert last_req["price"] == PLANS["1m"]["price"]
             assert len(ctx_rcpt.bot.sent_photos) == 1
-            assert "125,000" in ctx_rcpt.bot.sent_photos[0]["caption"]
+            assert p1_str in ctx_rcpt.bot.sent_photos[0]["caption"]
 
             # ── 7) Legacy AI button split-brain fix (bot/admin.py) ──
             # Reset user 1001 ai_reply/ai_prompt overrides cleanly

@@ -74,11 +74,11 @@ async def test_tiers_seeding_and_validation():
     tiers = await db.list_tiers()
     assert [(t["slug"], t["sort_order"], t["min_points"], t["token_reward"]) for t in tiers] == [
         ("starter", 1, 0, 0),
-        ("active", 2, 30, 3),
-        ("loyal", 3, 80, 5),
-        ("regular", 4, 180, 8),
-        ("pro", 5, 350, 12),
-        ("vip", 6, 600, 20),
+        ("active", 2, 100, 3),
+        ("loyal", 3, 180, 5),
+        ("regular", 4, 300, 8),
+        ("pro", 5, 450, 12),
+        ("vip", 6, 650, 20),
     ]
 
     # AI features must start OFF on every single tier
@@ -113,8 +113,8 @@ async def test_tiers_seeding_and_validation():
 
     for kwargs in [
         {"min_points": 0},          # active cannot be <= starter (0)
-        {"min_points": 80},         # active cannot be >= loyal (80)
-        {"min_points": 95},         # active cannot be > loyal (80)
+        {"min_points": 180},        # active cannot be >= loyal (180)
+        {"min_points": 195},        # active cannot be > loyal (180)
         {"price_toman": -1000},     # negative price
         {"token_reward": -1},       # negative tokens
     ]:
@@ -128,12 +128,12 @@ async def test_tiers_seeding_and_validation():
     updated = await db.update_tier_config(
         "active",
         price_toman=120000,
-        min_points=35,
+        min_points=110,
         token_reward=4,
         requires_admin_approval=False,
     )
     assert updated["price_toman"] == 120000
-    assert updated["min_points"] == 35
+    assert updated["min_points"] == 110
     assert updated["token_reward"] == 4
     assert updated["requires_admin_approval"] is False
 
@@ -243,12 +243,22 @@ async def test_precedence_and_fail_closed():
     # User override 'allow' unlocks higher tier feature
     await db.set_user_feature_override(uid, "spam", "allow")
     d_allow = await ent.get_feature_resolution_detail(uid, "spam")
-    assert d_allow == {"allowed": True, "source": "override_allow", "override_mode": "allow"}
+    assert d_allow == {
+        "allowed": True,
+        "source": "override_allow",
+        "override_mode": "allow",
+        "unlock_point_cost": 0,
+    }
 
     # Global kill-switch overrides user override 'allow' AND tier template
     await db.set_global_feature_flag("spam", False)
     d_global = await ent.get_feature_resolution_detail(uid, "spam")
-    assert d_global == {"allowed": False, "source": "global_disabled", "override_mode": "allow"}
+    assert d_global == {
+        "allowed": False,
+        "source": "global_disabled",
+        "override_mode": "allow",
+        "unlock_point_cost": 0,
+    }
 
     # Admin stays allowed even when global kill-switch is False
     assert await ent.is_feature_allowed(aid, "spam") is True
