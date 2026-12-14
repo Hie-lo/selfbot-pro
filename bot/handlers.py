@@ -1173,7 +1173,7 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    session_string = await client_manager.finalize_login(user["id"])
+    session_string = await client_manager.prepare_finalize_login(user["id"])
 
     try:
         await db.save_session(
@@ -1187,9 +1187,11 @@ async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         await db.update_session_status(user["id"], "connected")
         await db.audit_log(user["id"], "login_success", "")
+        # تست رایگان باید پیش از ورود کلاینت به active_clients / بررسی watchdog فعال شود
         trial_res = await db.activate_free_trial(user["id"], days=7)
         if trial_res.get("activated"):
             await db.audit_log(user["id"], "free_trial_activated", "7d")
+        await client_manager.activate_finalized_client(user["id"])
     except Exception:
         from core.plugin_manager import unload_all_for_user
         try:
@@ -1200,6 +1202,10 @@ async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE) -> 
             await client_manager.disconnect_client(user["id"])
         except Exception as e:
             logger.debug(f"Rollback disconnect failed: {e}")
+        try:
+            await client_manager.cleanup_pending(user["id"])
+        except Exception as e:
+            logger.debug(f"Rollback cleanup_pending failed: {e}")
         try:
             await db.delete_session(user["id"])
         except Exception as e:

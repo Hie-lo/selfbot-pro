@@ -179,9 +179,9 @@ async def complete_2fa(user_db_id: int, password: str) -> str:
         raise
 
 
-async def finalize_login(user_db_id: int) -> str:
+async def prepare_finalize_login(user_db_id: int) -> str:
     """
-    نهایی کردن لاگین + بارگذاری پلاگین‌ها
+    بررسی ظرفیت سرور و استخراج session_string پیش از ثبت DB و فعال‌سازی کلاینت.
     خروجی: session_string
     """
     info = _pending.get(user_db_id)
@@ -194,18 +194,30 @@ async def finalize_login(user_db_id: int) -> str:
             f"ظرفیت سرور تکمیل است ({MAX_CLIENTS} اکانت). بعداً تلاش کنید."
         )
 
+    return info["client"].session.save()
+
+
+async def activate_finalized_client(user_db_id: int) -> None:
+    """انتقال کلاینت تاییدشده به active_clients و بارگذاری پلاگین‌ها (پس از ثبت DB و تست)."""
+    info = _pending.pop(user_db_id, None)
+    if not info:
+        raise ValueError("فرآیند ورود پیدا نشد یا منقضی شده")
+
     client = info["client"]
-    session_string = client.session.save()
-
-    # انتقال به active
     active_clients[user_db_id] = client
-    del _pending[user_db_id]
 
-    # بارگذاری پلاگین‌ها
     from core.plugin_manager import load_plugins_for_user
     await load_plugins_for_user(user_db_id, client)
-
     logger.info(f"Client finalized for user_db_id={user_db_id}")
+
+
+async def finalize_login(user_db_id: int) -> str:
+    """
+    نهایی کردن لاگین + بارگذاری پلاگین‌ها
+    خروجی: session_string
+    """
+    session_string = await prepare_finalize_login(user_db_id)
+    await activate_finalized_client(user_db_id)
     return session_string
 
 

@@ -659,7 +659,7 @@ async def set_user_plan(
     expires_at=None,
 ) -> None:
     values: dict = {"plan": plan, "plan_expires_at": expires_at}
-    if plan not in (None, "", "free", "trial"):
+    if plan not in (None, "", "free"):
         values["trial_used"] = True
     async with _session() as s:
         await s.execute(
@@ -725,18 +725,21 @@ async def bind_user_referrer(invitee_user_id: int, referrer_user_id: int) -> boo
         if has_sess is not None:
             return False
 
+        conditions = [
+            User.id == uid,
+            User.is_banned.is_(False),
+            User.referred_by_user_id.is_(None),
+            User.referral_rewarded.is_(False),
+            User.has_seen_onboarding.is_(False),
+            User.trial_used.is_(False),
+            User.loyalty_points == 0,
+            or_(User.plan.is_(None), User.plan == "", User.plan == "free"),
+        ]
+        if ADMIN_TELEGRAM_ID:
+            conditions.append(User.telegram_id != int(ADMIN_TELEGRAM_ID))
         res = await s.execute(
             update(User)
-            .where(
-                User.id == uid,
-                User.is_banned.is_(False),
-                User.referred_by_user_id.is_(None),
-                User.referral_rewarded.is_(False),
-                User.has_seen_onboarding.is_(False),
-                User.trial_used.is_(False),
-                User.loyalty_points == 0,
-                or_(User.plan.is_(None), User.plan == "", User.plan == "free"),
-            )
+            .where(*conditions)
             .values(referred_by_user_id=ref_id)
         )
         return res.rowcount == 1

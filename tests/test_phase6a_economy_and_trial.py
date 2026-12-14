@@ -40,7 +40,7 @@ import bot.keyboards as keyboards_mod  # noqa: E402
 import bot.subscription as sub_mod  # noqa: E402
 import bot.user_profile as user_profile  # noqa: E402
 from config import PLANS  # noqa: E402
-from core import access, client_manager, entitlements, loyalty, plugin_manager  # noqa: E402
+from core import access, client_manager, engine, entitlements, loyalty, plugin_manager  # noqa: E402
 from core.security import calc_plan_expiry, is_subscription_active  # noqa: E402
 from database import db  # noqa: E402
 from database.models import LoyaltyUpgradeRequest  # noqa: E402
@@ -167,6 +167,19 @@ async def test_unified_pricing_and_plan_labels():
     await admin_mod.cb_admin_user(_cb_upd(q_adm_u, 42), _Ctx())
     assert "تست رایگان" in q_adm_u.edits[-1][0]
     assert "trial" not in q_adm_u.edits[-1][0].lower()
+    # Legacy "12m" pending request approves cleanly via cb_admin_approve; admsub_12m fails gracefully
+    assert sub_mod.plan_label("12m") == "پریمیوم"
+    leg_12m_u = await db.create_user(10102, "Leg12m", "l12m")
+    req_12m = await db.create_subscription_request(
+        leg_12m_u["id"], "12m", "یک‌ساله قدیمی", 900_000, 365, 10102, 55, "f12m"
+    )
+    q_ok_12m = _FakeQuery(f"adm_ok_{req_12m['id']}", 42)
+    await admin_mod.cb_admin_approve(_cb_upd(q_ok_12m, 42), _Ctx())
+    assert (await db.get_user(10102))["plan"] == "premium"
+
+    q_bad_12m = _FakeQuery("admsub_10102_12m", 42)
+    await admin_mod.cb_admin_grant(_cb_upd(q_bad_12m, 42), _Ctx())
+    assert q_bad_12m.answers[-1] == ("❌ نامعتبر", True)
     print("  ✓ test_unified_pricing_and_plan_labels")
 
 
@@ -189,7 +202,8 @@ async def test_free_trial_lifecycle_and_anti_abuse():
     assert (await db.get_user_by_id(uid))["trial_used"] is False  # NOT activated before login!
 
     # Failed login before _finalize_and_save leaves trial unused
-    orig_fin = client_manager.finalize_login
+    orig_prep = client_manager.prepare_finalize_login
+    orig_act = client_manager.activate_finalized_client
     orig_logout = client_manager.logout_session
     orig_disc = client_manager.disconnect_client
     orig_unload = plugin_manager.unload_all_for_user
@@ -197,12 +211,21 @@ async def test_free_trial_lifecycle_and_anti_abuse():
 
     disconnected_ids: list[int] = []
     unloaded_ids: list[int] = []
+    events_order: list[str] = []
 
-    async def _fail_fin(_uid: int) -> str:
+    async def _fail_prep(_uid: int) -> str:
         raise RuntimeError("login failed")
 
-    async def _ok_fin(_uid: int) -> str:
+    async def _ok_prep(_uid: int) -> str:
+        events_order.append("prepare")
         return "session_str_abc"
+
+    async def _ok_act(u_id: int) -> None:
+        # Prove Check #3c: activate_free_trial ALREADY committed BEFORE client enters active_clients!
+        u_now = await db.get_user_by_id(u_id)
+        assert u_now["plan"] == "trial" and u_now["trial_used"] is True
+        assert access.eligible(u_now)[0] is True
+        events_order.append("activate_client")
 
     async def _fake_disc(u_id: int) -> None:
         disconnected_ids.append(u_id)
@@ -210,7 +233,8 @@ async def test_free_trial_lifecycle_and_anti_abuse():
     async def _fake_unload(u_id: int) -> None:
         unloaded_ids.append(u_id)
 
-    client_manager.finalize_login = _fail_fin
+    client_manager.prepare_finalize_login = _fail_prep
+    client_manager.activate_finalized_client = _ok_act
     try:
         try:
             await handlers_mod._finalize_and_save(await db.get_user_by_id(uid), _Ctx())
@@ -220,25 +244,31 @@ async def test_free_trial_lifecycle_and_anti_abuse():
         u_after_fail = await db.get_user_by_id(uid)
         assert u_after_fail["trial_used"] is False and u_after_fail["plan"] == "free"
 
-        # Successful connect activates 7-day trial atomically
-        client_manager.finalize_login = _ok_fin
+        # Successful connect activates 7-day trial atomically BEFORE client activation
+        client_manager.prepare_finalize_login = _ok_prep
         activated = await handlers_mod._finalize_and_save(
             await db.get_user_by_id(uid), _Ctx(user_data={"login_phone_hash": "ph_trial"})
         )
-        assert activated is True
+        assert activated is True and events_order == ["prepare", "activate_client"]
         u_trial = await db.get_user_by_id(uid)
         assert u_trial["plan"] == "trial" and u_trial["trial_used"] is True
         assert is_subscription_active(u_trial) is True
         assert access.eligible(u_trial)[0] is True
         assert u_trial["loyalty_points"] == 0
 
-        # Day-3: still active & Tier 1 features (incl. translate) enabled
+        # Day-3: still active, Tier 1 features enabled, and dead-session reconnect works via cb_connect
         day3_exp = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=4)
         await db.update_user(10201, plan_expires_at=day3_exp)
         u_d3 = await db.get_user_by_id(uid)
         assert access.eligible(u_d3)[0] is True
         eff = await entitlements.get_effective_features(uid)
         assert {"dice", "heart_animation", "typing_animation", "translate"}.issubset(eff)
+
+        await db.update_session_status(uid, access.ST_EXPIRED, "old dead")
+        q_reconn_d3 = _FakeQuery("connect", 10201)
+        ctx_reconn = _Ctx()
+        await handlers_mod.cb_connect(_cb_upd(q_reconn_d3, 10201), ctx_reconn)
+        assert ctx_reconn.user_data.get("awaiting_phone") is True
 
         # Broadcast "active_sub" EXCLUDES "trial" users while including paid active users!
         paid_u = await db.create_user(10202, "PaidUsr", "paid")
@@ -247,16 +277,31 @@ async def test_free_trial_lifecycle_and_anti_abuse():
         assert 10202 in active_sub_recips
         assert 10201 not in active_sub_recips
 
-        # Day-8 expiry: eligible()[0] False AND core/access.run_checks disconnects & unloads plugins!
+        # Day-8 expiry: eligible()[0] False AND core/access.run_checks + engine.startup suspend/disconnect!
         expired_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
         await db.update_user(10201, plan_expires_at=expired_at)
         assert access.eligible(await db.get_user_by_id(uid))[0] is False
 
+        await db.save_session(uid, "ph_trial2", "enc_dummy", "", "")
+        await db.update_session_status(uid, access.ST_CONNECTED)
         client_manager.disconnect_client = _fake_disc
         plugin_manager.unload_all_for_user = _fake_unload
         client_manager.active_clients[uid] = object()
         await access.run_checks()
         assert uid in disconnected_ids and uid in unloaded_ids
+
+        # Simulate bot restart (engine.startup) with an active session row belonging to an expired trial user -> suspended!
+        await db.update_session_status(uid, access.ST_CONNECTED)
+        await access.stop_watchdog()
+        orig_reconn_fn = engine.reconnect_client
+        engine.reconnect_client = lambda **_kw: asyncio.sleep(0, result=None)
+        try:
+            await engine.startup()
+        finally:
+            engine.reconnect_client = orig_reconn_fn
+            await access.stop_watchdog()
+        sess_after_boot = await db.get_session(uid)
+        assert sess_after_boot["status"] == access.ST_SUSPENDED
 
         # Double-trial prevention & cb_connect now blocked when expired + trial_used=True
         res_retry = await db.activate_free_trial(uid, days=7)
@@ -264,6 +309,28 @@ async def test_free_trial_lifecycle_and_anti_abuse():
         q_conn_blocked = _FakeQuery("connect", 10201)
         await handlers_mod.cb_connect(_cb_upd(q_conn_blocked, 10201), _Ctx())
         assert "اشتراک" in q_conn_blocked.edits[-1][0]
+
+        # set_user_plan(tg, "free", None) NEVER locks out unused trial!
+        free_u = await db.create_user(10204, "FreeReset", "fr")
+        await db.set_user_plan(10204, "free", None)
+        assert (await db.get_user(10204))["trial_used"] is False
+
+        # All 3 paid grant entrypoints overwrite plan="trial" -> "premium"
+        for idx_g, tg_g in enumerate((10205, 10206, 10207)):
+            ug = await db.create_user(tg_g, f"TrPay{idx_g}", f"tp{idx_g}")
+            await db.activate_free_trial(ug["id"], days=7)
+            assert (await db.get_user(tg_g))["plan"] == "trial"
+            if idx_g == 0:
+                reqg = await db.create_subscription_request(ug["id"], "1m", "۱ ماهه", 300_000, 30, tg_g, 1, "f")
+                await admin_mod.cb_admin_approve(_cb_upd(_FakeQuery(f"adm_ok_{reqg['id']}", 42), 42), _Ctx())
+            elif idx_g == 1:
+                await admin_mod.cb_admin_grant(_cb_upd(_FakeQuery(f"admsub_{tg_g}_1m", 42), 42), _Ctx())
+            else:
+                await handlers_mod.cmd_activate(
+                    _msg_upd(_FakeMsg(42, f"/activate {tg_g} 30"), 42),
+                    _Ctx(args=[str(tg_g), "30"]),
+                )
+            assert (await db.get_user(tg_g))["plan"] == "premium"
 
         # Active paid user NEVER gets trial overwritten
         paid_id = paid_u["id"]
@@ -277,7 +344,8 @@ async def test_free_trial_lifecycle_and_anti_abuse():
         await db.update_user(10203, plan="free", plan_expires_at=None)
         assert (await db.activate_free_trial(paid_never_trial["id"], days=7)) == {"activated": False}
     finally:
-        client_manager.finalize_login = orig_fin
+        client_manager.prepare_finalize_login = orig_prep
+        client_manager.activate_finalized_client = orig_act
         client_manager.logout_session = orig_logout
         client_manager.disconnect_client = orig_disc
         plugin_manager.unload_all_for_user = orig_unload
@@ -565,9 +633,16 @@ async def test_referral_system_and_anti_fraud():
     await db.set_user_plan(10608, "premium", calc_plan_expiry(30, None))
     assert await db.bind_user_referrer(fresh5["id"], ref_id) is False
 
+    # Rejects admin invitee even if bind_user_referrer is called directly
+    assert await db.bind_user_referrer(adm["id"], ref_id) is False
+
     m_mal = _FakeMsg(10609, "/start ref_notanint")
     await handlers_mod.cmd_start(_msg_upd(m_mal, 10609), _Ctx(args=["ref_notanint"]))
     assert (await db.get_user(10609))["referred_by_user_id"] is None
+
+    m_huge = _FakeMsg(10612, "/start ref_99999999999999999999")
+    await handlers_mod.cmd_start(_msg_upd(m_huge, 10612), _Ctx(args=["ref_99999999999999999999"]))
+    assert (await db.get_user(10612))["referred_by_user_id"] is None
 
     # 2) Free trial activation awards 0 referral points
     await db.activate_free_trial(inv["id"], days=7)
@@ -677,6 +752,19 @@ async def test_pre_6a_sqlite_migration_clean():
             created_at REAL,
             reviewed_at REAL
         );
+        CREATE TABLE account_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL UNIQUE,
+            phone_hash VARCHAR(64),
+            session_data_enc TEXT NOT NULL,
+            api_id_enc TEXT NOT NULL,
+            api_hash_enc TEXT NOT NULL,
+            status VARCHAR(20) DEFAULT 'inactive',
+            is_connected BOOLEAN DEFAULT 0,
+            error_message TEXT,
+            last_connected_at TEXT,
+            created_at TEXT
+        );
         INSERT INTO loyalty_tiers (slug, title_fa, sort_order, min_points, features_json) VALUES
             ('starter', 'ساده', 1, 0, '{"dice": true, "translate": false}'),
             ('active', 'فعال', 2, 30, '{"dice": true, "translate": true}'),
@@ -688,7 +776,10 @@ async def test_pre_6a_sqlite_migration_clean():
         VALUES
             (95001, 'OldPaid', 'premium', 0),
             (95002, 'OldFresh', 'free', 0),
-            (95003, 'OldPts', 'free', 15);
+            (95003, 'OldPts', 'free', 15),
+            (95004, 'OldSess', 'free', 0);
+        INSERT INTO account_sessions (user_id, phone_hash, session_data_enc, api_id_enc, api_hash_enc, status)
+        VALUES (4, 'h4', 'enc4', '', '', 'connected');
         """
     )
     con.commit()
@@ -704,11 +795,25 @@ async def test_pre_6a_sqlite_migration_clean():
     assert (await db.get_user(95001))["trial_used"] is True
     assert (await db.get_user(95002))["trial_used"] is False
     assert (await db.get_user(95003))["trial_used"] is True
+    assert (await db.get_user(95004))["trial_used"] is True
 
-    # Re-running init_db() is strictly idempotent
+    # Verify all new columns & user_purchased_features table exist cleanly
+    con2 = sqlite3.connect(_DB_FILE)
+    user_cols = {r[1] for r in con2.execute("PRAGMA table_info(users)").fetchall()}
+    gf_cols = {r[1] for r in con2.execute("PRAGMA table_info(global_feature_flags)").fetchall()}
+    lur_cols = {r[1] for r in con2.execute("PRAGMA table_info(loyalty_upgrade_requests)").fetchall()}
+    upf_tbl = con2.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='user_purchased_features'").fetchone()
+    con2.close()
+    assert {"trial_used", "referred_by_user_id", "referral_rewarded"}.issubset(user_cols)
+    assert {"is_point_locked", "unlock_point_cost"}.issubset(gf_cols)
+    assert "points_reserved" in lur_cols and upf_tbl is not None
+
+    # Re-running init_db() is strictly idempotent (zero duplicate/corrupt changes)
     await db.set_tier_feature("starter", "translate", False)
     await db.init_db()
     assert (await db.get_tier("starter"))["features"]["translate"] is False
+    assert (await db.get_user(95002))["trial_used"] is False
+    assert len(await db.list_tiers()) == 6
     print("  ✓ test_pre_6a_sqlite_migration_clean")
 
 
