@@ -114,7 +114,7 @@ def test_ui_theme():
     assert ck["confirm_ok"] == "success" and ck["back_main"] == "danger"
 
     tm = {b.callback_data: b.to_dict().get("style") for row in translate_markup("tok", 99, ["fa", "en"], active_lang="fa").inline_keyboard for b in row}
-    assert tm["tr:fa:tok:99"] == "success" and tm.get("tr:en:tok:99") is None and tm["tr:x:tok:99"] == "danger"
+    assert tm.get("tr:fa:tok:99") is None and tm.get("tr:en:tok:99") is None and tm["tr:x:tok:99"] == "danger"
 
     hm = {b.callback_data: b.to_dict().get("style") for row in help_markup("main", 99, allowed_features=all_keys, is_admin=True).inline_keyboard for b in row}
     assert hm["hlp:x:99"] == "danger"

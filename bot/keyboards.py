@@ -44,7 +44,6 @@ def main_menu_kb(
             buttons.append(row3)
 
         buttons.append([
-            styled_button("📊 وضعیت", callback_data="status"),
             styled_button("🔌 قطع اکانت", callback_data="disconnect", style="danger"),
         ])
     else:

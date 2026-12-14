@@ -105,7 +105,7 @@ from core.security import (
 )
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
 from bot.translate_panel import cb_translate_pick, inline_translate
-from bot.user_profile import cb_user_profile
+from bot.user_profile import cb_user_profile, cb_user_profile_actions
 from bot.onboarding import (
     cb_onboarding,
     register_main_menu_renderer,
@@ -261,20 +261,6 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = await get_or_create_user(update)
     text, markup = await render_main_menu_for_user(update.effective_user, user)
     await query.edit_message_text(text, reply_markup=markup)
-
-
-async def cb_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user = await get_or_create_user(update)
-    session = await db.get_session(user["id"])
-    status = access.status_label(session)
-    has_sub = await check_subscription(user)
-    plan_text = "✅ فعال" if has_sub else "❌ ندارید"
-    await query.edit_message_text(
-        t("panel_title", status=status, plan=plan_text),
-        reply_markup=back_kb(),
-    )
 
 
 async def cb_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1941,8 +1927,8 @@ def register_handlers(app: Application):
     # سایر
     app.add_handler(CallbackQueryHandler(cb_onboarding, pattern=r"^ob:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
+    app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
-    app.add_handler(CallbackQueryHandler(cb_status, pattern="^status$"))
     app.add_handler(CallbackQueryHandler(cb_disconnect, pattern="^disconnect$"))
     app.add_handler(CallbackQueryHandler(cb_confirm_disconnect, pattern="^confirm_disconnect$"))
     app.add_handler(CallbackQueryHandler(cb_help, pattern="^help$"))

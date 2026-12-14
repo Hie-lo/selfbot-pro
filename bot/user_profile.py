@@ -1,11 +1,14 @@
 """
-داشبورد کاربری و سطح وفاداری («پروفایل من»)
+داشبورد کاربری و سطح وفاداری («پروفایل من») + درخواست ارتقا، فروشگاه امتیاز و معرفی دوستان (Phase 6B)
 """
+
+from __future__ import annotations
 
 import html
 import logging
 from datetime import datetime, timezone
-from typing import AbstractSet
+from typing import AbstractSet, Callable
+from urllib.parse import quote
 
 from telegram import InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
@@ -14,9 +17,13 @@ from telegram.ext import ContextTypes
 from bot.subscription import check_subscription
 from bot.ui_theme import styled_button
 from core import entitlements, loyalty
+from core.feature_registry import get_feature, is_core_feature
 from database import db
 
 logger = logging.getLogger("bot.user_profile")
+
+_ADMIN_ONLY_FEATURES: frozenset[str] = frozenset({"emoji_id"})
+_UPGRADE_NOTIFIER: Callable | None = None
 
 _GAME_LABELS_FA: dict[str, str] = {
     "dice": "🎲 تاس",
@@ -33,6 +40,25 @@ _GAME_LABELS_FA: dict[str, str] = {
 }
 
 
+def register_upgrade_notifier(fn: Callable | None) -> None:
+    """ثبت هوک اختیاری اطلاع‌رسانی ارتقای سطح به ادمین بدون ایمپورت چرخشی."""
+    global _UPGRADE_NOTIFIER
+    _UPGRADE_NOTIFIER = fn
+
+
+async def _notify_pending_upgrade(bot, req_info: dict) -> None:
+    if bot is None:
+        return
+    try:
+        notifier = _UPGRADE_NOTIFIER
+        if notifier is None:
+            from bot.admin_entitlements import notify_admins_upgrade_request
+            notifier = notify_admins_upgrade_request
+        await notifier(bot, req_info)
+    except Exception as exc:
+        logger.warning(f"Admin upgrade notification skipped: {exc}")
+
+
 def _progress_bar(percent: int, width: int = 10) -> str:
     p = max(0, min(100, int(percent)))
     filled = round(p * width / 100)
@@ -44,6 +70,25 @@ def _game_label(game_key: str) -> str:
     if label:
         return label
     return f"🎮 {html.escape(str(game_key))}"
+
+
+async def _safe_edit(
+    query,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    *,
+    disable_web_page_preview: bool = True,
+) -> None:
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=disable_web_page_preview,
+        )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
 
 
 def format_user_profile_card(
@@ -76,6 +121,7 @@ def format_user_profile_card(
     streak = int(summary.get("renewal_streak") or 0)
     referrals = int(summary.get("referral_count") or 0)
     tokens = int(summary.get("ai_tokens") or 0)
+    pending_reserved = int(summary.get("pending_points_reserved") or 0)
 
     next_tier = summary.get("next_tier")
     progress_pct = int(summary.get("progress_percent") or 0)
@@ -120,14 +166,18 @@ def format_user_profile_card(
 
     if pending_tier_title_fa:
         safe_pending = html.escape(str(pending_tier_title_fa))
-        lines.append(f"⏳ درخواست ارتقاء به سطح <b>{safe_pending}</b> در انتظار تایید ادمین است.")
+        if pending_reserved > 0:
+            lines.append(
+                f"⏳ در انتظار تایید ادمین برای ارتقا به «<b>{safe_pending}</b>» ({pending_reserved:,} امتیاز رزرو شده)"
+            )
+        else:
+            lines.append(f"⏳ درخواست ارتقاء به سطح <b>{safe_pending}</b> در انتظار تایید ادمین است.")
 
     lines.extend([
         "",
         f"📆 سابقه وفاداری: <b>{months}</b> ماه  |  🔥 استریک تمدید: <b>{streak}</b>  |  🤝 دعوت‌ها: <b>{referrals}</b>",
     ])
 
-    # بخش توکن و پرامپت هوش مصنوعی (بدون افشای دستورهای قفل‌شده)
     if "ai_prompt" in allowed_features:
         costs = prompt_costs or {}
         t_c = int(costs.get("text", 1))
@@ -141,7 +191,6 @@ def format_user_profile_card(
     else:
         lines.append(f"🪙 موجودی توکن: <b>{tokens:,}</b>  |  🔒 پرامپت در سطح فعلی فعال نیست")
 
-    # آمار بازی‌ها (حداکثر ۶ مورد برتر)
     total_played = int(summary.get("total_games_played") or 0)
     total_won = int(summary.get("total_games_won") or 0)
     games = list(summary.get("games") or [])[:6]
@@ -161,12 +210,37 @@ def format_user_profile_card(
     return "\n".join(lines)
 
 
-def profile_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [styled_button("🔄 بروزرسانی", callback_data="user_profile", style="primary")],
-        [styled_button("🎓 راهنمای شروع", callback_data="ob:replay")],
-        [styled_button("🔙 بازگشت به منوی اصلی", callback_data="back_main")],
+def profile_kb(
+    *,
+    can_request_upgrade: bool = False,
+    next_tier_title_fa: str = "",
+    next_tier_cost: int = 0,
+    purchasable_count: int = 0,
+) -> InlineKeyboardMarkup:
+    rows: list[list] = []
+    if can_request_upgrade and next_tier_title_fa:
+        rows.append([
+            styled_button(
+                f"⬆️ درخواست ارتقا به «{next_tier_title_fa}» ({int(next_tier_cost):,} امتیاز)",
+                callback_data="up:upg",
+                style="success",
+            )
+        ])
+    if purchasable_count > 0:
+        rows.append([
+            styled_button(
+                f"🛒 فروشگاه امتیاز ({int(purchasable_count):,})",
+                callback_data="up:shop",
+                style="primary",
+            )
+        ])
+    rows.append([styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary")])
+    rows.append([
+        styled_button("🔄 بروزرسانی", callback_data="user_profile"),
+        styled_button("🎓 راهنمای شروع", callback_data="ob:replay"),
     ])
+    rows.append([styled_button("🔙 بازگشت به منوی اصلی", callback_data="back_main")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, InlineKeyboardMarkup]:
@@ -180,10 +254,7 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
     pending_title_fa: str | None = None
     if pending_slug:
         tier_row = await db.get_tier(str(pending_slug))
-        if tier_row and tier_row.get("title_fa"):
-            pending_title_fa = str(tier_row["title_fa"])
-        else:
-            pending_title_fa = "سطح بعدی"
+        pending_title_fa = str(tier_row["title_fa"]) if (tier_row and tier_row.get("title_fa")) else "سطح بعدی"
 
     prompt_costs = (
         await loyalty.get_prompt_token_costs()
@@ -200,7 +271,69 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
         pending_tier_title_fa=pending_title_fa,
         prompt_costs=prompt_costs,
     )
-    return text, profile_kb()
+    next_tier = summary.get("next_tier") or {}
+    kb = profile_kb(
+        can_request_upgrade=bool(summary.get("can_request_upgrade")),
+        next_tier_title_fa=str(next_tier.get("title_fa") or ""),
+        next_tier_cost=int(summary.get("next_tier_upgrade_cost") or 0),
+        purchasable_count=int(summary.get("purchasable_features_count") or 0),
+    )
+    return text, kb
+
+
+async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    u_fresh = await db.get_user_by_id(db_user_id)
+    lp = int((u_fresh or {}).get("loyalty_points") or 0)
+    items = await entitlements.list_purchasable_features(db_user_id)
+    if not items:
+        text = (
+            "🛒 <b>فروشگاه امتیاز</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"⭐ موجودی فعلی: <b>{lp:,} امتیاز</b>\n\n"
+            "✅ در سطح فعلی شما قابلیت قفل‌داری برای خرید وجود ندارد."
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
+        ])
+        return text, kb
+
+    lines = [
+        "🛒 <b>فروشگاه امتیاز</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"⭐ موجودی قابل خرج شما: <b>{lp:,} امتیاز</b>",
+        "",
+        "با خرج امتیاز وفاداری، می‌توانید قابلیت‌های زیر را برای همیشه روی اکانت خود باز کنید:",
+    ]
+    rows: list[list] = []
+    for item in items:
+        fkey = str(item["feature_key"])
+        title = str(item["title_fa"])
+        cost = int(item.get("unlock_point_cost") or 0)
+        affordable = lp >= cost and cost > 0
+        rows.append([
+            styled_button(
+                f"🔓 {title} — ⚡ {cost:,} امتیاز",
+                callback_data=f"up:buy:{fkey}",
+                style="primary" if affordable else None,
+            )
+        ])
+    rows.append([styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _resolve_bot_username(context: ContextTypes.DEFAULT_TYPE | None) -> str | None:
+    bot = getattr(context, "bot", None) if context else None
+    if bot is None:
+        return None
+    uname = getattr(bot, "username", None)
+    if not uname:
+        try:
+            me = await bot.get_me()
+            uname = getattr(me, "username", None)
+        except Exception as exc:
+            logger.debug(f"get_me username failed: {exc}")
+            uname = None
+    return str(uname).lstrip("@") if uname else None
 
 
 async def cb_user_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -216,9 +349,231 @@ async def cb_user_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text, markup = await render_user_profile_for_user(tg_user, user)
-    try:
-        await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-    except BadRequest as exc:
-        if "not modified" not in str(exc).lower():
-            raise
+    await _safe_edit(query, text, markup)
     await query.answer()
+
+
+async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """مسیریاب دکمه‌های ارتقا، فروشگاه امتیاز و معرفی دوستان (up:*)."""
+    query = update.callback_query
+    if not query:
+        return
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
+
+    tg_user = update.effective_user
+    user = await db.get_user(tg_user.id) if tg_user else None
+    if user is None:
+        await query.answer("ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+        return
+
+    db_user_id = int(user["id"])
+    data = query.data or ""
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    # ── درخواست ارتقا: پیش‌نمایش تایید ──
+    if action == "upg":
+        summary = await loyalty.get_user_profile_summary(db_user_id)
+        next_tier = summary.get("next_tier")
+        if not summary.get("can_request_upgrade") or not next_tier:
+            await query.answer("در حال حاضر امکان ثبت درخواست ارتقا وجود ندارد.", show_alert=True)
+            txt, mk = await render_user_profile_for_user(tg_user, user)
+            await _safe_edit(query, txt, mk)
+            return
+
+        nxt_title = html.escape(str(next_tier.get("title_fa") or ""))
+        cost = int(summary.get("next_tier_upgrade_cost") or 0)
+        lp = int(summary.get("loyalty_points") or 0)
+        appr_note = (
+            "این سطح پس از ثبت، برای بررسی و تایید به ادمین ارسال می‌شود (امتیاز شما تا زمان بررسی رزرو می‌ماند)."
+            if bool(next_tier.get("requires_admin_approval", True))
+            else "این سطح بلافاصله و به صورت خودکار فعال خواهد شد."
+        )
+        text = (
+            "⬆️ <b>تایید ارتقای سطح وفاداری</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"آیا مایل به ارتقا به سطح «<b>{nxt_title}</b>» با هزینه <b>{cost:,} امتیاز</b> هستید؟\n\n"
+            f"⭐ موجودی فعلی شما: <b>{lp:,} امتیاز</b>\n"
+            f"ℹ️ {appr_note}"
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("✅ تایید و ثبت درخواست", callback_data="up:upgc", style="success")],
+            [styled_button("🔙 انصراف", callback_data="user_profile")],
+        ])
+        await query.answer()
+        await _safe_edit(query, text, kb)
+        return
+
+    # ── اجرای ارتقای سطح ──
+    if action == "upgc":
+        try:
+            res = await loyalty.request_tier_upgrade(db_user_id)
+        except ValueError as exc:
+            await query.answer(str(exc), show_alert=True)
+            u_fresh = await db.get_user_by_id(db_user_id) or user
+            txt, mk = await render_user_profile_for_user(tg_user, u_fresh)
+            await _safe_edit(query, txt, mk)
+            return
+
+        if res.get("status") == "auto_approved":
+            tier_row = await db.get_tier(str(res.get("to_tier") or ""))
+            to_title = html.escape(str((tier_row or {}).get("title_fa") or res.get("to_tier") or ""))
+            unlocked_lines = []
+            for key in (res.get("newly_unlocked") or []):
+                meta = get_feature(key)
+                if meta and meta.key not in _ADMIN_ONLY_FEATURES:
+                    unlocked_lines.append(f"• {html.escape(meta.title_fa)}")
+            lines = [
+                f"🎉 <b>تبریک! به سطح «{to_title}» ارتقا یافتید.</b>",
+                f"⭐ امتیاز باقی‌مانده: <b>{int(res.get('remaining_points') or 0):,}</b>",
+            ]
+            if unlocked_lines:
+                lines.append("")
+                lines.append("🔓 <b>قابلیت‌های جدید بازشده:</b>")
+                lines.extend(unlocked_lines)
+            toks = int(res.get("tokens_awarded") or 0)
+            if toks > 0:
+                lines.append("")
+                lines.append(f"🪙 <b>+{toks:,} توکن ویژه</b> به حساب شما اضافه شد!")
+            kb = InlineKeyboardMarkup([
+                [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
+            ])
+            await query.answer("🎉 ارتقای سطح با موفقیت انجام شد!")
+            await _safe_edit(query, "\n".join(lines), kb)
+            return
+
+        # حالت نیازمند تایید ادمین
+        req_dict = dict(res.get("request") or {})
+        req_dict.setdefault("telegram_id", user.get("telegram_id"))
+        req_dict.setdefault("first_name", user.get("first_name"))
+        req_dict.setdefault("username", user.get("username"))
+        await _notify_pending_upgrade(getattr(context, "bot", None), req_dict)
+
+        reserved = int(res.get("points_reserved") or 0)
+        rem = int(res.get("remaining_points") or 0)
+        text = (
+            "✅ <b>درخواست ارتقای سطح ثبت شد!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔒 مقدار <b>{reserved:,} امتیاز</b> تا زمان بررسی ادمین رزرو شد.\n"
+            f"⭐ موجودی قابل استفاده: <b>{rem:,} امتیاز</b>\n\n"
+            "پس از بررسی، نتیجه فوراً به شما اطلاع داده می‌شود."
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
+        ])
+        await query.answer("✅ درخواست ارتقا ثبت شد")
+        await _safe_edit(query, text, kb)
+        return
+
+    # ── فروشگاه امتیاز ──
+    if action == "shop":
+        await query.answer()
+        text, kb = await _build_point_shop_view(db_user_id)
+        await _safe_edit(query, text, kb)
+        return
+
+    if action == "buy" and len(parts) >= 3:
+        fkey = parts[2]
+        meta = get_feature(fkey)
+        items = await entitlements.list_purchasable_features(db_user_id)
+        item = next((i for i in items if i["feature_key"] == fkey), None)
+        if not meta or is_core_feature(fkey) or fkey in _ADMIN_ONLY_FEATURES or item is None:
+            await query.answer("این قابلیت هم‌اکنون در فروشگاه قابل خرید نیست.", show_alert=True)
+            text, kb = await _build_point_shop_view(db_user_id)
+            await _safe_edit(query, text, kb)
+            return
+
+        u_fresh = await db.get_user_by_id(db_user_id) or user
+        lp = int(u_fresh.get("loyalty_points") or 0)
+        cost = int(item.get("unlock_point_cost") or 0)
+        text = (
+            "🛒 <b>تایید خرید قابلیت با امتیاز</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔓 قابلیت: <b>{html.escape(meta.title_fa)}</b>\n"
+            f"⚡ هزینه: <b>{cost:,} امتیاز</b>\n"
+            f"⭐ موجودی شما: <b>{lp:,} امتیاز</b>\n\n"
+            "پس از خرید، این قابلیت برای همیشه در سطح فعلی و بالاتر فعال می‌شود."
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("✅ تایید خرید", callback_data=f"up:buyc:{fkey}", style="success")],
+            [styled_button("🔙 بازگشت", callback_data="up:shop")],
+        ])
+        await query.answer()
+        await _safe_edit(query, text, kb)
+        return
+
+    if action == "buyc" and len(parts) >= 3:
+        fkey = parts[2]
+        meta = get_feature(fkey)
+        if not meta or is_core_feature(fkey) or fkey in _ADMIN_ONLY_FEATURES:
+            await query.answer("❌ قابلیت نامعتبر است.", show_alert=True)
+            text, kb = await _build_point_shop_view(db_user_id)
+            await _safe_edit(query, text, kb)
+            return
+        try:
+            res = await loyalty.purchase_locked_feature(db_user_id, fkey)
+        except ValueError as exc:
+            await query.answer(str(exc), show_alert=True)
+            text, kb = await _build_point_shop_view(db_user_id)
+            await _safe_edit(query, text, kb)
+            return
+
+        rem = int(res.get("remaining_points") or 0)
+        more_items = await entitlements.list_purchasable_features(db_user_id)
+        rows: list[list] = []
+        if more_items:
+            rows.append([styled_button("🛒 ادامه فروشگاه", callback_data="up:shop", style="primary")])
+        rows.append([styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")])
+
+        text = (
+            f"✅ قابلیت «<b>{html.escape(meta.title_fa)}</b>» با موفقیت باز شد!\n"
+            f"(امتیاز باقی‌مانده: <b>{rem:,}</b>)"
+        )
+        await query.answer(f"✅ {meta.title_fa} فعال شد!")
+        await _safe_edit(query, text, InlineKeyboardMarkup(rows))
+        return
+
+    # ── دعوت دوستان ──
+    if action == "ref":
+        u_fresh = await db.get_user_by_id(db_user_id) or user
+        ref_cnt = int(u_fresh.get("referral_count") or 0)
+        rules = await loyalty.get_loyalty_rules()
+        ref_pts = int(rules.get("referral_points") or 0)
+        bot_username = await _resolve_bot_username(context)
+
+        if not bot_username:
+            text = (
+                "🤝 <b>دعوت از دوستان</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"⭐ پاداش هر دعوت موفق (اولین اشتراک خریداری‌شده): <b>{ref_pts:,} امتیاز</b>\n"
+                f"👥 دعوت‌های موفق شما تاکنون: <b>{ref_cnt:,}</b>\n\n"
+                "⚠️ در حال حاضر یوزرنیم ربات در دسترس نیست؛ لطفاً کمی بعد دوباره تلاش کنید."
+            )
+            kb = InlineKeyboardMarkup([
+                [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
+            ])
+            await query.answer()
+            await _safe_edit(query, text, kb)
+            return
+
+        invite_link = f"https://t.me/{bot_username}?start=ref_{db_user_id}"
+        share_msg = "با لینک زیر وارد ربات شو و پس از اتصال، ۷ روز تست رایگان بگیر!"
+        share_url = f"https://t.me/share/url?url={quote(invite_link, safe='')}&text={quote(share_msg, safe='')}"
+        text = (
+            "🤝 <b>دعوت دوستان و کسب امتیاز</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔗 لینک اختصاصی دعوت شما (برای کپی لمس کنید):\n<code>{html.escape(invite_link)}</code>\n\n"
+            f"• با عضویت هر دوست جدید از طریق این لینک و خرید اولین اشتراک، <b>{ref_pts:,} امتیاز وفاداری</b> قابل خرج دریافت می‌کنید.\n"
+            f"👥 تعداد دعوت‌های موفق شما: <b>{ref_cnt:,}</b>"
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("📤 اشتراک‌گذاری لینک دعوت", url=share_url, style="success")],
+            [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
+        ])
+        await query.answer()
+        await _safe_edit(query, text, kb)
+        return
+
+    await query.answer("❌ دستور نامعتبر", show_alert=True)

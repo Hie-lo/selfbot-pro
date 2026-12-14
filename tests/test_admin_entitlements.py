@@ -264,20 +264,14 @@ async def test_global_tiers_and_economy_flows():
     await ae.cb_admin_entitlements(_cb_upd(q_lock), ctx)
     assert q_lock.answers[-1][1] is True and "ae_input" not in ctx.user_data
 
-    # 3) Tier price with Persian digits + separators + overflow rejection
-    await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:price", 42, message_id=77, chat_id=42)), ctx)
-    assert ctx.user_data["ae_input"]["kind"] == "tier_price"
-
-    m_over = _FakeMessage("2000000000", 42)
-    assert await ae.handle_ae_text_input(_msg_upd(m_over), ctx) is True
-    assert "ae_input" in ctx.user_data  # stayed active for retry!
-    assert "خطا" in m_over.replies[-1]["text"]
-
-    m_price = _FakeMessage("۱۵۰٬۰۰۰", 42)
-    assert await ae.handle_ae_text_input(_msg_upd(m_price), ctx) is True
-    assert "ae_input" not in ctx.user_data
-    assert (await db.get_tier("active"))["price_toman"] == 150000
-    assert bot.edited[-1]["message_id"] == 77
+    # 3) Dead price_toman UI removed: ae:te:active:price cleanly rejected, no price edit button
+    q_dead_price = _FakeQuery("ae:te:active:price", 42, message_id=77, chat_id=42)
+    await ae.cb_admin_entitlements(_cb_upd(q_dead_price), ctx)
+    assert "ae_input" not in ctx.user_data and q_dead_price.answers[-1][1] is True
+    tiers_txt, _ = await ae.build_tiers_list_view()
+    assert "تومان" not in tiers_txt
+    td_txt, td_kb = await ae.build_tier_detail_view("active")
+    assert "قیمت پلن" not in td_txt and "ویرایش قیمت" not in str(td_kb)
 
     # 4) Monotonic min_points validation & update (active=100, loyal=180)
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:minp", 42, message_id=78, chat_id=42)), ctx)

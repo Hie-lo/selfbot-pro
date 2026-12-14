@@ -24,8 +24,8 @@ from database import db
 logger = logging.getLogger("bot.admin_entitlements")
 
 PER_PAGE = 8
-MAX_PRICE_TOMAN = 1_000_000_000
 MAX_RULE_OR_DELTA = 1_000_000
+_ADMIN_ONLY_FEATURE_KEYS: frozenset[str] = frozenset({"emoji_id"})
 
 _PERSIAN_DIGIT_TRANS = str.maketrans(
     "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩−–",
@@ -305,36 +305,43 @@ async def build_ae_home() -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def build_global_flags_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    del page
     features = list_controllable_features()
-    flags = await db.get_global_feature_flags()
-    page, max_page = _clamp_page(page, len(features))
-    chunk = features[page * PER_PAGE : (page + 1) * PER_PAGE]
+    flags = await db.list_global_feature_flags_full()
 
-    off_count = sum(1 for f in features if not flags.get(f.key, True))
+    off_count = sum(1 for f in features if not bool((flags.get(f.key) or {}).get("enabled", True)))
+    locked_count = sum(1 for f in features if bool((flags.get(f.key) or {}).get("is_point_locked", False)))
     text = (
-        "🌐 <b>کلید همگانی قابلیت‌ها (Global Kill-Switch)</b>\n\n"
-        "خاموش‌کردن همگانی یک قابلیت، آن را برای همه‌ی کاربران (جز ادمین) متوقف می‌کند.\n"
-        f"📊 خاموش همگانی: <b>{off_count}</b> از <b>{len(features)}</b> — صفحه {page + 1}/{max_page + 1}"
+        "🌐 <b>کلید همگانی و قفل امتیازی قابلیت‌ها</b>\n\n"
+        "• دکمه‌ی اول: روشن/خاموش همگانی قابلیت (برای همه جز ادمین)\n"
+        "• دکمه‌ی 🔓/🔒: قفل امتیازی قابلیت برای خرید در «فروشگاه امتیاز»\n"
+        "• دکمه‌ی ⚡: ویرایش قیمت امتیازی (حداقل ۱ امتیاز)\n\n"
+        f"📊 خاموش همگانی: <b>{off_count}</b> از <b>{len(features)}</b>  |  "
+        f"🔒 قفل امتیازی: <b>{locked_count}</b>"
     )
     rows: list[list] = []
-    for feat in chunk:
-        is_on = bool(flags.get(feat.key, True))
-        label = f"🟢 {feat.title_fa} — فعال" if is_on else f"🔴 {feat.title_fa} — خاموش همگانی"
-        rows.append([
+    for feat in features:
+        info = flags.get(feat.key) or {}
+        is_on = bool(info.get("enabled", True))
+        is_locked = bool(info.get("is_point_locked", False))
+        cost = int(info.get("unlock_point_cost") or 0)
+
+        label = f"{'🟢' if is_on else '🔴'} {feat.title_fa}"
+        row = [
             styled_button(
                 label,
-                callback_data=f"ae:gft:{feat.key}:{page}",
+                callback_data=f"ae:gft:{feat.key}:0",
                 style="success" if is_on else "danger",
             )
-        ])
+        ]
+        if feat.key not in _ADMIN_ONLY_FEATURE_KEYS:
+            if is_locked:
+                row.append(styled_button("🔒", callback_data=f"ae:pl:{feat.key}", style="danger"))
+                row.append(styled_button(f"⚡ {cost:,}", callback_data=f"ae:pc:{feat.key}", style="primary"))
+            else:
+                row.append(styled_button("🔓", callback_data=f"ae:pl:{feat.key}"))
+        rows.append(row)
 
-    nav = []
-    if page > 0:
-        nav.append(styled_button("◀️ قبلی", callback_data=f"ae:gf:{page - 1}"))
-    if page < max_page:
-        nav.append(styled_button("بعدی ▶️", callback_data=f"ae:gf:{page + 1}"))
-    if nav:
-        rows.append(nav)
     rows.append([styled_button("🔙 بازگشت", callback_data="ae:home")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -344,11 +351,10 @@ async def build_tiers_list_view() -> tuple[str, InlineKeyboardMarkup]:
     lines = ["🏅 <b>مدیریت سطوح وفاداری</b>\n"]
     rows: list[list] = []
     for tier in tiers:
-        price_str = f"{int(tier['price_toman']):,} ت" if int(tier["price_toman"]) > 0 else "رایگان/امتیازی"
         title = html.escape(str(tier["title_fa"]))
         lines.append(
             f"{tier['sort_order']}. <b>{title}</b> — حداقل <b>{tier['min_points']:,}</b> امتیاز · "
-            f"{price_str} · 🪙 {tier['token_reward']}"
+            f"🪙 {tier['token_reward']}"
         )
         rows.append([
             styled_button(
@@ -370,13 +376,11 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
     enabled_cnt = sum(1 for f in controllable if feats.get(f.key))
     appr = bool(tier.get("requires_admin_approval", True))
     appr_txt = "بله (نیازمند تایید ادمین)" if appr else "خیر (ارتقای خودکار)"
-    price_txt = f"{int(tier['price_toman']):,} تومان" if int(tier["price_toman"]) > 0 else "0 تومان"
 
     text = (
         f"🏅 <b>سطح «{html.escape(str(tier['title_fa']))}»</b> (<code>{html.escape(slug)}</code>)\n\n"
         f"🔢 ترتیب: <b>{tier['sort_order']}</b>\n"
         f"⚡ حداقل امتیاز: <b>{int(tier['min_points']):,}</b>\n"
-        f"💰 قیمت پلن: <b>{price_txt}</b>\n"
         f"🪙 جایزه‌ی ارتقا: <b>{int(tier['token_reward']):,} توکن</b>\n"
         f"🛡 تایید ادمین: <b>{appr_txt}</b>\n"
         f"🎛 قابلیت‌های فعال: <b>{enabled_cnt} از {len(controllable)}</b>"
@@ -384,11 +388,10 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
     kb = InlineKeyboardMarkup([
         [styled_button("🎛 قابلیت‌های این سطح", callback_data=f"ae:tf:{slug}:0", style="primary")],
         [
-            styled_button("💰 ویرایش قیمت", callback_data=f"ae:te:{slug}:price"),
             styled_button("⚡ ویرایش حداقل امتیاز", callback_data=f"ae:te:{slug}:minp"),
+            styled_button("🪙 ویرایش جایزه توکن", callback_data=f"ae:te:{slug}:tok"),
         ],
         [
-            styled_button("🪙 ویرایش جایزه توکن", callback_data=f"ae:te:{slug}:tok"),
             styled_button(
                 f"🛡 تایید ادمین: {'🟢 بله' if appr else '⚪ خودکار'}",
                 callback_data=f"ae:te:{slug}:appr",
@@ -620,6 +623,8 @@ async def build_user_tier_picker_view(uid: int) -> tuple[str, InlineKeyboardMark
 
 async def _render_return_cb(return_cb: str) -> tuple[str, InlineKeyboardMarkup]:
     parts = (return_cb or "ae:home").split(":")
+    if len(parts) >= 2 and parts[1] == "gf":
+        return await build_global_flags_view(0)
     if len(parts) >= 3 and parts[1] == "t":
         res = await build_tier_detail_view(parts[2])
         if res:
@@ -717,6 +722,54 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         await _safe_edit(query, text, kb)
         return
 
+    if action == "pl" and len(parts) >= 3:
+        feat_key = parts[2]
+        meta = get_feature(feat_key)
+        if not meta or meta.is_core or feat_key in _ADMIN_ONLY_FEATURE_KEYS:
+            await query.answer("❌ این قابلیت قابل قفل امتیازی نیست", show_alert=True)
+            return
+        flags = await db.list_global_feature_flags_full()
+        cur_locked = bool((flags.get(feat_key) or {}).get("is_point_locked", False))
+        try:
+            updated = await db.set_global_feature_point_lock(
+                feat_key, not cur_locked, unlock_point_cost=None
+            )
+        except ValueError as e:
+            await query.answer(f"❌ {e}", show_alert=True)
+            return
+        cost_val = int(updated.get("unlock_point_cost") or 0)
+        msg_toast = (
+            f"🔒 قفل امتیازی فعال شد ({cost_val:,} امتیاز): {meta.title_fa}"
+            if updated.get("is_point_locked")
+            else f"🔓 قفل امتیازی برداشته شد: {meta.title_fa}"
+        )
+        await query.answer(msg_toast)
+        text, kb = await build_global_flags_view(0)
+        await _safe_edit(query, text, kb)
+        return
+
+    if action == "pc" and len(parts) >= 3:
+        feat_key = parts[2]
+        meta = get_feature(feat_key)
+        if not meta or meta.is_core or feat_key in _ADMIN_ONLY_FEATURE_KEYS:
+            await query.answer("❌ این قابلیت قابل قیمت‌گذاری امتیازی نیست", show_alert=True)
+            return
+        flags = await db.list_global_feature_flags_full()
+        cur_cost = int((flags.get(feat_key) or {}).get("unlock_point_cost") or 0)
+        await query.answer()
+        await _start_text_prompt(
+            query,
+            context,
+            kind="point_lock_cost",
+            target=feat_key,
+            return_cb="ae:gf:0",
+            prompt_text=(
+                f"⚡ قیمت امتیازی بازکردن قابلیت «<b>{html.escape(meta.title_fa)}</b>» را بفرستید:\n"
+                f"مقدار فعلی: <b>{cur_cost:,} امتیاز</b> (عدد صحیح بین ۱ تا ۱٬۰۰۰٬۰۰۰)"
+            ),
+        )
+        return
+
     # ── مدیریت سطوح ──
     if action == "tiers":
         await query.answer()
@@ -784,11 +837,6 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer("🔒 حداقل امتیاز سطح پایه همیشه ۰ است.", show_alert=True)
             return
         field_prompts = {
-            "price": (
-                "tier_price",
-                f"💰 قیمت جدید برای سطح «<b>{html.escape(str(tier['title_fa']))}</b>» (به تومان) را بفرستید:\n"
-                f"مقدار فعلی: <b>{int(tier['price_toman']):,}</b>",
-            ),
             "minp": (
                 "tier_minp",
                 f"⚡ حداقل امتیاز جدید برای سطح «<b>{html.escape(str(tier['title_fa']))}</b>» را بفرستید:\n"
@@ -1131,11 +1179,13 @@ async def handle_ae_text_input(
     ])
 
     try:
-        if kind == "tier_price":
+        if kind == "point_lock_cost":
             val = parse_admin_int_input(
-                msg.text, allow_signed=False, max_abs=MAX_PRICE_TOMAN
+                msg.text, allow_signed=False, max_abs=MAX_RULE_OR_DELTA, reject_zero=True
             )
-            await db.update_tier_config(str(target), price_toman=val)
+            await db.set_global_feature_point_lock(
+                str(target), True, unlock_point_cost=val
+            )
         elif kind == "tier_minp":
             val = parse_admin_int_input(
                 msg.text, allow_signed=False, max_abs=MAX_RULE_OR_DELTA

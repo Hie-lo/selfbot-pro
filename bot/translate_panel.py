@@ -150,7 +150,7 @@ def translate_markup(
         row.append(styled_button(
             btn_text,
             callback_data=f"tr:{code}:{token}:{owner}",
-            style="success" if is_active else None,
+            style=None,
         ))
         if len(row) == 2:
             rows.append(row)

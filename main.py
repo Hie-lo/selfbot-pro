@@ -7,10 +7,10 @@ from logging.handlers import RotatingFileHandler
 import os
 import sys
 
-from telegram import Update
+from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, Update
 from telegram.ext import Application, ContextTypes
 
-from config import BOT_TOKEN, LOGS_DIR
+from config import ADMIN_TELEGRAM_ID, BOT_TOKEN, LOGS_DIR
 from database.db import init_db
 from core.engine import startup, shutdown
 from bot.handlers import register_handlers
@@ -54,6 +54,26 @@ async def post_init(app: Application):
 
     await init_db()
     await startup()
+
+    # منوی دستورات ربات: کاربران عادی فقط دستورات عمومی را می‌بینند (بدون هیچ دستور ادمین)
+    try:
+        user_cmds = [
+            BotCommand("start", "شروع و منوی اصلی"),
+            BotCommand("help", "راهنمای امکانات"),
+            BotCommand("cancel", "لغو عملیات فعلی"),
+        ]
+        await app.bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
+        if ADMIN_TELEGRAM_ID:
+            admin_cmds = user_cmds + [
+                BotCommand("activate", "فعال‌سازی اشتراک کاربر"),
+                BotCommand("users", "فهرست کاربران"),
+            ]
+            await app.bot.set_my_commands(
+                admin_cmds,
+                scope=BotCommandScopeChat(chat_id=ADMIN_TELEGRAM_ID),
+            )
+    except Exception as e:
+        logger.debug(f"set_my_commands skipped: {e}")
 
     # خلاصه‌ی وضعیت — یک خط، برای این‌که در journalctl سریع بشود فهمید
     # همه‌چیز سالم بالا آمده یا نه.

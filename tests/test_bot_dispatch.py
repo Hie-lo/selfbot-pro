@@ -60,6 +60,7 @@ EXPECTED = {
     "callback:features": ("^features$", "cb_features"),
     "callback:toggle_anti_delete": ("^toggle_", "cb_toggle_feature"),
     "callback:subscription": ("^subscription$", "cb_subscription"),
+    "callback:up:shop": ("^up:", "cb_user_profile_actions"),
     "callback:help": ("^help$", "cb_help"),
     "callback:tr:fa:tok:99": (r"^tr:", "cb_translate_pick"),
     "callback:admai_5": (r"^admai_\d+$", "cb_admin_ai_access"),
@@ -91,6 +92,7 @@ DATA = {
     "callback:features": "features",
     "callback:toggle_anti_delete": "toggle_anti_delete",
     "callback:subscription": "subscription",
+    "callback:up:shop": "up:shop",
     "callback:help": "help",
     "callback:tr:fa:tok:99": "tr:fa:tok:99",
     "callback:admai_5": "admai_5",
@@ -218,14 +220,15 @@ async def main():
     results.append(("دکمه‌های AI در گروه جدا هستند (ضد بلعیده‌شدن)",
                     ai_groups == [1], f"groups={ai_groups}"))
 
-    # ۳.۶) دکمه‌ی بی‌خاصیت «پنل مدیریت» حذف شده و بقیه‌ی دکمه‌ها هستند
+    # ۳.۶) دکمه‌های بی‌خاصیت («پنل مدیریت» و «وضعیت») حذف شده و بقیه‌ی دکمه‌ها هستند
     from bot.keyboards import main_menu_kb
     from core.feature_registry import FEATURES
     kb = str(main_menu_kb(has_account=True, is_admin=False, allowed_features=set(FEATURES)))
     results.append(("دکمه‌ی «پنل مدیریت» حذف شده", "پنل مدیریت" not in kb, kb[:100]))
+    results.append(("دکمه‌ی بی‌مصرف «وضعیت» از منوی کاربر حذف شده", "'status'" not in kb and "📊 وضعیت" not in kb, kb[:160]))
     results.append(("دکمه‌های مفید منو سرجایشان هستند",
                     all(k in kb for k in ("features", "storage", "ai:menu",
-                                          "status", "subscription", "help")), kb[:160]))
+                                          "user_profile", "disconnect", "subscription", "help")), kb[:160]))
     results.append(("دکمه‌ی «ویژگی‌های ویژه» در منو هست",
                     "sp:menu" in kb, kb[:200]))
 
