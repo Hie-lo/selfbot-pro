@@ -452,7 +452,11 @@ class NameClockPlugin(BasePlugin):
         if not entry:
             return False
         cfg = entry.get("config_json") if isinstance(entry.get("config_json"), dict) else {}
-        if not (cfg.get("original_saved") and cfg.get("clock_on_profile")):
+        if not cfg.get("original_saved"):
+            return False
+        if not cfg.get("clock_on_profile"):
+            if not bool(entry.get("is_enabled")):
+                await db.update_feature_config(user_id, "name_clock", {"original_saved": False})
             return False
         orig_ln = str(cfg.get("original_last_name") or "")
         try:

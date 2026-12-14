@@ -544,12 +544,128 @@ async def test_dual_mode_panel_owner_lock_and_help_bridge():
     print(f"  ✓ test_dual_mode_panel_owner_lock_and_help_bridge (max nc bytes: {max_nc_bytes[0]})")
 
 
+# ═══════════════════════════════════════════════════
+# 5. Live Load/Unload, Off-State Commands & Shutdown Semantics
+# ═══════════════════════════════════════════════════
+
+
+async def test_live_load_unload_panel_commands_and_shutdown_semantics():
+    await _reset_fresh_db()
+    from core import client_manager
+    from plugins.panel import PanelPlugin
+
+    u_t1 = await db.create_user(74001, "TierOne", "t1")
+    u_t2 = await db.create_user(74002, "TierTwo", "t2")
+    await loyalty.set_user_tier_manual(u_t2["id"], "active")
+    await db.set_user_plan(74002, "premium", calc_plan_expiry(30, None))
+
+    sb1 = _FakeTelethonClient(self_id=74001, first_name="Ali", last_name="One")
+    sb2 = _FakeTelethonClient(self_id=74002, first_name="Reza", last_name="Karimi")
+    client_manager.active_clients[u_t1["id"]] = sb1
+    client_manager.active_clients[u_t2["id"]] = sb2
+
+    p1 = PanelPlugin(sb1, u_t1["id"])
+    p2 = PanelPlugin(sb2, u_t2["id"])
+    try:
+        await p1.start()
+        await p2.start()
+
+        # 1a) Connected Tier-2 user, name_clock OFF -> nc:t ON loads & starts live; nc:t OFF restores & unloads
+        assert "name_clock" not in plugin_manager.get_active_plugins(u_t2["id"])
+        q_on = _FakeQuery(f"nc:t:p:{u_t2['id']}", 74002, first_name="Reza", inline_mode=False)
+        await nc_panel.cb_name_clock(_cb_upd(q_on), _ctx())
+        live_plug = plugin_manager.get_active_plugins(u_t2["id"]).get("name_clock")
+        assert live_plug is not None
+        assert sb2.last_name != "Karimi" and sb2.last_name.startswith("Karimi ")
+        cfg_on = (await db.get_feature_entry(u_t2["id"], "name_clock"))["config_json"]
+        assert cfg_on["original_saved"] is True and cfg_on["original_last_name"] == "Karimi"
+        assert cfg_on["clock_on_profile"] is True
+
+        q_off = _FakeQuery(f"nc:t:i:{u_t2['id']}", 74002, first_name="Reza", inline_mode=True)
+        await nc_panel.cb_name_clock(_cb_upd(q_off), _ctx())
+        assert "name_clock" not in plugin_manager.get_active_plugins(u_t2["id"])
+        assert sb2.last_name == "Karimi"
+        ent_off = await db.get_feature_entry(u_t2["id"], "name_clock")
+        assert ent_off["is_enabled"] is False
+        assert ent_off["config_json"]["original_saved"] is False
+        assert ent_off["config_json"]["clock_on_profile"] is False
+
+        # 1b) Off-state .ساعت commands routed via PanelPlugin: Tier-1 silent no-op; Tier-2 full flow
+        clk1 = next(
+            fn for fn, ev in sb1.handlers
+            if isinstance(ev, events.NewMessage) and callable(getattr(ev, "pattern", None))
+            and ev.pattern(".ساعت")
+        )
+        for cmd in (".ساعت", ".ساعت روشن", ".ساعت خاموش", ".ساعت فونت 2"):
+            ev1 = _FakeCmdEvent(cmd)
+            await clk1(ev1)
+            assert ev1.edits == [] and ev1.deleted is False
+            assert await db.get_feature_entry(u_t1["id"], "name_clock") is None
+
+        clk2 = next(
+            fn for fn, ev in sb2.handlers
+            if isinstance(ev, events.NewMessage) and callable(getattr(ev, "pattern", None))
+            and ev.pattern(".ساعت")
+        )
+        ev_font = _FakeCmdEvent(".ساعت فونت 2")
+        await clk2(ev_font)
+        assert "فونت" in ev_font.edits[-1]
+        assert (await db.get_feature_entry(u_t2["id"], "name_clock"))["config_json"]["font"] == "persian"
+        assert "name_clock" not in plugin_manager.get_active_plugins(u_t2["id"])
+
+        ev_on2 = _FakeCmdEvent(".ساعت روشن")
+        await clk2(ev_on2)
+        assert "روشن شد" in ev_on2.edits[-1]
+        assert "name_clock" in plugin_manager.get_active_plugins(u_t2["id"])
+        assert sb2.last_name.startswith("Karimi ")
+
+        ev_off2 = _FakeCmdEvent(".ساعت خاموش")
+        for fn, ev in list(sb2.handlers):
+            if isinstance(ev, events.NewMessage) and callable(getattr(ev, "pattern", None)) and ev.pattern(ev_off2.raw_text):
+                await fn(ev_off2)
+        assert "خاموش شد" in ev_off2.edits[-1]
+        assert "name_clock" not in plugin_manager.get_active_plugins(u_t2["id"])
+        assert sb2.last_name == "Karimi"
+        ent_cmd_off = await db.get_feature_entry(u_t2["id"], "name_clock")
+        assert ent_cmd_off["is_enabled"] is False and ent_cmd_off["config_json"]["original_saved"] is False
+
+        # Offline-restored + plugin unloaded -> explicit disable still clears original_saved=False
+        await db.update_feature_config(
+            u_t2["id"],
+            "name_clock",
+            {"original_last_name": "Karimi", "original_saved": True, "clock_on_profile": False},
+            is_enabled=False,
+        )
+        await clk2(_FakeCmdEvent(".ساعت خاموش"))
+        assert (await db.get_feature_entry(u_t2["id"], "name_clock"))["config_json"]["original_saved"] is False
+
+        # 2) Server shutdown (`unload_all_for_user`) while enabled keeps `original_saved=True` for recovery
+        await nc_panel.cb_name_clock(_cb_upd(_FakeQuery(f"nc:t:p:{u_t2['id']}", 74002)), _ctx())
+        assert "name_clock" in plugin_manager.get_active_plugins(u_t2["id"])
+        assert sb2.last_name.startswith("Karimi ")
+
+        await plugin_manager.unload_all_for_user(u_t2["id"])
+        assert sb2.last_name == "Karimi"
+        ent_shut = await db.get_feature_entry(u_t2["id"], "name_clock")
+        assert ent_shut["is_enabled"] is True
+        assert ent_shut["config_json"]["original_saved"] is True
+        assert ent_shut["config_json"]["clock_on_profile"] is False
+    finally:
+        await p1.stop()
+        await p2.stop()
+        await plugin_manager.unload_all()
+        client_manager.active_clients.pop(u_t1["id"], None)
+        client_manager.active_clients.pop(u_t2["id"], None)
+    print("  ✓ test_live_load_unload_panel_commands_and_shutdown_semantics")
+
+
 async def _main():
     try:
         await test_registry_and_pre7_migration()
         test_fonts_and_utf16_clamping()
         await test_plugin_safety_debounce_offline_and_flood()
         await test_dual_mode_panel_owner_lock_and_help_bridge()
+        await test_live_load_unload_panel_commands_and_shutdown_semantics()
         print("ALL PHASE 7 NAME CLOCK TESTS PASSED")
     finally:
         await db.close_db()
