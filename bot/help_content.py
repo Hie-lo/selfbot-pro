@@ -413,7 +413,11 @@ SECTIONS: dict[str, dict] = {
             "ریپلای روی پیام → متن به همان پیام پاسخ می‌دهد.\n\n"
             "🔁 <b>اسپم متن</b> (همیشه فعال)\n\n"
             "<code>.اسپم 5 سلام</code> یا <code>.spam 5 hello</code> — ارسال چندباره‌ی متن "
-            "(حداکثر ۱۰۰ بار، با تاخیر ضدبن)"
+            "(حداکثر ۱۰۰ بار، با تاخیر ضدبن)\n\n"
+            "🎮 <b>بازی‌های گروهی و شرطی (🪙 سکه)</b>\n\n"
+            "<code>.بازی</code> · <code>.جاسوس</code> · <code>.جرات</code> / <code>.حقیقت</code> · "
+            "<code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.مین</code>\n"
+            "یا تایپ <code>@آیدی_ربات</code> بالای هر چت!"
         ),
     },
     "ai": {
@@ -656,6 +660,12 @@ COMMANDS: list[tuple[str, str]] = [
     (".قلب ‹۱-۶›", "انیمیشن قلب"),
     (".بنویس ‹متن›", "انیمیشن تایپ متن"),
     (".اسپم / .spam ‹عدد› ‹متن›", "ارسال چندباره‌ی متن (سقف ۱۰۰)"),
+    (".بازی", "منوی بازی‌های شیشه‌ای (🪙 سکه)"),
+    (".جاسوس", "جاسوس کیه؟ (۳-۸ نفر)"),
+    (".جرات / .حقیقت", "جرأت یا حقیقت گروهی (۲-۱۰ نفر)"),
+    (".دوز", "چهار در یک ردیف (۲ نفره)"),
+    (".سنگ / .دوئل", "دوئل سنگ‌کاغذقیچی Best-of-3"),
+    (".مین", "مین‌روب شرطی ۵×۵ با 🪙 سکه"),
     ("🧠 هوش مصنوعی", ""),
     (".ai / .پرامپت ‹سوال›", "پرامپت مستقیم AI (متن/عکس/ویس با توکن)"),
     (".ai روشن / .ai خاموش", "فعال/غیرفعال در چت"),
@@ -755,7 +765,7 @@ ALIASES: dict[str, str] = {
     "مانیتور": "monitor",
     "بنر": "banner",
     "ساعت": "clock", "ساعت کنار اسم": "clock",
-    "سرگرمی": "fun", "تاس": "fun", "قلب": "fun",
+    "سرگرمی": "fun", "تاس": "fun", "قلب": "fun", "بازی": "fun", "بازی‌ها": "fun",
     "کاربر": "user", "آیدی": "user", "پروفایل": "user", "کاربر با آیدی": "user",
     "مالک": "user", "گروه": "user", "کانال": "user", "مالک گروه": "user",
     "دشمن": "enemy", "اسپم": "enemy",
@@ -860,7 +870,7 @@ _SECTION_REQUIREMENTS: dict[str, tuple[str, ...] | None] = {
     "monitor": ("channel_monitor",),
     "banner": ("banner",),
     "clock": ("name_clock",),
-    "fun": ("dice", "heart_animation", "typing_animation", "spam"),
+    "fun": ("dice", "heart_animation", "typing_animation", "spam", "inline_games"),
     "user": ("user_info",),
     "enemy": ("auto_response",),
     "ai": ("ai_reply", "ai_prompt"),
@@ -894,6 +904,12 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".قلب ‹۱-۶›": "heart_animation",
     ".بنویس ‹متن›": "typing_animation",
     ".اسپم / .spam ‹عدد› ‹متن›": "spam",
+    ".بازی": "inline_games",
+    ".جاسوس": "inline_games",
+    ".جرات / .حقیقت": "inline_games",
+    ".دوز": "inline_games",
+    ".سنگ / .دوئل": "inline_games",
+    ".مین": "inline_games",
     ".ai / .پرامپت ‹سوال›": "ai_prompt",
     ".ai روشن / .ai خاموش": "ai_reply",
     ".ai شخص ‹جایگاه›": "ai_reply",
@@ -1115,6 +1131,13 @@ def _render_fun_section(allowed_features: AbstractSet[str]) -> str:
             "<code>.اسپم 5 سلام</code> یا <code>.spam 5 hello</code> — ارسال چندباره‌ی متن "
             "(حداکثر ۱۰۰ بار، با تاخیر ضدبن)"
         )
+    if "inline_games" in allowed_features:
+        blocks.append(
+            "🎮 <b>بازی‌های گروهی و شرطی (🪙 سکه)</b>\n\n"
+            "<code>.بازی</code> · <code>.جاسوس</code> · <code>.جرات</code> / <code>.حقیقت</code> · "
+            "<code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.مین</code>\n"
+            "همچنین با تایپ <code>@آیدی_ربات</code> در کادر پیام، منوی بازی‌ها مستقیم باز می‌شود."
+        )
     return "\n\n".join(blocks)
 
 
@@ -1170,6 +1193,7 @@ def _render_mgmt_section(allowed_features: AbstractSet[str], *, is_admin: bool) 
             ("forward_channel", "📥 فوروارد"),
             ("user_info", "👤 کاربر/مالک"),
             ("spam", "🔁 اسپم"),
+            ("inline_games", "🎮 بازی‌ها"),
         )
         if _is_feat_visible(key, allowed_features, is_admin)
     ]

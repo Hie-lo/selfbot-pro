@@ -1,0 +1,725 @@
+"""
+موتور بازی‌های شیشه‌ای داخل چت (Phase 9):
+  1. جاسوس کیه؟ (Spyfall: ۳ تا ۸ نفر)
+  2. جرأت یا حقیقت گروهی (Truth or Dare: ۲ تا ۱۰ نفر)
+  3. چهار در یک ردیف (Connect 4: ۲ نفر، صفحه ۶×۷)
+  4. دوئل سنگ‌کاغذقیچی (RPS Best-of-3: ۲ نفر)
+  5. مین‌روب شرطی (Mines: ۱ نفر، ۵×۵ علیه بانک با سقف ضریب ۲۵x و سقف جایزه ۱۲٬۵۰۰ سکه)
+
+تضمین‌های معماری:
+  • تولید تصادفی امن رمزنگاری‌شده (`secrets.SystemRandom`)
+  • نگاشت کوتاه `game_id` (۸ کاراکتر hex) <-> `msg_key` برای ماندن `callback_data` زیر ۶۴ بایت
+  • قفل per-`msg_key` هنگام ساخت بازی + قفل per-`game_id` در هر اکشن + گارد یک‌باره‌پرداخت (`settled`)
+  • پاک‌سازی خودکار بازی‌های رهاشده (TTL = ۱۰ دقیقه و سقف ۵۰۰ بازی هم‌زمان در RAM)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import secrets
+import time
+import weakref
+from dataclasses import dataclass, field
+
+IDLE_EXPIRY_SECONDS = 600.0
+MAX_ACTIVE_GAMES = 500
+CANCELLED_TTL_SECONDS = 600.0
+
+_RNG = secrets.SystemRandom()
+
+# ═══════════════════════════════════════════════════
+# داده‌های بازی (مکان‌ها و سوالات فارسی)
+# ═══════════════════════════════════════════════════
+
+SPYFALL_LOCATIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("✈️ فرودگاه", ("خلبان", "مهماندار", "مسافر", "مامور گمرک", "تکنسین پرواز", "کنترلر برج", "باربر", "پلیس فرودگاه")),
+    ("🏥 بیمارستان", ("پزشک جراح", "پرستار", "بیمار", "داروساز", "تکنسین آزمایشگاه", "پذیرش", "راننده آمبولانس", "رزیدنت")),
+    ("🏦 بانک", ("رئیس شعبه", "تحویلدار", "مشتری", "نگهبان", "مشاور وام", "حسابرس", "متصدی گاوصندوق", "تعمیرکار سیستم")),
+    ("🚀 ایستگاه فضایی", ("فرمانده", "مهندس پرواز", "پژوهشگر", "پزشک فضایی", "خلبان شاتل", "ربات‌شناس", "اپراتور ارتباطات", "گردشگر فضایی")),
+    ("🚢 کشتی کروز", ("کاپیتان", "آشپز", "مسافر VIP", "موزیسین", "نجات‌غریق", "ملوان", "مهماندار کابین", "عکاس")),
+    ("🏫 مدرسه", ("مدیر", "معلم ریاضی", "دانش‌آموز", "ناظم", "سرایدار", "کتابدار", "مشاور", "والدین")),
+    ("🍽 رستوران لوکس", ("سرآشپز", "گارسون", "مشتری", "منتقد غذا", "صندوقدار", "ظرف‌شور", "مدیر سالن", "پیک")),
+    ("🎬 استودیو سینما", ("کارگردان", "بازیگر نقش اول", "فیلم‌بردار", "گریمور", "صدابردار", "بدلکار", "منشی صحنه", "تهیه‌کننده")),
+    ("🚓 کلانتری", ("کارآگاه", "افسر نگهبان", "وکیل", "متهم", "شاهد", "بایگان", "بازجو", "پلیس ترافیک")),
+    ("🏖 ساحل دریا", ("نجات‌غریق", "موج‌سوار", "فروشنده بستنی", "آفتاب‌گیر", "عکاس", "غواص", "قایقران", "توریست")),
+    ("🚇 مترو", ("راهبر قطار", "مسافر", "فروشنده بلیط", "نگهبان ایستگاه", "نوازنده خیابانی", "تعمیرکار ریل", "بازرس", "پاکبان")),
+    ("🏟 ورزشگاه", ("بازیکن", "داور", "مربی", "تماشاگر", "گزارشگر", "عکاس ورزشی", "پزشک تیم", "فروشنده تنقلات")),
+    ("🏨 هتل ۵ ستاره", ("مسافر", "رسپشن", "بل‌بوی", "خدمه‌اتاق", "مدیر هتل", "آشپز صبحانه", "دره‌بان", "توریست")),
+    ("🏰 موزه تاریخی", ("راهنمای تور", "نگهبان گالری", "مرمت‌کار", "بازدیدکننده", "عکاس", "مدیر موزه", "باستان‌شناس", "دانشجو")),
+    ("🚂 قطار شبانه", ("لکوموتیوران", "رئیس قطار", "مسافر کوپه", "مهماندار بوفه", "پلیس راه", "توریست", "تاجر", "تعمیرکار")),
+    ("🎪 سیرک", ("آکروبات‌باز", "شعبده‌باز", "دلقک", "رام‌کننده", "تماشاگر", "مسئول بلیط", "نورپرداز", "مدیر برنامه")),
+    ("🏔 پیست اسکی", ("مربی اسکی", "اسکی‌باز", "مسئول تله‌کابین", "امدادگر", "فروشنده تجهیزات", "توریست", "عکاس", "کافه‌دار")),
+    ("🧪 آزمایشگاه مخفی", ("دانشمند ارشد", "دستیار پژوهش", "نگهبان امنیتی", "تکنسین راکتور", "بازرس", "مهندس ژنتیک", "مسئول داده", "پاکساز")),
+    ("🌋 زیردریایی", ("ناخدا", "اپراتور سونار", "مهندس موتور", "آشپز", "افسر سلاح", "تکنسین اتمی", "پزشک", "دیده بان")),
+    ("🛍 مرکز خرید", ("فروشنده بوتیک", "خریدار", "نگهبان", "مسئول کافه", "صندوقدار", "پیک", "مدیر مجتمع", "توریست")),
+    ("⛰ کمپ کوهستان", ("راهنمای کوه", "کوهنورد", "عکاس طبیعت", "جنگلبان", "پزشک امداد", "چوپان", "گردشگر", "آشپز کمپ")),
+    ("📻 ایستگاه رادیو", ("مجری", "صدابردار", "مهمان برنامه", "تدوینگر", "خبرنگار", "مدیر پخش", "منشی", "شنونده برنده")),
+)
+
+TRUTH_PROMPTS: tuple[str, ...] = (
+    "آخرین باری که یواشکی یک پیام رو سین زدی و جواب ندادی کی بود و چرا؟",
+    "عجیب‌ترین بهانه‌ای که تا حالا برای دیر رسیدن یا پیچوندن آوردی چی بوده؟",
+    "بزرگ‌ترین سوتی که جلو جمع دادی چی بود؟",
+    "اگه الان مجبور باشی آخرین اسکرین‌شات گالریت رو توضیح بدی، چیه؟",
+    "کدوم عادتت رو دوست داری بقیه نفهمن؟",
+    "تا حالا شده وسط چت اشتباهی برای یه نفر دیگه پیام بفرستی؟ چی نوشته بودی؟",
+    "توی این گروه با کی راحت‌تر می‌تونی تا صبح حرف بزنی؟",
+    "بدترین هدیه‌ای که گرفتی ولی مجبور شدی لبخند بزنی چی بوده؟",
+    "بزرگ‌ترین ترس خنده‌دارت چیه؟",
+    "اگه قرار بود یک روز جای یکی از اعضای این گروه باشی، کی رو انتخاب می‌کردی؟",
+    "تاحالا شده الکی وانمود کنی خوابیدی تا از چت فرار کنی؟",
+    "عجیب‌ترین غذایی که دوست داری ولی بقیه ازش بدشون میاد چیه؟",
+    "آخرین سرچ عجیب یا خنده‌دارت توی گوگل چی بوده؟",
+    "اگه ۱۰۰ میلیون تومان همین الان بهت بدن که فردا خرجش کنی، اول چی می‌خری؟",
+    "چه چیزی تو شخصیتت هست که اولش همه فکر می‌کنن برعکسشه؟",
+    "تا حالا شده از ترس سوسک یا حشره فرار کنی؟ تعریف کن!",
+    "به‌نظرت خنده‌دارترین عضو این گروه کیه؟",
+    "کدوم فیلم یا انیمیشن بوده که روش گریه کرده باشی؟",
+    "اگه مجبور بودی یکی از اپ‌های گوشیت رو برای یک سال پاک کنی (غیر از تلگرام)، کدوم رو پاک می‌کردی؟",
+    "بدترین خوابی که این اواخر دیدی و هنوز یادته چی بوده؟",
+    "چه استعدادی داری که اصلاً به قیافه‌ت نمیاد؟",
+    "تا حالا شده توی جمع به یک شوخی بی‌مزه فقط از روی رودربایستی بخندی؟",
+    "کدوم اخلاقِ خودت گاهی خودت رو هم کلافه می‌کنه؟",
+    "بهترین تعریفی که تا حالا ازت شده چی بوده؟",
+    "اگه فردا صبح بفهمی نامرئی شدی، اولین کاری که می‌کنی چیه؟",
+    "راستشو بگو، چند تا آلارم صبح‌ها می‌ذاری تا بیدار شی؟",
+)
+
+DARE_PROMPTS: tuple[str, ...] = (
+    "همین الان یک استیکر یا ایموجی تصادفی از ردیف اولت بفرست و هیچ توضیحی نده!",
+    "با حروف انگلیسیِ فارسی‌شده (فینگلیش) بنویس «من بهترین بازیکن این گروهم»!",
+    "برای ۲۰ ثانیه فقط با ایموجی توی گروه جواب پیام‌ها رو بده!",
+    "یک ویس ۳ ثانیه‌ای بفرست و مثل مجری اخبار بگو: «خبر فوری از خودم!»",
+    "اسم کسی که نفر قبلیِ نوبتت بود رو با ۳ تا ایموجی توصیف کن!",
+    "یک پیام انگیزشی خیلی جدی و کتابی همین الان برای گروه بنویس!",
+    "چشماتو ببند و تایپ کن: «امشب شام مهمون من!» و همونطور غلط‌غلوط بفرست!",
+    "یک جوک خیلی بی‌مزه تعریف کن؛ اگه کسی نخندید بازم با افتخار دفاع کن!",
+    "آخرین اموجی‌ای که زیاد استفاده کردی رو ۵ بار پشت هم بفرست!",
+    "مثل یک ربات بنویس که چرا باید تو این بازی برنده بشی!",
+    "تا نوبت بعدی‌ات هر جمله‌ای می‌نویسی آخرش کلمه‌ی «قربان!» اضافه کن!",
+    "یک شعر دو بیتی همین الان از خودت بساز راجع به چای یا قهوه!",
+    "بگو ۳ تا از بهترین ویژگی‌های نفر بعدیِ بازی چیه!",
+    "یک صدای حیوان رو فقط با حروف بنویس و بذار گروه حدس بزنن چیه!",
+    "در یک جمله خیلی دراماتیک از باتری گوشیت عذرخواهی کن!",
+    "تصور کن توی آسانسور گیر افتادی؛ یه پیام کمک خیلی باکلاس بفرست!",
+    "اسمت رو برعکس تایپ کن و بفرست!",
+    "از بین اعضای حاضر به یکی لقب خفن و بامزه بده!",
+    "فقط با ۳ کلمه کل روزت رو توصیف کن!",
+    "یه آرزوی عجیب ولی خوب برای همه اعضای گروه بنویس!",
+    "۵ ثانیه ادای گزارشگر فوتبال رو دربیار و بنویس «گلللل!»",
+    "یه قانون الکی و خنده‌دار برای ۵ دقیقه آینده چت وضع کن!",
+    "یک حقیقت جالب که بلدی رو همین الان برای همه بنویس!",
+    "به یکی از پیام‌های قدیمی این چت یه ری‌اکشن عجیب بزن!",
+    "با لحن خیلی رسمیِ اداری از گروه خداحافظی الکی کن و بعد بنویس «شوخی کردم»!",
+    "بگو اگه قرار بود اسمت یه نوع غذا باشه، چی بودی و چرا؟",
+)
+
+MINES_COUNTS: tuple[int, ...] = (3, 5, 8, 12)
+MINES_BETS: tuple[int, ...] = (25, 50, 100, 250, 500)
+
+
+def calc_mines_multiplier(mines_count: int, safe_opened: int) -> float:
+    """محاسبه ضریب منصفانه با سود حاشیه بانک (0.94) و سقف 25.0x."""
+    if safe_opened <= 0:
+        return 1.0
+    m = int(mines_count)
+    k = int(safe_opened)
+    if m < 1 or m >= 25 or k > (25 - m):
+        return 1.0
+    prob_inv = 1.0
+    for i in range(k):
+        prob_inv *= (25 - i) / (25 - m - i)
+    if not math.isfinite(prob_inv):
+        return 25.0
+    return min(25.0, max(1.05, round(0.94 * prob_inv, 2)))
+
+
+def calc_mines_payout(bet_amount: int, mines_count: int, safe_opened: int) -> int:
+    """محاسبه جایزه برداشت در مین‌روب؛ حداقل `bet + 1` روی هر خانه سالم، حداکثر `12,500`."""
+    bet = int(bet_amount)
+    if safe_opened <= 0:
+        return bet
+    mult = calc_mines_multiplier(mines_count, safe_opened)
+    return min(12_500, max(bet + 1, round(bet * mult)))
+
+
+# ═══════════════════════════════════════════════════
+# مدل‌های وضعیت بازی
+# ═══════════════════════════════════════════════════
+
+
+@dataclass
+class PlayerInfo:
+    tg_id: int
+    name: str
+
+
+@dataclass
+class BaseGameSession:
+    game_id: str
+    msg_key: str
+    game_type: str
+    host_db_id: int
+    host_tg_id: int
+    host_name: str
+    created_at: float
+    last_activity_at: float
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    settled: bool = False
+    finished: bool = False
+    cancelled: bool = False
+
+    def touch(self, now_mono: float | None = None) -> None:
+        self.last_activity_at = time.monotonic() if now_mono is None else float(now_mono)
+
+
+@dataclass
+class SpyfallGame(BaseGameSession):
+    players: list[PlayerInfo] = field(default_factory=list)
+    phase: str = "lobby"  # "lobby" | "playing" | "voting" | "finished"
+    location: str = ""
+    spy_tg_id: int | None = None
+    roles_by_tg_id: dict[int, str] = field(default_factory=dict)
+    votes: dict[int, int] = field(default_factory=dict)
+    accused_tg_id: int | None = None
+    spy_caught: bool | None = None
+
+    def player_ids(self) -> set[int]:
+        return {p.tg_id for p in self.players}
+
+    def add_player(self, tg_id: int, name: str) -> tuple[bool, str]:
+        if self.phase != "lobby":
+            return False, "این دست قبلاً شروع شده است."
+        if tg_id in self.player_ids():
+            return False, "شما قبلاً وارد لابی شده‌اید."
+        if len(self.players) >= 8:
+            return False, "ظرفیت لابی پر است (حداکثر ۸ نفر)."
+        self.players.append(PlayerInfo(tg_id=int(tg_id), name=name or "بازیکن"))
+        self.touch()
+        return True, "وارد لابی شدید!"
+
+    def start_game(self) -> tuple[bool, str]:
+        if self.phase != "lobby":
+            return False, "بازی قبلاً شروع شده است."
+        if len(self.players) < 3:
+            return False, "حداقل ۳ بازیکن برای شروع «جاسوس کیه؟» لازم است."
+        loc, role_pool = _RNG.choice(SPYFALL_LOCATIONS)
+        self.location = loc
+        chosen_spy = _RNG.choice(self.players)
+        self.spy_tg_id = chosen_spy.tg_id
+        roles = list(role_pool)
+        _RNG.shuffle(roles)
+        others = [p for p in self.players if p.tg_id != self.spy_tg_id]
+        self.roles_by_tg_id = {
+            p.tg_id: roles[idx % len(roles)] for idx, p in enumerate(others)
+        }
+        self.phase = "playing"
+        self.touch()
+        return True, "بازی شروع شد! هر کس دکمه‌ی «👁 مشاهده نقش من» را بزند."
+
+    def get_secret_role_alert(self, tg_id: int) -> tuple[bool, str]:
+        if tg_id not in self.player_ids():
+            return False, "شما در این دست حضور ندارید."
+        if self.phase == "lobby":
+            return False, "بازی هنوز شروع نشده است."
+        if tg_id == self.spy_tg_id:
+            txt = "🕵️ شما جاسوس هستید! مکان را لو ندهید و تلاش کنید مکان بقیه را حدس بزنید."
+        else:
+            role = self.roles_by_tg_id.get(tg_id, "شهروند")
+            txt = f"📍 مکان: {self.location}\n🎭 نقش شما: {role}"
+        return True, txt[:190]
+
+    def open_voting(self) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "فقط در حین بازی می‌توان رای‌گیری را باز کرد."
+        self.phase = "voting"
+        self.votes.clear()
+        self.touch()
+        return True, "رای‌گیری آغاز شد! به فرد مشکوک رای بدهید."
+
+    def cast_vote(self, voter_tg_id: int, suspect_idx: int) -> tuple[bool, str, bool]:
+        """خروجی: (ok, msg, voting_completed)."""
+        if self.phase != "voting":
+            return False, "الان زمان رای‌گیری نیست.", False
+        if voter_tg_id not in self.player_ids():
+            return False, "شما در این دست حضور ندارید.", False
+        if suspect_idx < 0 or suspect_idx >= len(self.players):
+            return False, "بازیکن نامعتبر است.", False
+        target = self.players[suspect_idx]
+        if target.tg_id == voter_tg_id:
+            return False, "نمی‌توانید به خودتان رای بدهید!", False
+        self.votes[int(voter_tg_id)] = int(target.tg_id)
+        self.touch()
+        if len(self.votes) >= len(self.players):
+            ok, msg = self.finalize_voting(by_host=False)
+            return ok, msg, True
+        return True, f"رای شما برای {target.name} ثبت شد.", False
+
+    def finalize_voting(self, *, by_host: bool = False) -> tuple[bool, str]:
+        if self.phase != "voting":
+            return False, "رای‌گیری فعال نیست."
+        if by_host and len(self.votes) < 3 and len(self.votes) < len(self.players):
+            return False, "برای بستن زودهنگام رای‌گیری حداقل ۳ رای لازم است."
+        counts: dict[int, int] = {}
+        for suspect_id in self.votes.values():
+            counts[suspect_id] = counts.get(suspect_id, 0) + 1
+        if not counts:
+            self.spy_caught = False
+            self.accused_tg_id = None
+        else:
+            max_v = max(counts.values())
+            top = [uid for uid, c in counts.items() if c == max_v]
+            if len(top) == 1:
+                self.accused_tg_id = top[0]
+                self.spy_caught = (self.accused_tg_id == self.spy_tg_id)
+            else:
+                self.accused_tg_id = None
+                self.spy_caught = False
+        self.phase = "finished"
+        self.finished = True
+        self.touch()
+        return True, "نتیجه رای‌گیری مشخص شد!"
+
+
+@dataclass
+class TodGame(BaseGameSession):
+    players: list[PlayerInfo] = field(default_factory=list)
+    phase: str = "lobby"  # "lobby" | "playing" | "finished"
+    turn_index: int = 0
+    turns_completed: int = 0
+    current_choice: str | None = None  # "truth" | "dare"
+    current_prompt: str = ""
+    awaiting_next: bool = False
+    truth_deck: list[str] = field(default_factory=list)
+    dare_deck: list[str] = field(default_factory=list)
+
+    def player_ids(self) -> set[int]:
+        return {p.tg_id for p in self.players}
+
+    def current_player(self) -> PlayerInfo | None:
+        if not self.players:
+            return None
+        return self.players[self.turn_index % len(self.players)]
+
+    def add_player(self, tg_id: int, name: str) -> tuple[bool, str]:
+        if self.phase != "lobby":
+            return False, "این دست قبلاً شروع شده است."
+        if tg_id in self.player_ids():
+            return False, "شما قبلاً وارد لابی شده‌اید."
+        if len(self.players) >= 10:
+            return False, "ظرفیت لابی پر است (حداکثر ۱۰ نفر)."
+        self.players.append(PlayerInfo(tg_id=int(tg_id), name=name or "بازیکن"))
+        self.touch()
+        return True, "وارد بازی شدید!"
+
+    def start_game(self) -> tuple[bool, str]:
+        if self.phase != "lobby":
+            return False, "بازی قبلاً شروع شده است."
+        if len(self.players) < 2:
+            return False, "حداقل ۲ بازیکن برای شروع لازم است."
+        self.truth_deck = list(TRUTH_PROMPTS)
+        self.dare_deck = list(DARE_PROMPTS)
+        _RNG.shuffle(self.truth_deck)
+        _RNG.shuffle(self.dare_deck)
+        self.phase = "playing"
+        self.turn_index = 0
+        self.turns_completed = 0
+        self.current_choice = None
+        self.current_prompt = ""
+        self.awaiting_next = False
+        self.touch()
+        return True, "بازی جرأت یا حقیقت شروع شد!"
+
+    def _draw_prompt(self, choice: str) -> str:
+        if choice == "truth":
+            if not self.truth_deck:
+                self.truth_deck = list(TRUTH_PROMPTS)
+                _RNG.shuffle(self.truth_deck)
+            return self.truth_deck.pop()
+        if not self.dare_deck:
+            self.dare_deck = list(DARE_PROMPTS)
+            _RNG.shuffle(self.dare_deck)
+        return self.dare_deck.pop()
+
+    def pick_choice(self, tg_id: int, choice: str) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "بازی فعال نیست."
+        cur = self.current_player()
+        if cur is None or int(tg_id) != cur.tg_id:
+            return False, f"الان نوبت {cur.name if cur else 'بازیکن دیگر'} است!"
+        if self.awaiting_next:
+            return False, "ابتدا «انجام شد / نفر بعد» را بزنید."
+        self.current_choice = choice
+        self.current_prompt = self._draw_prompt(choice)
+        self.awaiting_next = True
+        self.touch()
+        return True, "سوال/چالش آماده شد!"
+
+    def next_turn(self, tg_id: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "بازی فعال نیست."
+        if not self.awaiting_next:
+            return False, "ابتدا بازیکن نوبت باید «حقیقت» یا «جرأت» را انتخاب کند."
+        cur = self.current_player()
+        if cur is None or (int(tg_id) != cur.tg_id and int(tg_id) != self.host_tg_id):
+            return False, "فقط بازیکن نوبت یا میزبان می‌تواند به نفر بعد برود."
+        self.turns_completed += 1
+        self.turn_index = (self.turn_index + 1) % len(self.players)
+        self.current_choice = None
+        self.current_prompt = ""
+        self.awaiting_next = False
+        self.touch()
+        return True, "نوبت بعدی!"
+
+    def end_game(self, tg_id: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "بازی در جریان نیست."
+        if int(tg_id) != self.host_tg_id:
+            return False, "فقط میزبان می‌تواند بازی را به پایان برساند."
+        self.phase = "finished"
+        self.finished = True
+        self.touch()
+        return True, "بازی به پایان رسید!"
+
+
+@dataclass
+class Connect4Game(BaseGameSession):
+    opp_tg_id: int | None = None
+    opp_name: str = ""
+    phase: str = "lobby"  # "lobby" | "playing" | "finished"
+    board: list[list[int]] = field(default_factory=lambda: [[0] * 7 for _ in range(6)])
+    turn_slot: int = 1  # 1 = host (🔴), 2 = opp (🟡)
+    total_moves: int = 0
+    winner_slot: int | None = None
+    is_draw: bool = False
+
+    def join_opponent(self, tg_id: int, name: str) -> tuple[bool, str]:
+        if self.phase != "lobby":
+            return False, "این دوئل قبلاً پر شده یا تمام شده است."
+        if int(tg_id) == self.host_tg_id:
+            return False, "نمی‌توانید حریف خودتان شوید! منتظر بازیکن دوم بمانید."
+        self.opp_tg_id = int(tg_id)
+        self.opp_name = name or "حریف"
+        self.phase = "playing"
+        self.turn_slot = 1
+        self.touch()
+        return True, "بازی شروع شد! نوبت 🔴 است."
+
+    def _check_win(self, row: int, col: int, slot: int) -> bool:
+        dirs = ((0, 1), (1, 0), (1, 1), (1, -1))
+        for dr, dc in dirs:
+            count = 1
+            for step in (1, -1):
+                r, c = row + dr * step, col + dc * step
+                while 0 <= r < 6 and 0 <= c < 7 and self.board[r][c] == slot:
+                    count += 1
+                    r += dr * step
+                    c += dc * step
+            if count >= 4:
+                return True
+        return False
+
+    def drop_disc(self, tg_id: int, col: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "بازی در حال اجرا نیست."
+        expected_tg = self.host_tg_id if self.turn_slot == 1 else self.opp_tg_id
+        if int(tg_id) != expected_tg:
+            if int(tg_id) not in (self.host_tg_id, self.opp_tg_id):
+                return False, "شما بازیکن این دوئل نیستید."
+            return False, "الان نوبت حریف است!"
+        if col < 0 or col >= 7:
+            return False, "ستون نامعتبر است."
+
+        placed_row = -1
+        for r in range(5, -1, -1):
+            if self.board[r][col] == 0:
+                placed_row = r
+                break
+        if placed_row < 0:
+            return False, "این ستون پر است!"
+
+        slot = self.turn_slot
+        self.board[placed_row][col] = slot
+        self.total_moves += 1
+        self.touch()
+
+        if self._check_win(placed_row, col, slot):
+            self.winner_slot = slot
+            self.phase = "finished"
+            self.finished = True
+            return True, "برنده مشخص شد!"
+
+        if self.total_moves >= 42:
+            self.is_draw = True
+            self.phase = "finished"
+            self.finished = True
+            return True, "بازی مساوی شد!"
+
+        self.turn_slot = 2 if slot == 1 else 1
+        return True, "حرکت ثبت شد!"
+
+
+@dataclass
+class RpsGame(BaseGameSession):
+    opp_tg_id: int | None = None
+    opp_name: str = ""
+    phase: str = "lobby"  # "lobby" | "playing" | "finished"
+    round_num: int = 1
+    host_score: int = 0
+    opp_score: int = 0
+    round_picks: dict[int, str] = field(default_factory=dict)  # tg_id -> "r" | "p" | "s"
+    last_round_note: str = ""
+    winner_tg_id: int | None = None
+
+    def join_opponent(self, tg_id: int, name: str) -> tuple[bool, str]:
+        if self.phase != "lobby":
+            return False, "این دوئل قبلاً شروع یا تمام شده است."
+        if int(tg_id) == self.host_tg_id:
+            return False, "نمی‌توانید حریف خودتان شوید!"
+        self.opp_tg_id = int(tg_id)
+        self.opp_name = name or "حریف"
+        self.phase = "playing"
+        self.touch()
+        return True, "دوئل آغاز شد! هر دو بازیکن حرکتشان را انتخاب کنند."
+
+    def submit_pick(self, tg_id: int, move: str) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "دوئل فعال نیست."
+        if int(tg_id) not in (self.host_tg_id, self.opp_tg_id):
+            return False, "شما در این دوئل حضور ندارید."
+        if move not in ("r", "p", "s"):
+            return False, "انتخاب نامعتبر."
+        if int(tg_id) in self.round_picks:
+            return False, "انتخاب شما برای این دست قبلاً ثبت شده است؛ منتظر حریف بمانید."
+
+        self.round_picks[int(tg_id)] = move
+        self.touch()
+
+        if len(self.round_picks) < 2:
+            return True, "🔒 انتخاب شما ثبت شد؛ منتظر حرکت حریف..."
+
+        m_host = self.round_picks[self.host_tg_id]
+        m_opp = self.round_picks[int(self.opp_tg_id)]
+        icons = {"r": "🪨 سنگ", "p": "📄 کاغذ", "s": "✂️ قیچی"}
+        beats = {("r", "s"), ("s", "p"), ("p", "r")}
+
+        if m_host == m_opp:
+            self.last_round_note = f"دست {self.round_num}: مساوی ({icons[m_host]} در برابر {icons[m_opp]})"
+        elif (m_host, m_opp) in beats:
+            self.host_score += 1
+            self.last_round_note = f"دست {self.round_num}: برد {self.host_name} ({icons[m_host]} > {icons[m_opp]})"
+        else:
+            self.opp_score += 1
+            self.last_round_note = f"دست {self.round_num}: برد {self.opp_name} ({icons[m_opp]} > {icons[m_host]})"
+
+        self.round_picks.clear()
+        if self.host_score >= 2:
+            self.winner_tg_id = self.host_tg_id
+            self.phase = "finished"
+            self.finished = True
+            return True, self.last_round_note
+        if self.opp_score >= 2:
+            self.winner_tg_id = int(self.opp_tg_id)
+            self.phase = "finished"
+            self.finished = True
+            return True, self.last_round_note
+
+        self.round_num += 1
+        return True, self.last_round_note
+
+
+@dataclass
+class MinesGame(BaseGameSession):
+    bet_amount: int = 50
+    mines_count: int = 5
+    mine_positions: frozenset[int] = field(default_factory=frozenset)
+    opened_tiles: set[int] = field(default_factory=set)
+    hit_mine: int | None = None
+    cashed_out: bool = False
+    payout_amount: int = 0
+
+    @classmethod
+    def create_board(cls, *, game_id: str, msg_key: str, host_db_id: int, host_tg_id: int, host_name: str, bet_amount: int, mines_count: int, now_mono: float) -> "MinesGame":
+        mines = frozenset(_RNG.sample(range(25), int(mines_count)))
+        return cls(
+            game_id=game_id,
+            msg_key=msg_key,
+            game_type="mines",
+            host_db_id=host_db_id,
+            host_tg_id=host_tg_id,
+            host_name=host_name,
+            created_at=now_mono,
+            last_activity_at=now_mono,
+            bet_amount=int(bet_amount),
+            mines_count=int(mines_count),
+            mine_positions=mines,
+        )
+
+    @property
+    def safe_opened(self) -> int:
+        return len(self.opened_tiles)
+
+    @property
+    def current_multiplier(self) -> float:
+        return calc_mines_multiplier(self.mines_count, self.safe_opened)
+
+    @property
+    def current_payout(self) -> int:
+        return calc_mines_payout(self.bet_amount, self.mines_count, self.safe_opened)
+
+    def open_tile(self, tg_id: int, tile_idx: int) -> tuple[bool, str, str]:
+        """خروجی: (ok, event_kind ['safe'|'boom'|'auto_win'|'err'], alert_msg)."""
+        if int(tg_id) != self.host_tg_id:
+            return False, "err", "⛔ این بازی متعلق به کاربر دیگری است."
+        if self.finished:
+            return False, "err", "این دست به پایان رسیده است."
+        if tile_idx < 0 or tile_idx >= 25:
+            return False, "err", "خانه نامعتبر است."
+        if tile_idx in self.opened_tiles:
+            return False, "err", "این خانه قبلاً باز شده است."
+
+        self.touch()
+        if tile_idx in self.mine_positions:
+            self.hit_mine = tile_idx
+            self.finished = True
+            self.settled = True
+            self.payout_amount = 0
+            return True, "boom", "💥 بوم! به مین برخورد کردید!"
+
+        self.opened_tiles.add(tile_idx)
+        max_safe = 25 - self.mines_count
+        if len(self.opened_tiles) >= max_safe:
+            self.cashed_out = True
+            self.finished = True
+            self.payout_amount = self.current_payout
+            return True, "auto_win", f"🏆 همه‌ی خانه‌های امن باز شد! برداشت: {self.payout_amount:,} سکه"
+
+        return True, "safe", f"💎 امن! ضریب فعلی: {self.current_multiplier:.2f}x"
+
+    def prepare_cashout(self, tg_id: int) -> tuple[bool, int, str]:
+        if int(tg_id) != self.host_tg_id:
+            return False, 0, "⛔ این بازی متعلق به کاربر دیگری است."
+        if self.finished or self.settled:
+            return False, 0, "این دست قبلاً تسویه شده است."
+        if self.safe_opened < 1:
+            return False, 0, "ابتدا حداقل یک خانه امن باز کنید."
+        payout = self.current_payout
+        self.cashed_out = True
+        self.finished = True
+        self.settled = True
+        self.payout_amount = payout
+        self.touch()
+        return True, payout, f"💰 {payout:,} سکه برداشت شد!"
+
+    def prepare_cancel_refund(self, tg_id: int) -> tuple[bool, int, str]:
+        if int(tg_id) != self.host_tg_id:
+            return False, 0, "⛔ این بازی متعلق به کاربر دیگری است."
+        if self.finished or self.settled:
+            return False, 0, "این دست قبلاً بسته یا تسویه شده است."
+        if self.safe_opened > 0:
+            return False, 0, "بعد از باز کردن خانه فقط امکان برداشت وجود دارد."
+        self.cancelled = True
+        self.finished = True
+        self.settled = True
+        self.payout_amount = self.bet_amount
+        self.touch()
+        return True, self.bet_amount, f"↩️ بازی لغو شد و {self.bet_amount:,} سکه بازگشت."
+
+
+# ═══════════════════════════════════════════════════
+# رجیستری محدود و امن بازی‌ها با TTL و قفل ساخت
+# ═══════════════════════════════════════════════════
+
+_games_by_id: dict[str, BaseGameSession] = {}
+_game_id_by_msg_key: dict[str, str] = {}
+_cancelled_msg_keys: dict[str, float] = {}
+_creation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
+def get_creation_lock(msg_key: str) -> asyncio.Lock:
+    lock = _creation_locks.get(msg_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _creation_locks[msg_key] = lock
+    return lock
+
+
+def evict_expired_games(now_mono: float | None = None) -> int:
+    """پاک‌سازی بازی‌های منقضی/رهاشده و نگه‌داشتن سقف RAM روی ۵۰۰ بازی."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    removed = 0
+
+    stale_cancel = [mk for mk, exp in _cancelled_msg_keys.items() if now > exp]
+    for mk in stale_cancel:
+        _cancelled_msg_keys.pop(mk, None)
+
+    expired_ids = [
+        gid for gid, g in _games_by_id.items()
+        if (now - g.last_activity_at) > IDLE_EXPIRY_SECONDS
+    ]
+    for gid in expired_ids:
+        g = _games_by_id.pop(gid, None)
+        if g is not None:
+            _game_id_by_msg_key.pop(g.msg_key, None)
+            removed += 1
+
+    while len(_games_by_id) >= MAX_ACTIVE_GAMES:
+        oldest_gid = min(_games_by_id, key=lambda k: _games_by_id[k].last_activity_at)
+        g = _games_by_id.pop(oldest_gid, None)
+        if g is not None:
+            _game_id_by_msg_key.pop(g.msg_key, None)
+            removed += 1
+
+    return removed
+
+
+def register_game(game: BaseGameSession, now_mono: float | None = None) -> BaseGameSession:
+    evict_expired_games(now_mono)
+    _games_by_id[game.game_id] = game
+    _game_id_by_msg_key[game.msg_key] = game.game_id
+    return game
+
+
+def new_game_id() -> str:
+    gid = secrets.token_hex(4)
+    while gid in _games_by_id:
+        gid = secrets.token_hex(4)
+    return gid
+
+
+def get_game(game_id: str, now_mono: float | None = None) -> BaseGameSession | None:
+    evict_expired_games(now_mono)
+    return _games_by_id.get(game_id)
+
+
+def get_game_by_msg_key(msg_key: str, now_mono: float | None = None) -> BaseGameSession | None:
+    evict_expired_games(now_mono)
+    gid = _game_id_by_msg_key.get(msg_key)
+    return _games_by_id.get(gid) if gid else None
+
+
+def mark_msg_cancelled(msg_key: str, now_mono: float | None = None) -> None:
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    _cancelled_msg_keys[msg_key] = now + CANCELLED_TTL_SECONDS
+    gid = _game_id_by_msg_key.pop(msg_key, None)
+    if gid:
+        _games_by_id.pop(gid, None)
+
+
+def is_msg_cancelled(msg_key: str, now_mono: float | None = None) -> bool:
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    exp = _cancelled_msg_keys.get(msg_key)
+    if exp is None:
+        return False
+    if now > exp:
+        _cancelled_msg_keys.pop(msg_key, None)
+        return False
+    return True
+
+
+def clear_all_games() -> None:
+    """پاک‌سازی کامل رجیستری بازی‌ها (مناسب تست‌ها)."""
+    _games_by_id.clear()
+    _game_id_by_msg_key.clear()
+    _cancelled_msg_keys.clear()

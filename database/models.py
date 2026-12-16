@@ -636,3 +636,20 @@ class UserPurchasedFeature(Base):
     feature_key: Mapped[str] = mapped_column(String(32), nullable=False)
     points_spent: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     purchased_at: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class UserDailyGameStat(Base):
+    __tablename__ = "user_daily_game_stats"
+    __table_args__ = (
+        UniqueConstraint("user_id", "day_key", name="uq_user_daily_game_stat"),
+        Index("idx_udgs_user_day", "user_id", "day_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    points_earned: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    games_rewarded: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    host_bonuses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")

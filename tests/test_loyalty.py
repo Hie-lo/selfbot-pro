@@ -45,7 +45,7 @@ async def test_rules_and_prompt_costs():
     await _reset_fresh_db()
     rules = await loyalty.get_loyalty_rules()
     assert len(rules) == 10
-    assert rules["points_per_month"] == 10
+    assert rules["points_per_month"] == 150
     assert rules["daily_activity_points_cap"] == 10
     assert rules["daily_activity_tokens_cap"] == 2
 
@@ -165,12 +165,12 @@ async def test_subscription_loyalty_and_streak():
     uid = usr["id"]
 
     t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-    # Initial purchase: 1 month -> 10 points, streak=1, no bonus
+    # Initial purchase: 1 month -> 150 points, streak=1, no bonus
     r1 = await loyalty.award_subscription_loyalty(uid, 1, previous_expiry_ts=None, now_ts=t0)
-    assert r1["points_added"] == 10
+    assert r1["points_added"] == 150
     assert r1["bonus_applied"] == 0
     assert r1["streak"] == 1
-    assert r1["total_points"] == 10
+    assert r1["total_points"] == 150
 
     # Renewal within grace period (expiry was t0 + 30d; renewed at expiry + 2 days <= 3d grace) -> float + datetime mix
     prev_exp = (t0 + timedelta(days=30)).timestamp()
@@ -178,11 +178,11 @@ async def test_subscription_loyalty_and_streak():
     r2 = await loyalty.award_subscription_loyalty(
         uid, 2, previous_expiry_ts=prev_exp, now_ts=renew_on_time
     )
-    # 2*10 + 5 streak bonus = 25 -> total 35; already Tier 2 ('active') from initial paid sub
-    assert r2["points_added"] == 25
-    assert r2["bonus_applied"] == 5
+    # 2*150 + 75 streak bonus = 375 -> total 525; already Tier 2 ('active') from initial paid sub
+    assert r2["points_added"] == 375
+    assert r2["bonus_applied"] == 75
     assert r2["streak"] == 2
-    assert r2["total_points"] == 35
+    assert r2["total_points"] == 525
     assert r2["upgrade_result"] is None
     assert (await db.get_user_by_db_id(uid))["tier_slug"] == "active"
 
@@ -193,7 +193,7 @@ async def test_subscription_loyalty_and_streak():
         uid, 1, previous_expiry_ts=late_exp, now_ts=late_now
     )
     assert r3["bonus_applied"] == 0
-    assert r3["points_added"] == 10
+    assert r3["points_added"] == 150
     assert r3["streak"] == 1
     assert (await db.get_user_by_db_id(uid))["tier_slug"] == "active"
     print("  ✓ test_subscription_loyalty_and_streak")
@@ -209,18 +209,18 @@ async def test_upgrade_workflow_races_rewards_and_overrides():
     await db.set_user_feature_override(uid, "anti_edit", "deny")
     await db.set_global_feature_flag("timed_saver", False)
 
-    # First earn 120 pts -> request pending for 'active' (tier 2 = 100 pts)
-    await loyalty.adjust_user_loyalty_points(uid, 120)
+    # First earn 1300 pts -> request pending for 'active' (tier 2 = 1200 pts, leaves 100)
+    await loyalty.adjust_user_loyalty_points(uid, 1300)
     res1 = await loyalty.request_tier_upgrade(uid)
     req_active_id = res1["request"]["id"]
 
     # Calling request_tier_upgrade again while pending fails with ValueError; check_and_create returns None
     assert await loyalty.check_and_create_upgrade_request(uid) is None
 
-    # Approve 'active', adjust to 200 pts -> request 'loyal' (tier 3 = 180 pts) via check_and_create_upgrade_request
+    # Approve 'active', adjust +1800 -> 1900 pts -> request 'loyal' (tier 3 = 1800 pts) via check_and_create_upgrade_request
     await loyalty.approve_upgrade_request(req_active_id)
     assert (await db.get_user_by_db_id(uid))["tier_slug"] == "active"
-    await loyalty.adjust_user_loyalty_points(uid, 200)
+    await loyalty.adjust_user_loyalty_points(uid, 1800)
     res2 = await loyalty.check_and_create_upgrade_request(uid)
     req_loyal_id = res2["id"] if "id" in res2 else res2["request"]["id"]
     assert req_loyal_id != req_active_id
@@ -258,9 +258,9 @@ async def test_upgrade_workflow_races_rewards_and_overrides():
     assert prom4["tokens_awarded"] == 8
     assert (await db.get_user_by_db_id(uid))["ai_tokens"] == 16
 
-    # Stale approval after manual promotion: create pending req for 'pro' (450), manually set tier to 'pro' via DB,
+    # Stale approval after manual promotion: create pending req for 'pro' (3300), manually set tier to 'pro' via DB,
     # then attempt approve_upgrade_request -> persisted as 'superseded' and raises ValueError
-    await loyalty.adjust_user_loyalty_points(uid, 500)
+    await loyalty.adjust_user_loyalty_points(uid, 3500)
     pending_pro_res = await loyalty.request_tier_upgrade(uid)
     assert pending_pro_res["status"] == "pending"
     pro_req_id = pending_pro_res["request"]["id"]
@@ -276,7 +276,7 @@ async def test_upgrade_workflow_races_rewards_and_overrides():
         assert stale_row.status == "superseded"
 
     # Rejection + anti-spam check
-    await loyalty.adjust_user_loyalty_points(uid, 700)  # >= 650 (vip)
+    await loyalty.adjust_user_loyalty_points(uid, 4500)  # >= 4200 (vip)
     vip_req_res = await loyalty.request_tier_upgrade(uid)
     assert vip_req_res["status"] == "pending" and vip_req_res["request"]["to_tier"] == "vip"
     rej = await loyalty.reject_upgrade_request(vip_req_res["request"]["id"])
@@ -294,7 +294,7 @@ async def test_upgrade_workflow_races_rewards_and_overrides():
     # Auto-approve path (requires_admin_approval=False) cleanly unlocks without DB lock
     usr2 = await db.create_user(5005, "AutoUser", "autou")
     await db.update_tier_config("active", requires_admin_approval=False)
-    await loyalty.adjust_user_loyalty_points(usr2["id"], 120)
+    await loyalty.adjust_user_loyalty_points(usr2["id"], 1250)
     auto_res = await loyalty.request_tier_upgrade(usr2["id"])
     assert auto_res["status"] == "auto_approved"
     assert auto_res["to_tier"] == "active"
@@ -333,7 +333,7 @@ async def test_game_stats_and_profile_summary():
     assert p0["tier"]["slug"] == "starter"
     assert p0["tier_index"] == 1 and p0["total_tiers"] == 6
     assert p0["next_tier"]["slug"] == "active"
-    assert p0["points_needed_for_next"] == 100
+    assert p0["points_needed_for_next"] == 1200
     assert p0["progress_percent"] == 0
     assert p0["total_games_played"] == 0 and p0["games"] == []
 
@@ -348,21 +348,21 @@ async def test_game_stats_and_profile_summary():
         ("darts", 1, 1),
     ]
 
-    # Mid-tier cumulative progress: 50 points out of 100 needed for active -> 50%
-    await loyalty.adjust_user_loyalty_points(uid, 50)
+    # Mid-tier cumulative progress: 600 points out of 1200 needed for active -> 50%
+    await loyalty.adjust_user_loyalty_points(uid, 600)
     p1 = await loyalty.get_user_profile_summary(uid)
-    assert p1["points_needed_for_next"] == 50
+    assert p1["points_needed_for_next"] == 600
     assert p1["progress_percent"] == 50
     assert p1["total_games_played"] == 4
     assert p1["total_games_won"] == 3
 
-    # Manually promoted user whose points < current tier min (e.g. 'regular' with 50 pts, next='pro' 450) -> non-negative %
+    # Manually promoted user whose points < current tier min (e.g. 'regular' with 600 pts, next='pro' 3300) -> non-negative %
     await loyalty.set_user_tier_manual(uid, "regular")
     p2 = await loyalty.get_user_profile_summary(uid)
     assert p2["tier"]["slug"] == "regular"
     assert p2["next_tier"]["slug"] == "pro"
-    assert p2["points_needed_for_next"] == 400
-    assert p2["progress_percent"] == round(50 * 100 / 450)
+    assert p2["points_needed_for_next"] == 2700
+    assert p2["progress_percent"] == round(600 * 100 / 3300)
 
     # Corrupt tier_slug falls back safely to lowest tier ('starter') instead of crashing
     await db.update_user(5006, tier_slug="nonexistent_tier")

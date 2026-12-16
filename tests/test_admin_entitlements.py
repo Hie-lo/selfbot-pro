@@ -159,7 +159,7 @@ async def test_auth_callbacks_bytes_and_dispatcher():
     bad_ctx = _ctx(user_data={"ae_input": {"kind": "econ_rule", "target": "referral_points"}})
     assert await ae.handle_ae_text_input(_msg_upd(_FakeMessage("99", 7001)), bad_ctx) is False
     assert "ae_input" not in bad_ctx.user_data
-    assert (await loyalty.get_loyalty_rules())["referral_points"] == 15
+    assert (await loyalty.get_loyalty_rules())["referral_points"] == 300
 
     # Callback byte-length audit across ALL builders
     max_b = [0]
@@ -217,7 +217,7 @@ async def test_auth_callbacks_bytes_and_dispatcher():
     q_can = _FakeQuery("ae:cancel", 42)
     await ae.cb_admin_entitlements(_cb_upd(q_can), ctx_s)
     assert "ae_input" not in ctx_s.user_data
-    assert "قوانین امتیاز" in q_can.edits[-1]["text"]
+    assert "قوانین سکه" in q_can.edits[-1]["text"]
 
     ctx_b = _ctx(user_data={"ae_input": {"kind": "econ_rule", "target": "referral_points"}})
     await handlers_mod.ban_gate(_cb_upd(_FakeQuery("features", 42)), ctx_b)
@@ -273,14 +273,14 @@ async def test_global_tiers_and_economy_flows():
     td_txt, td_kb = await ae.build_tier_detail_view("active")
     assert "قیمت پلن" not in td_txt and "ویرایش قیمت" not in str(td_kb)
 
-    # 4) Monotonic min_points validation & update (active=100, loyal=180)
+    # 4) Monotonic min_points validation & update (active=1200, loyal=1800)
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:minp", 42, message_id=78, chat_id=42)), ctx)
-    m_bad_minp = _FakeMessage("180", 42)  # >= loyal (180)
+    m_bad_minp = _FakeMessage("1800", 42)  # >= loyal (1800)
     await ae.handle_ae_text_input(_msg_upd(m_bad_minp), ctx)
     assert "ae_input" in ctx.user_data and "خطا" in m_bad_minp.replies[-1]["text"]
 
-    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("120", 42)), ctx)
-    assert (await db.get_tier("active"))["min_points"] == 120
+    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("1250", 42)), ctx)
+    assert (await db.get_tier("active"))["min_points"] == 1250
 
     # Toggle approval & tier feature
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:appr", 42)), ctx)
@@ -371,12 +371,12 @@ async def test_upgrades_list_push_and_subscription_hook():
     await _reset_fresh_db()
     await db.create_user(42, "Admin", "adm")
 
-    # Create 6 users reaching loyal threshold (180 pts from active) -> 2 pages in ae:upg (per_page=5)
+    # Create 6 users reaching loyal threshold (1800 pts from active) -> 2 pages in ae:upg (per_page=5)
     users = []
     for i in range(6):
         u = await db.create_user(8000 + i, f"U{i}", f"u{i}")
         await loyalty.set_user_tier_manual(u["id"], "active")
-        await loyalty.adjust_user_loyalty_points(u["id"], 200)
+        await loyalty.adjust_user_loyalty_points(u["id"], 2000)
         await loyalty.request_tier_upgrade(u["id"])
         users.append(u)
 
@@ -430,16 +430,16 @@ async def test_upgrades_list_push_and_subscription_hook():
     q_app = _FakeQuery(f"adm_ok_{req_sub['id']}", 42)
     bot_sub = _FakeBot()
     await admin_mod.cb_admin_approve(_cb_upd(q_app), _ctx(bot=bot_sub))
-    # 3m (90d -> 3 months) = 30 pts + instant zero-cost Tier-2 jump to 'active'!
-    assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 30
+    # 3m (90d -> 3 months) = 450 pts + instant zero-cost Tier-2 jump to 'active'!
+    assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 450
     assert (await db.get_user_by_id(sub_u["id"]))["tier_slug"] == "active"
     assert any(m["chat_id"] == 8999 and "تبریک" in m["text"] for m in bot_sub.sent)
 
     # Manual grant (admsub_8999_1m) captures prev_expiry BEFORE _grant_subscription -> streak bonus!
     q_grant = _FakeQuery("admsub_8999_1m", 42)
     await admin_mod.cb_admin_grant(_cb_upd(q_grant), _ctx(bot=bot_sub))
-    # Within grace window -> streak=2 (+5 bonus) + 10 = 15 -> total 45
-    assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 45
+    # Within grace window -> streak=2 (+75 bonus) + 150 = 225 -> total 675
+    assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 675
 
     # /activate with 7 days (< 25) -> trial guard SKIPS loyalty accrual!
     trial_u = await db.create_user(8998, "TrialTest", "trial")
@@ -449,13 +449,13 @@ async def test_upgrades_list_push_and_subscription_hook():
     )
     assert (await db.get_user_by_id(trial_u["id"]))["loyalty_points"] == 0
 
-    # Fresh user /activate with 30 days (>= 25) awards 10 points (no prior expiry -> no streak bonus)
+    # Fresh user /activate with 30 days (>= 25) awards 150 points (no prior expiry -> no streak bonus)
     act30_u = await db.create_user(8997, "Act30Test", "act30")
     await handlers_mod.cmd_activate(
         _msg_upd(_FakeMessage("/activate 8997 30", 42)),
         _ctx(bot=bot_sub, args=["8997", "30"]),
     )
-    assert (await db.get_user_by_id(act30_u["id"]))["loyalty_points"] == 10
+    assert (await db.get_user_by_id(act30_u["id"]))["loyalty_points"] == 150
     print("  ✓ test_upgrades_list_push_and_subscription_hook")
 
 

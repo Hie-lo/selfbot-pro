@@ -394,7 +394,7 @@ async def run_all():
             assert q_tr.answers[-1] == ("⛔ این بخش در دسترس نیست.", True)
 
             # ── 5) Game-style «پروفایل من» (bot/user_profile.py) ──
-            await loyalty.adjust_user_loyalty_points(uid, 120)
+            await loyalty.adjust_user_loyalty_points(uid, 1250)
             await loyalty.adjust_user_tokens(uid, 15)
             await loyalty.record_game_result(uid, "dice", won=True)
             await loyalty.record_game_result(uid, "dart", won=False)

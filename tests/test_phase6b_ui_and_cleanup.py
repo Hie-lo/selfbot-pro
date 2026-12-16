@@ -173,7 +173,7 @@ async def test_admin_point_lock_and_price_ui():
     _validate_markup(kb_on, max_ae_bytes)
     cbs_on = {b.callback_data: b for row in kb_on.inline_keyboard for b in row}
     assert cbs_on["ae:pl:translate"].text == "🔒" and cbs_on["ae:pl:translate"].to_dict().get("style") == "danger"
-    assert "25" in cbs_on["ae:pc:translate"].text and cbs_on["ae:pc:translate"].to_dict().get("style") == "primary"
+    assert "250" in cbs_on["ae:pc:translate"].text and cbs_on["ae:pc:translate"].to_dict().get("style") == "primary"
 
     # Edit price via ae:pc:translate + text input (reject 0 / -3 / garbage, accept Persian digits ۶۰)
     bot = _FakeBot()
@@ -240,8 +240,8 @@ async def test_user_profile_upgrade_shop_and_referral():
     # Point-lock 1 Tier-1 feature ('translate', 40 pts) + 1 Tier-2 feature ('save_from_link', 30 pts)
     await db.set_global_feature_point_lock("translate", True, 40)
     await db.set_global_feature_point_lock("save_from_link", True, 30)
-    # Give user 150 pts (eligible for 'active' upgrade at 100 pts AND purchasable 'translate' at 40 pts)
-    await loyalty.adjust_user_loyalty_points(uid, 150)
+    # Give user 1350 pts (eligible for 'active' upgrade at 1200 pts AND purchasable 'translate' at 40 pts)
+    await loyalty.adjust_user_loyalty_points(uid, 1350)
 
     u_cur = await db.get_user_by_id(uid)
     _, kb1 = await user_profile.render_user_profile_for_user(
@@ -259,7 +259,7 @@ async def test_user_profile_upgrade_shop_and_referral():
     _validate_markup(shop_kb, max_up_bytes)
     assert "up:buy:translate" in str(shop_kb)
     assert "up:buy:save_from_link" not in str(shop_kb) and "emoji_id" not in str(shop_kb)
-    assert "150" in shop_txt
+    assert "1,350" in shop_txt
 
     # Stale/ineligible up:buy:save_from_link rejected safely without crashing
     q_stale_buy = _FakeQuery("up:buy:save_from_link", 777001)
@@ -273,31 +273,31 @@ async def test_user_profile_upgrade_shop_and_referral():
 
     q_buyc = _FakeQuery("up:buyc:translate", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_buyc), _Ctx())
-    assert "110" in q_buyc.edits[-1][0]
+    assert "1,310" in q_buyc.edits[-1][0]
     assert await entitlements.is_feature_allowed(uid, "translate") is True
-    assert (await db.get_user_by_id(uid))["loyalty_points"] == 110
+    assert (await db.get_user_by_id(uid))["loyalty_points"] == 1310
 
-    # Upgrade flow: requires_admin_approval=True -> pending, reserves 100 pts (110 -> 10),
+    # Upgrade flow: requires_admin_approval=True -> pending, reserves 1200 pts (1310 -> 110),
     # notifies admin even if admin DM fails!
     bot_fail_admin = _FakeBot(fail_tg_ids={42})
     q_upg = _FakeQuery("up:upg", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_upg), _Ctx(bot=bot_fail_admin))
-    assert "100" in q_upg.edits[-1][0] and "up:upgc" in str(q_upg.edits[-1][1])
+    assert "1,200" in q_upg.edits[-1][0] and "up:upgc" in str(q_upg.edits[-1][1])
 
     q_upgc = _FakeQuery("up:upgc", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_upgc), _Ctx(bot=bot_fail_admin))
-    assert "رزرو" in q_upgc.edits[-1][0] and "100" in q_upgc.edits[-1][0]
-    assert (await db.get_user_by_id(uid))["loyalty_points"] == 10
+    assert "رزرو" in q_upgc.edits[-1][0] and "1,200" in q_upgc.edits[-1][0]
+    assert (await db.get_user_by_id(uid))["loyalty_points"] == 110
 
     # Profile card now displays reserved points & hides up:upg
     prof_pend_txt, prof_pend_kb = await user_profile.render_user_profile_for_user(
         SimpleNamespace(id=777001, first_name="پروفایل <A>"), await db.get_user_by_id(uid)
     )
-    assert "100 امتیاز رزرو شده" in prof_pend_txt and "up:upg" not in str(prof_pend_kb)
+    assert "1,200 سکه رزرو شده" in prof_pend_txt and "up:upg" not in str(prof_pend_kb)
 
     # Admin DM succeeds on fresh user with requires_admin_approval=True
     usr2 = await db.create_user(777002, "Up2", "up2")
-    await loyalty.adjust_user_loyalty_points(usr2["id"], 120)
+    await loyalty.adjust_user_loyalty_points(usr2["id"], 1300)
     bot_ok = _FakeBot()
     await user_profile.cb_user_profile_actions(_cb_upd(_FakeQuery("up:upgc", 777002)), _Ctx(bot=bot_ok))
     assert any(m["chat_id"] == 42 and "درخواست ارتقای سطح جدید" in m["text"] for m in bot_ok.sent)
@@ -305,7 +305,7 @@ async def test_user_profile_upgrade_shop_and_referral():
     # Instant self-upgrade when requires_admin_approval=False -> celebration with newly unlocked features
     await db.update_tier_config("active", requires_admin_approval=False)
     usr3 = await db.create_user(777003, "AutoUp", "aup")
-    await loyalty.adjust_user_loyalty_points(usr3["id"], 130)
+    await loyalty.adjust_user_loyalty_points(usr3["id"], 1300)
     q_auto = _FakeQuery("up:upgc", 777003)
     await user_profile.cb_user_profile_actions(_cb_upd(q_auto), _Ctx(bot=bot_ok))
     auto_txt = q_auto.edits[-1][0]
@@ -319,7 +319,7 @@ async def test_user_profile_upgrade_shop_and_referral():
     _validate_markup(ref_kb, max_up_bytes)
     assert f"https://t.me/SelfBotProHelperBot?start=ref_{uid}" in ref_txt
     assert f"ref_{777001}" not in ref_txt
-    assert "25 امتیاز" in ref_txt
+    assert "25 سکه" in ref_txt
     share_btns = [b for row in ref_kb.inline_keyboard for b in row if b.url]
     assert len(share_btns) == 1 and "t.me/share/url" in share_btns[0].url
     assert share_btns[0].to_dict().get("style") == "success"

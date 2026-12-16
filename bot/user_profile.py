@@ -34,7 +34,11 @@ _GAME_LABELS_FA: dict[str, str] = {
     "slot": "🎰 اسلات",
     "slots": "🎰 اسلات",
     "guess": "🔢 حدس عدد",
-    "rps": "✊ سنگ‌کاغذقیچی",
+    "rps": "✂️ سنگ‌کاغذقیچی",
+    "spyfall": "🕵️ جاسوس کیه؟",
+    "tod": "🔥 جرأت یا حقیقت",
+    "c4": "🔴 چهار در یک ردیف",
+    "mines": "💣 مین‌روب شرطی",
     "trivia": "🧠 کوییز",
     "duel": "⚔️ دوئل",
 }
@@ -150,7 +154,7 @@ def format_user_profile_card(
         f"📅 وضعیت اشتراک: {sub_line}",
         "",
         f"🏅 سطح فعلی: {tier_badge} <b>{tier_title}</b> ({tier_index} از {total_tiers})",
-        f"⭐ امتیاز وفاداری: <b>{lp:,}</b>  |  ⚡ امتیاز فعالیت: <b>{act_total:,}</b>",
+        f"🪙 موجودی سکه: <b>{lp:,} سکه</b>  |  ⚡ سکه فعالیت: <b>{act_total:,}</b>",
     ]
 
     if next_tier:
@@ -160,7 +164,7 @@ def format_user_profile_card(
             f"📈 پیشرفت تا {nxt_badge} <b>{nxt_title}</b>: "
             f"<code>[{bar}]</code> <b>{progress_pct}%</b>"
         )
-        lines.append(f"🎯 امتیاز باقی‌مانده: <b>{points_needed:,}</b>")
+        lines.append(f"🎯 سکه باقی‌مانده: <b>{points_needed:,}</b>")
     else:
         lines.append(f"👑 پیشرفت: <code>[{bar}]</code> <b>100%</b> (بالاترین سطح)")
 
@@ -168,7 +172,7 @@ def format_user_profile_card(
         safe_pending = html.escape(str(pending_tier_title_fa))
         if pending_reserved > 0:
             lines.append(
-                f"⏳ در انتظار تایید ادمین برای ارتقا به «<b>{safe_pending}</b>» ({pending_reserved:,} امتیاز رزرو شده)"
+                f"⏳ در انتظار تایید ادمین برای ارتقا به «<b>{safe_pending}</b>» ({pending_reserved:,} سکه رزرو شده)"
             )
         else:
             lines.append(f"⏳ درخواست ارتقاء به سطح <b>{safe_pending}</b> در انتظار تایید ادمین است.")
@@ -221,7 +225,7 @@ def profile_kb(
     if can_request_upgrade and next_tier_title_fa:
         rows.append([
             styled_button(
-                f"⬆️ درخواست ارتقا به «{next_tier_title_fa}» ({int(next_tier_cost):,} امتیاز)",
+                f"⬆️ درخواست ارتقا به «{next_tier_title_fa}» (🪙 {int(next_tier_cost):,} سکه)",
                 callback_data="up:upg",
                 style="success",
             )
@@ -229,7 +233,7 @@ def profile_kb(
     if purchasable_count > 0:
         rows.append([
             styled_button(
-                f"🛒 فروشگاه امتیاز ({int(purchasable_count):,})",
+                f"🛒 فروشگاه سکه ({int(purchasable_count):,})",
                 callback_data="up:shop",
                 style="primary",
             )
@@ -287,9 +291,9 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
     items = await entitlements.list_purchasable_features(db_user_id)
     if not items:
         text = (
-            "🛒 <b>فروشگاه امتیاز</b>\n"
+            "🛒 <b>فروشگاه سکه</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"⭐ موجودی فعلی: <b>{lp:,} امتیاز</b>\n\n"
+            f"🪙 موجودی فعلی: <b>{lp:,} سکه</b>\n\n"
             "✅ در سطح فعلی شما قابلیت قفل‌داری برای خرید وجود ندارد."
         )
         kb = InlineKeyboardMarkup([
@@ -298,11 +302,11 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
         return text, kb
 
     lines = [
-        "🛒 <b>فروشگاه امتیاز</b>",
+        "🛒 <b>فروشگاه سکه</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"⭐ موجودی قابل خرج شما: <b>{lp:,} امتیاز</b>",
+        f"🪙 موجودی قابل خرج شما: <b>{lp:,} سکه</b>",
         "",
-        "با خرج امتیاز وفاداری، می‌توانید قابلیت‌های زیر را برای همیشه روی اکانت خود باز کنید:",
+        "با خرج سکه، می‌توانید قابلیت‌های زیر را برای همیشه روی اکانت خود باز کنید:",
     ]
     rows: list[list] = []
     for item in items:
@@ -312,7 +316,7 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
         affordable = lp >= cost and cost > 0
         rows.append([
             styled_button(
-                f"🔓 {title} — ⚡ {cost:,} امتیاز",
+                f"🔓 {title} — 🪙 {cost:,} سکه",
                 callback_data=f"up:buy:{fkey}",
                 style="primary" if affordable else None,
             )
@@ -387,15 +391,15 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         cost = int(summary.get("next_tier_upgrade_cost") or 0)
         lp = int(summary.get("loyalty_points") or 0)
         appr_note = (
-            "این سطح پس از ثبت، برای بررسی و تایید به ادمین ارسال می‌شود (امتیاز شما تا زمان بررسی رزرو می‌ماند)."
+            "این سطح پس از ثبت، برای بررسی و تایید به ادمین ارسال می‌شود (سکه شما تا زمان بررسی رزرو می‌ماند)."
             if bool(next_tier.get("requires_admin_approval", True))
             else "این سطح بلافاصله و به صورت خودکار فعال خواهد شد."
         )
         text = (
             "⬆️ <b>تایید ارتقای سطح وفاداری</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"آیا مایل به ارتقا به سطح «<b>{nxt_title}</b>» با هزینه <b>{cost:,} امتیاز</b> هستید؟\n\n"
-            f"⭐ موجودی فعلی شما: <b>{lp:,} امتیاز</b>\n"
+            f"آیا مایل به ارتقا به سطح «<b>{nxt_title}</b>» با هزینه <b>🪙 {cost:,} سکه</b> هستید؟\n\n"
+            f"🪙 موجودی فعلی شما: <b>{lp:,} سکه</b>\n"
             f"ℹ️ {appr_note}"
         )
         kb = InlineKeyboardMarkup([
@@ -427,7 +431,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
                     unlocked_lines.append(f"• {html.escape(meta.title_fa)}")
             lines = [
                 f"🎉 <b>تبریک! به سطح «{to_title}» ارتقا یافتید.</b>",
-                f"⭐ امتیاز باقی‌مانده: <b>{int(res.get('remaining_points') or 0):,}</b>",
+                f"🪙 سکه باقی‌مانده: <b>{int(res.get('remaining_points') or 0):,}</b>",
             ]
             if unlocked_lines:
                 lines.append("")
@@ -456,8 +460,8 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         text = (
             "✅ <b>درخواست ارتقای سطح ثبت شد!</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔒 مقدار <b>{reserved:,} امتیاز</b> تا زمان بررسی ادمین رزرو شد.\n"
-            f"⭐ موجودی قابل استفاده: <b>{rem:,} امتیاز</b>\n\n"
+            f"🔒 مقدار <b>🪙 {reserved:,} سکه</b> تا زمان بررسی ادمین رزرو شد.\n"
+            f"🪙 موجودی قابل استفاده: <b>{rem:,} سکه</b>\n\n"
             "پس از بررسی، نتیجه فوراً به شما اطلاع داده می‌شود."
         )
         kb = InlineKeyboardMarkup([
@@ -489,11 +493,11 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         lp = int(u_fresh.get("loyalty_points") or 0)
         cost = int(item.get("unlock_point_cost") or 0)
         text = (
-            "🛒 <b>تایید خرید قابلیت با امتیاز</b>\n"
+            "🛒 <b>تایید خرید قابلیت با سکه</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"🔓 قابلیت: <b>{html.escape(meta.title_fa)}</b>\n"
-            f"⚡ هزینه: <b>{cost:,} امتیاز</b>\n"
-            f"⭐ موجودی شما: <b>{lp:,} امتیاز</b>\n\n"
+            f"🪙 هزینه: <b>{cost:,} سکه</b>\n"
+            f"💳 موجودی شما: <b>{lp:,} سکه</b>\n\n"
             "پس از خرید، این قابلیت برای همیشه در سطح فعلی و بالاتر فعال می‌شود."
         )
         kb = InlineKeyboardMarkup([
@@ -529,7 +533,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
 
         text = (
             f"✅ قابلیت «<b>{html.escape(meta.title_fa)}</b>» با موفقیت باز شد!\n"
-            f"(امتیاز باقی‌مانده: <b>{rem:,}</b>)"
+            f"(سکه باقی‌مانده: <b>🪙 {rem:,}</b>)"
         )
         await query.answer(f"✅ {meta.title_fa} فعال شد!")
         await _safe_edit(query, text, InlineKeyboardMarkup(rows))
@@ -547,7 +551,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
             text = (
                 "🤝 <b>دعوت از دوستان</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                f"⭐ پاداش هر دعوت موفق (اولین اشتراک خریداری‌شده): <b>{ref_pts:,} امتیاز</b>\n"
+                f"🪙 پاداش هر دعوت موفق (اولین اشتراک خریداری‌شده): <b>{ref_pts:,} سکه</b>\n"
                 f"👥 دعوت‌های موفق شما تاکنون: <b>{ref_cnt:,}</b>\n\n"
                 "⚠️ در حال حاضر یوزرنیم ربات در دسترس نیست؛ لطفاً کمی بعد دوباره تلاش کنید."
             )
@@ -562,10 +566,10 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         share_msg = "با لینک زیر وارد ربات شو و پس از اتصال، ۷ روز تست رایگان بگیر!"
         share_url = f"https://t.me/share/url?url={quote(invite_link, safe='')}&text={quote(share_msg, safe='')}"
         text = (
-            "🤝 <b>دعوت دوستان و کسب امتیاز</b>\n"
+            "🤝 <b>دعوت دوستان و کسب سکه</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"🔗 لینک اختصاصی دعوت شما (برای کپی لمس کنید):\n<code>{html.escape(invite_link)}</code>\n\n"
-            f"• با عضویت هر دوست جدید از طریق این لینک و خرید اولین اشتراک، <b>{ref_pts:,} امتیاز وفاداری</b> قابل خرج دریافت می‌کنید.\n"
+            f"• با عضویت هر دوست جدید از طریق این لینک و خرید اولین اشتراک، <b>🪙 {ref_pts:,} سکه</b> قابل خرج دریافت می‌کنید.\n"
             f"👥 تعداد دعوت‌های موفق شما: <b>{ref_cnt:,}</b>"
         )
         kb = InlineKeyboardMarkup([

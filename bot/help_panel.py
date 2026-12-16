@@ -243,25 +243,18 @@ async def _allowed_inline(tg_id: int) -> bool:
         return False
 
 
-async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    iq = update.inline_query
-    if not iq:
-        return
-
-    if not await _allowed_inline(iq.from_user.id):
-        await iq.answer([], cache_time=60, is_personal=True)
-        return
-
-    owner = iq.from_user.id
-    allowed, is_adm, db_uid = await _resolve_help_access_with_uid(owner)
-
-    parts = (iq.query or "").split(maxsplit=1)
+async def build_inline_help_article(tg_id: int, query_text: str = "") -> InlineQueryResultArticle | None:
+    """ساخت آیتم راهنما برای منوی پاپ‌آپ inline (یا None برای کاربر غیرمجاز)."""
+    if not await _allowed_inline(tg_id):
+        return None
+    allowed, is_adm, db_uid = await _resolve_help_access_with_uid(tg_id)
+    parts = (query_text or "").split(maxsplit=1)
     key = "main"
-    if len(parts) > 1:
+    if len(parts) > 1 and (parts[0].lower() == "help"):
         key = H.resolve_section_for_user(parts[1], allowed, is_admin=is_adm) or "main"
 
     title = "📖 راهنمای SelfBot Pro" if key == "main" else f"📖 {H.section_title(key)}"
-    result = InlineQueryResultArticle(
+    return InlineQueryResultArticle(
         id=f"help-{key}",
         title=title,
         description="راهنمای کامل با دکمه‌های شیشه‌ای",
@@ -270,6 +263,17 @@ async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             link_preview_options=_NO_PREVIEW,
         ),
-        reply_markup=help_markup(key, owner, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
+        reply_markup=help_markup(key, tg_id, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
     )
+
+
+async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    iq = update.inline_query
+    if not iq:
+        return
+
+    result = await build_inline_help_article(iq.from_user.id, iq.query or "")
+    if result is None:
+        await iq.answer([], cache_time=60, is_personal=True)
+        return
     await iq.answer([result], cache_time=30, is_personal=True)

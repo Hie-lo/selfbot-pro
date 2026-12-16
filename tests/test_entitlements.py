@@ -49,7 +49,7 @@ async def _reset_fresh_db() -> None:
 
 
 def test_registry_integrity():
-    assert len(FEATURES) == 21
+    assert len(FEATURES) == 22
     command_corpus = "\n".join(c[0] for c in HELP_COMMANDS if c[1])
 
     for key, meta in FEATURES.items():
@@ -74,11 +74,11 @@ async def test_tiers_seeding_and_validation():
     tiers = await db.list_tiers()
     assert [(t["slug"], t["sort_order"], t["min_points"], t["token_reward"]) for t in tiers] == [
         ("starter", 1, 0, 0),
-        ("active", 2, 100, 3),
-        ("loyal", 3, 180, 5),
-        ("regular", 4, 300, 8),
-        ("pro", 5, 450, 12),
-        ("vip", 6, 650, 20),
+        ("active", 2, 1200, 3),
+        ("loyal", 3, 1800, 5),
+        ("regular", 4, 2500, 8),
+        ("pro", 5, 3300, 12),
+        ("vip", 6, 4200, 20),
     ]
 
     # AI features must start OFF on every single tier
@@ -113,8 +113,8 @@ async def test_tiers_seeding_and_validation():
 
     for kwargs in [
         {"min_points": 0},          # active cannot be <= starter (0)
-        {"min_points": 180},        # active cannot be >= loyal (180)
-        {"min_points": 195},        # active cannot be > loyal (180)
+        {"min_points": 1800},       # active cannot be >= loyal (1800)
+        {"min_points": 1950},       # active cannot be > loyal (1800)
         {"price_toman": -1000},     # negative price
         {"token_reward": -1},       # negative tokens
     ]:
@@ -128,12 +128,12 @@ async def test_tiers_seeding_and_validation():
     updated = await db.update_tier_config(
         "active",
         price_toman=120000,
-        min_points=110,
+        min_points=1250,
         token_reward=4,
         requires_admin_approval=False,
     )
     assert updated["price_toman"] == 120000
-    assert updated["min_points"] == 110
+    assert updated["min_points"] == 1250
     assert updated["token_reward"] == 4
     assert updated["requires_admin_approval"] is False
 

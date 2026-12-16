@@ -23,7 +23,7 @@ def main_menu_kb(
         storage_keys = {f[0] for f in STORAGE_FEATURES} | {"channel_monitor"}
 
         row1 = []
-        if allowed_features & (always_keys | toggle_keys):
+        if allowed_features & (always_keys | toggle_keys | {"inline_games"}):
             row1.append(styled_button("🧩 قابلیت‌ها", callback_data="features"))
         if allowed_features & storage_keys:
             row1.append(styled_button("📂 ذخیره‌سازی", callback_data="storage"))
@@ -183,6 +183,11 @@ def features_kb(
                 )
             ])
 
+    if "inline_games" in allowed_features:
+        buttons.append([
+            styled_button("🎮 بازی‌ها", callback_data="gm:hub", style="primary"),
+        ])
+
     buttons.append([
         styled_button("🔙 بازگشت", callback_data="back_main"),
     ])
@@ -217,6 +222,11 @@ def storage_menu_kb(*, allowed_features: AbstractSet[str] = frozenset()) -> Inli
                 callback_data="storage_monitor_menu",
             )
         ])
+    if "inline_games" in allowed_features:
+        buttons.append([
+            styled_button("🎮 بازی‌ها", callback_data="gm:hub", style="primary"),
+        ])
+
     buttons.append([
         styled_button("🔙 بازگشت", callback_data="back_main"),
     ])

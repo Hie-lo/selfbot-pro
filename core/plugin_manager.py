@@ -44,6 +44,7 @@ _PLUGIN_IMPORTS = {
     "AIPromptPlugin": ("plugins.ai_prompt", "AIPromptPlugin"),
     "EmojiIdPlugin": ("plugins.emoji_id", "EmojiIdPlugin"),
     "NameClockPlugin": ("plugins.name_clock", "NameClockPlugin"),
+    "InlineGamesPlugin": ("plugins.inline_games", "InlineGamesPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -62,6 +63,7 @@ ALWAYS_ON_PLUGINS = {
     "spam": SpamPlugin,
     "ai_prompt": AIPromptPlugin,
     "emoji_id": EmojiIdPlugin,
+    "inline_games": InlineGamesPlugin,
 }
 
 

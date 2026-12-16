@@ -36,11 +36,11 @@ _UNSIGNED_RE = re.compile(r"^\d+$")
 _SIGNED_RE = re.compile(r"^[+-]?\d+$")
 
 _RULE_LABELS: tuple[tuple[str, str], ...] = (
-    ("points_per_month", "📅 امتیاز هر ماه اشتراک"),
+    ("points_per_month", "📅 سکه هر ماه اشتراک"),
     ("streak_bonus_points", "🔥 پاداش تمدید به‌موقع"),
     ("streak_grace_days", "⏳ مهلت ارفاق تمدید (روز)"),
-    ("referral_points", "🤝 امتیاز معرفی کاربر"),
-    ("daily_activity_points_cap", "🛡 سقف روزانه امتیاز فعالیت"),
+    ("referral_points", "🤝 سکه معرفی کاربر"),
+    ("daily_activity_points_cap", "🛡 سقف روزانه سکه فعالیت"),
     ("daily_activity_tokens_cap", "🎟 سقف روزانه توکن فعالیت"),
     ("prompt_cost_text", "💬 هزینه پرامپت متن"),
     ("prompt_cost_image", "🖼 هزینه پرامپت عکس"),
@@ -171,7 +171,7 @@ async def notify_admins_upgrade_request(bot, req_info: dict) -> bool:
         f"👤 کاربر: <b>{disp}</b>{uname_part}\n"
         f"🆔 آیدی عددی: <code>{tg_id or uid}</code>\n"
         f"🏅 مسیر ارتقا: <b>{from_title}</b> ⬅️ <b>{to_title}</b>\n"
-        f"⚡ کل امتیاز: <b>{pts:,}</b> (فعالیت: <b>{act_pts:,}</b>)"
+        f"🪙 کل سکه: <b>{pts:,}</b> (فعالیت: <b>{act_pts:,}</b>)"
     )
     kb = InlineKeyboardMarkup([
         [
@@ -262,8 +262,8 @@ async def on_subscription_granted(
                 text=(
                     "🤝 <b>پاداش دعوت موفق!</b>\n\n"
                     "کاربری که با لینک شما عضو شده بود اولین اشتراک خود را فعال کرد و "
-                    f"<b>+{int(ref_res['points_awarded']):,}</b> امتیاز وفاداری دریافت کردید.\n"
-                    f"⭐ موجودی فعلی امتیاز شما: <b>{int(ref_res['new_points']):,}</b>"
+                    f"<b>+{int(ref_res['points_awarded']):,}</b> سکه دریافت کردید.\n"
+                    f"🪙 موجودی فعلی سکه شما: <b>{int(ref_res['new_points']):,}</b>"
                 ),
                 parse_mode="HTML",
             )
@@ -293,7 +293,7 @@ async def build_ae_home() -> tuple[str, InlineKeyboardMarkup]:
     kb = InlineKeyboardMarkup([
         [styled_button("🌐 کلید همگانی قابلیت‌ها", callback_data="ae:gf:0", style="primary")],
         [styled_button(f"🏅 مدیریت سطوح وفاداری ({len(tiers)} سطح)", callback_data="ae:tiers", style="primary")],
-        [styled_button("⚙️ قوانین امتیاز و تعرفه توکن", callback_data="ae:econ", style="primary")],
+        [styled_button("⚙️ قوانین سکه و تعرفه توکن", callback_data="ae:econ", style="primary")],
         [styled_button(
             f"📩 درخواست‌های ارتقای سطح ({pending_cnt})",
             callback_data="ae:upg:0",
@@ -312,12 +312,12 @@ async def build_global_flags_view(page: int = 0) -> tuple[str, InlineKeyboardMar
     off_count = sum(1 for f in features if not bool((flags.get(f.key) or {}).get("enabled", True)))
     locked_count = sum(1 for f in features if bool((flags.get(f.key) or {}).get("is_point_locked", False)))
     text = (
-        "🌐 <b>کلید همگانی و قفل امتیازی قابلیت‌ها</b>\n\n"
+        "🌐 <b>کلید همگانی و قفل سکه‌ای قابلیت‌ها</b>\n\n"
         "• دکمه‌ی اول: روشن/خاموش همگانی قابلیت (برای همه جز ادمین)\n"
-        "• دکمه‌ی 🔓/🔒: قفل امتیازی قابلیت برای خرید در «فروشگاه امتیاز»\n"
-        "• دکمه‌ی ⚡: ویرایش قیمت امتیازی (حداقل ۱ امتیاز)\n\n"
+        "• دکمه‌ی 🔓/🔒: قفل سکه‌ای قابلیت برای خرید در «فروشگاه سکه»\n"
+        "• دکمه‌ی 🪙: ویرایش قیمت سکه‌ای (حداقل ۱ سکه)\n\n"
         f"📊 خاموش همگانی: <b>{off_count}</b> از <b>{len(features)}</b>  |  "
-        f"🔒 قفل امتیازی: <b>{locked_count}</b>"
+        f"🔒 قفل سکه‌ای: <b>{locked_count}</b>"
     )
     rows: list[list] = []
     for feat in features:
@@ -353,7 +353,7 @@ async def build_tiers_list_view() -> tuple[str, InlineKeyboardMarkup]:
     for tier in tiers:
         title = html.escape(str(tier["title_fa"]))
         lines.append(
-            f"{tier['sort_order']}. <b>{title}</b> — حداقل <b>{tier['min_points']:,}</b> امتیاز · "
+            f"{tier['sort_order']}. <b>{title}</b> — حداقل <b>{tier['min_points']:,}</b> سکه · "
             f"🪙 {tier['token_reward']}"
         )
         rows.append([
@@ -380,16 +380,16 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
     text = (
         f"🏅 <b>سطح «{html.escape(str(tier['title_fa']))}»</b> (<code>{html.escape(slug)}</code>)\n\n"
         f"🔢 ترتیب: <b>{tier['sort_order']}</b>\n"
-        f"⚡ حداقل امتیاز: <b>{int(tier['min_points']):,}</b>\n"
-        f"🪙 جایزه‌ی ارتقا: <b>{int(tier['token_reward']):,} توکن</b>\n"
+        f"🪙 حداقل سکه: <b>{int(tier['min_points']):,}</b>\n"
+        f"🎟 جایزه‌ی ارتقا: <b>{int(tier['token_reward']):,} توکن</b>\n"
         f"🛡 تایید ادمین: <b>{appr_txt}</b>\n"
         f"🎛 قابلیت‌های فعال: <b>{enabled_cnt} از {len(controllable)}</b>"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("🎛 قابلیت‌های این سطح", callback_data=f"ae:tf:{slug}:0", style="primary")],
         [
-            styled_button("⚡ ویرایش حداقل امتیاز", callback_data=f"ae:te:{slug}:minp"),
-            styled_button("🪙 ویرایش جایزه توکن", callback_data=f"ae:te:{slug}:tok"),
+            styled_button("🪙 ویرایش حداقل سکه", callback_data=f"ae:te:{slug}:minp"),
+            styled_button("🎟 ویرایش جایزه توکن", callback_data=f"ae:te:{slug}:tok"),
         ],
         [
             styled_button(
@@ -441,7 +441,7 @@ async def build_tier_features_view(slug: str, page: int = 0) -> tuple[str, Inlin
 
 async def build_econ_view() -> tuple[str, InlineKeyboardMarkup]:
     rules = await loyalty.get_loyalty_rules()
-    lines = ["⚙️ <b>قوانین امتیاز وفاداری و تعرفه توکن</b>\n"]
+    lines = ["⚙️ <b>قوانین سکه وفاداری و تعرفه توکن</b>\n"]
     rows: list[list] = []
     for idx, (key, label) in enumerate(_RULE_LABELS):
         if idx == 6:
@@ -510,7 +510,7 @@ async def build_user_hub_view(uid: int) -> tuple[str, InlineKeyboardMarkup] | No
     text = (
         f"👑 <b>سطح و قابلیت‌های کاربر: {name}</b>{uname}\n\n"
         f"🏅 سطح فعلی: <b>{tier_title}</b> ({summary['tier_index']}/{summary['total_tiers']})\n"
-        f"⚡ امتیاز کل: <b>{summary['loyalty_points']:,}</b> (فعالیت: <b>{summary['activity_points_total']:,}</b>)\n"
+        f"🪙 سکه کل: <b>{summary['loyalty_points']:,}</b> (فعالیت: <b>{summary['activity_points_total']:,}</b>)\n"
         f"📅 ماه‌های وفاداری: <b>{summary['loyalty_months']}</b> · 🔥 استریک: <b>{summary['renewal_streak']}</b>\n"
         f"🪙 موجودی توکن پرامپت: <b>{summary['ai_tokens']:,}</b>\n"
         f"🎛 استثناهای دستی فعال: <b>{len(overrides)}</b>"
@@ -524,8 +524,8 @@ async def build_user_hub_view(uid: int) -> tuple[str, InlineKeyboardMarkup] | No
         [styled_button("🎛 قابلیت‌های اختصاصی (۳ حالته)", callback_data=f"ae:uf:{uid}:0", style="primary")],
         [styled_button("🏅 تغییر دستی سطح", callback_data=f"ae:ut:{uid}", style="primary")],
         [
-            styled_button("⚡ تغییر امتیاز (+/-)", callback_data=f"ae:up:{uid}"),
-            styled_button("🪙 تغییر توکن (+/-)", callback_data=f"ae:utk:{uid}"),
+            styled_button("🪙 تغییر سکه (+/-)", callback_data=f"ae:up:{uid}"),
+            styled_button("🎟 تغییر توکن (+/-)", callback_data=f"ae:utk:{uid}"),
         ],
         [styled_button("🔙 بازگشت به مشخصات کاربر", callback_data=f"admin_user_{uid}")],
     ])
@@ -726,7 +726,7 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         feat_key = parts[2]
         meta = get_feature(feat_key)
         if not meta or meta.is_core or feat_key in _ADMIN_ONLY_FEATURE_KEYS:
-            await query.answer("❌ این قابلیت قابل قفل امتیازی نیست", show_alert=True)
+            await query.answer("❌ این قابلیت قابل قفل سکه‌ای نیست", show_alert=True)
             return
         flags = await db.list_global_feature_flags_full()
         cur_locked = bool((flags.get(feat_key) or {}).get("is_point_locked", False))
@@ -739,9 +739,9 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
             return
         cost_val = int(updated.get("unlock_point_cost") or 0)
         msg_toast = (
-            f"🔒 قفل امتیازی فعال شد ({cost_val:,} امتیاز): {meta.title_fa}"
+            f"🔒 قفل سکه‌ای فعال شد (🪙 {cost_val:,} سکه): {meta.title_fa}"
             if updated.get("is_point_locked")
-            else f"🔓 قفل امتیازی برداشته شد: {meta.title_fa}"
+            else f"🔓 قفل سکه‌ای برداشته شد: {meta.title_fa}"
         )
         await query.answer(msg_toast)
         text, kb = await build_global_flags_view(0)
@@ -752,7 +752,7 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         feat_key = parts[2]
         meta = get_feature(feat_key)
         if not meta or meta.is_core or feat_key in _ADMIN_ONLY_FEATURE_KEYS:
-            await query.answer("❌ این قابلیت قابل قیمت‌گذاری امتیازی نیست", show_alert=True)
+            await query.answer("❌ این قابلیت قابل قیمت‌گذاری سکه‌ای نیست", show_alert=True)
             return
         flags = await db.list_global_feature_flags_full()
         cur_cost = int((flags.get(feat_key) or {}).get("unlock_point_cost") or 0)
@@ -764,8 +764,8 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
             target=feat_key,
             return_cb="ae:gf:0",
             prompt_text=(
-                f"⚡ قیمت امتیازی بازکردن قابلیت «<b>{html.escape(meta.title_fa)}</b>» را بفرستید:\n"
-                f"مقدار فعلی: <b>{cur_cost:,} امتیاز</b> (عدد صحیح بین ۱ تا ۱٬۰۰۰٬۰۰۰)"
+                f"🪙 قیمت سکه‌ای بازکردن قابلیت «<b>{html.escape(meta.title_fa)}</b>» را بفرستید:\n"
+                f"مقدار فعلی: <b>🪙 {cur_cost:,} سکه</b> (عدد صحیح بین ۱ تا ۱٬۰۰۰٬۰۰۰)"
             ),
         )
         return
@@ -834,12 +834,12 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
                 await _safe_edit(query, res[0], res[1])
             return
         if field == "minp" and int(tier["sort_order"]) == 1:
-            await query.answer("🔒 حداقل امتیاز سطح پایه همیشه ۰ است.", show_alert=True)
+            await query.answer("🔒 حداقل سکه سطح پایه همیشه ۰ است.", show_alert=True)
             return
         field_prompts = {
             "minp": (
                 "tier_minp",
-                f"⚡ حداقل امتیاز جدید برای سطح «<b>{html.escape(str(tier['title_fa']))}</b>» را بفرستید:\n"
+                f"🪙 حداقل سکه جدید برای سطح «<b>{html.escape(str(tier['title_fa']))}</b>» را بفرستید:\n"
                 f"مقدار فعلی: <b>{int(tier['min_points']):,}</b>",
             ),
             "tok": (
@@ -1126,7 +1126,7 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
                 target=uid,
                 return_cb=f"ae:u:{uid}",
                 prompt_text=(
-                    f"⚡ تغییر دستی امتیاز کاربر (موجودی فعلی: <b>{int(user.get('loyalty_points') or 0):,}</b>)\n\n"
+                    f"🪙 تغییر دستی سکه کاربر (موجودی فعلی: <b>{int(user.get('loyalty_points') or 0):,}</b>)\n\n"
                     "مقدار تغییر را بفرستید:\n"
                     "• عدد بدون علامت یا <code>+</code> برای افزایش (مثلاً <code>+20</code> یا <code>20</code>)\n"
                     "• عدد با <code>-</code> برای کاهش (مثلاً <code>-10</code>)"

@@ -61,6 +61,7 @@ from database.models import (
     SubscriptionRequest,
     SystemSetting,
     User,
+    UserDailyGameStat,
     UserDirectory,
     UserFeatureOverride,
     UserGameStat,
@@ -133,10 +134,10 @@ _LUR_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
 )
 
 DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
-    "points_per_month": "10",
-    "streak_bonus_points": "5",
+    "points_per_month": "150",
+    "streak_bonus_points": "75",
     "streak_grace_days": "3",
-    "referral_points": "15",
+    "referral_points": "300",
     "daily_activity_points_cap": "10",
     "daily_activity_tokens_cap": "2",
     "prompt_cost_text": "1",
@@ -147,11 +148,11 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
 
 DEFAULT_LOYALTY_TIERS: tuple[tuple[str, str, int, int, int], ...] = (
     ("starter", "ساده", 1, 0, 0),
-    ("active", "فعال", 2, 100, 3),
-    ("loyal", "وفادار", 3, 180, 5),
-    ("regular", "مشتری ثابت", 4, 300, 8),
-    ("pro", "حرفه‌ای", 5, 450, 12),
-    ("vip", "ویژه", 6, 650, 20),
+    ("active", "فعال", 2, 1200, 3),
+    ("loyal", "وفادار", 3, 1800, 5),
+    ("regular", "مشتری ثابت", 4, 2500, 8),
+    ("pro", "حرفه‌ای", 5, 3300, 12),
+    ("vip", "ویژه", 6, 4200, 20),
 )
 
 
@@ -396,6 +397,78 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v7_name_clock", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۷) مهاجرت یک‌باره‌ی Phase 9 (بازی‌های inline در همه‌ی سطوح + بازتنظیم اقتصاد سکه)
+        migrated_v9 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v9_games_and_economy"
+            )
+        )
+        if migrated_v9 != "1":
+            await s.execute(
+                sqlite_insert(GlobalFeatureFlag)
+                .values(feature_key="inline_games", enabled=True)
+                .on_conflict_do_nothing(index_elements=["feature_key"])
+            )
+
+            tiers_v9 = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            rebalance_by_order = {so: mp for _, _, so, mp, _ in DEFAULT_LOYALTY_TIERS}
+            should_scale_tiers = len(tiers_v9) >= 2 and int(tiers_v9[1].min_points) <= 200
+
+            for idx, tr in enumerate(tiers_v9):
+                feats = _parse_tier_features(tr.features_json)
+                if int(tr.sort_order) >= 1 and not feats.get("inline_games"):
+                    feats["inline_games"] = True
+                    tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+
+                if should_scale_tiers:
+                    so = int(tr.sort_order)
+                    if so == 1:
+                        tr.min_points = 0
+                    else:
+                        target_mp = rebalance_by_order.get(so, int(tiers_v9[idx - 1].min_points) + 900)
+                        prev_mp = int(tiers_v9[idx - 1].min_points) if idx > 0 else 0
+                        tr.min_points = max(target_mp, prev_mp + 1)
+
+            # مهاجرت نرخ‌های قدیمی سیستم وفاداری به مقیاس سکه
+            rules_rows = list(
+                (await s.execute(
+                    select(SystemSetting).where(
+                        SystemSetting.key.in_([
+                            "points_per_month",
+                            "streak_bonus_points",
+                            "referral_points",
+                            "daily_message_points",
+                            "command_usage_points",
+                        ])
+                    )
+                )).scalars().all()
+            )
+            for row_s in rules_rows:
+                try:
+                    cur_v = int(row_s.value)
+                except (TypeError, ValueError):
+                    continue
+                if row_s.key == "points_per_month" and cur_v == 10:
+                    row_s.value = "150"
+                elif row_s.key == "streak_bonus_points" and cur_v == 5:
+                    row_s.value = "75"
+                elif row_s.key == "referral_points" and cur_v <= 50:
+                    row_s.value = "300"
+                elif row_s.key == "daily_message_points" and cur_v <= 2:
+                    row_s.value = "10"
+                elif row_s.key == "command_usage_points" and cur_v <= 2:
+                    row_s.value = "5"
+
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v9_games_and_economy", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -2646,7 +2719,7 @@ async def set_global_feature_point_lock(
         if unlock_point_cost is not None:
             new_cost = int(unlock_point_cost)
         elif locked and existing_cost <= 0:
-            new_cost = 25
+            new_cost = 250
         else:
             new_cost = existing_cost
 

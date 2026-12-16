@@ -91,6 +91,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("translate",),
         help_commands=(".ترجمه", ".tr"),
     ),
+    "inline_games": FeatureMeta(
+        key="inline_games",
+        title_fa="بازی‌های گروهی و شرطی",
+        category="fun",
+        is_core=False,
+        min_default_tier_order=1,
+        plugin_names=("inline_games",),
+        help_commands=(".بازی", ".جاسوس", ".جرات", ".حقیقت", ".دوز", ".سنگ", ".دوئل", ".مین"),
+    ),
 
     # ── سطح ۲: فعال (active) ──
     "save_from_link": FeatureMeta(

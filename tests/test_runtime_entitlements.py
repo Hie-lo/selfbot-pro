@@ -152,14 +152,14 @@ def test_all_19_features_guarded_in_plugins():
             plugin_key_to_file[m.group(1)] = (fpath, src)
 
     controllable = list_controllable_features()
-    assert len(controllable) == 19
+    assert len(controllable) == 20
     for feat in controllable:
         assert feat.key in plugin_key_to_file, f"No plugin file found for {feat.key}"
         fpath, src = plugin_key_to_file[feat.key]
         assert f'_is_entitled("{feat.key}")' in src or f"'{feat.key}'" in src and "is_feature_allowed" in src, (
             f"Missing entitlement guard for {feat.key} in {fpath}"
         )
-    print("  ✓ test_all_19_features_guarded_in_plugins (all 19 controllable keys verified)")
+    print("  ✓ test_all_19_features_guarded_in_plugins (all 20 controllable keys verified)")
 
 
 async def test_silent_fail_closed_and_instant_activation():

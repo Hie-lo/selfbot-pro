@@ -108,6 +108,12 @@ from core.security import (
     hash_phone,
 )
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
+from bot.inline_games import (
+    INLINE_GAME_FILTER_PATTERN,
+    cb_inline_games,
+    inline_game_query,
+    inline_popup_launcher,
+)
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import cb_user_profile, cb_user_profile_actions
@@ -1933,6 +1939,7 @@ def register_handlers(app: Application):
     # سایر
     app.add_handler(CallbackQueryHandler(cb_onboarding, pattern=r"^ob:"))
     app.add_handler(CallbackQueryHandler(cb_name_clock, pattern=r"^nc:"))
+    app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
@@ -1950,6 +1957,10 @@ def register_handlers(app: Application):
     # ترجمه هوشمند inline (پشتوانه‌ی `.ترجمه` و `.tr`)
     app.add_handler(CallbackQueryHandler(cb_translate_pick, pattern=r"^tr:"))
     app.add_handler(InlineQueryHandler(inline_translate, pattern=r"^tr(?:\s|$)"))
+
+    # بازی‌های inline + پاپ‌آپ پیش‌فرض `@bot_username` بالای چت
+    app.add_handler(InlineQueryHandler(inline_game_query, pattern=INLINE_GAME_FILTER_PATTERN))
+    app.add_handler(InlineQueryHandler(inline_popup_launcher))
 
     # ── 3. خرید اشتراک ──
     app.add_handler(CallbackQueryHandler(cb_buy_plan, pattern=r"^buyplan_"))

@@ -235,11 +235,11 @@ async def run_all():
         assert "ساده" in txt2_c  # safe fallback to tiers[0]
         await db.update_user(2001, tier_slug="starter")
 
-        for k in ("dice", "heart_animation", "typing_animation", "translate"):
+        for k in ("dice", "heart_animation", "typing_animation", "translate", "inline_games"):
             await db.set_user_feature_override(uid, k, "deny")
         txt2_empty, _ = await ob.render_onboarding_step(SimpleNamespace(id=2001, first_name="A"), await db.get_user_by_id(uid), 2)
         assert "پروفایل من" in txt2_empty and ".راهنما" in txt2_empty
-        for k in ("dice", "heart_animation", "typing_animation", "translate"):
+        for k in ("dice", "heart_animation", "typing_animation", "translate", "inline_games"):
             await db.set_user_feature_override(uid, k, "inherit")
 
         # 3) ob:done marks seen & transitions to main menu; next /start goes directly to main menu
@@ -377,13 +377,13 @@ async def run_all():
         assert p1_str in q_sub.edits[-1][0] and p1_str in str(q_sub.edits[-1][1])
         assert "149,000" not in q_sub.edits[-1][0]
 
-        # Month 1 grant (30d -> +10 pts AND instant Tier-2 jump to 'active'!)
+        # Month 1 grant (30d -> +150 pts AND instant Tier-2 jump to 'active'!)
         bot_adm = _FakeBot()
         exp1 = calc_plan_expiry(30, None)
         await db.update_user(e2e_tg, plan="premium", plan_expires_at=exp1)
         await ae.on_subscription_granted(bot_adm, e2e_id, 30, None, previous_plan="free")
         u_after_sub1 = await db.get_user_by_id(e2e_id)
-        assert u_after_sub1["loyalty_points"] == 10
+        assert u_after_sub1["loyalty_points"] == 150
         assert u_after_sub1["tier_slug"] == "active"
         assert u_after_sub1["ai_tokens"] == 3  # active tier token_reward == 3
         assert len(await loyalty.list_pending_upgrade_requests()) == 0
@@ -396,8 +396,8 @@ async def run_all():
         assert "hlp:save:" in str(help_panel.help_markup("main", e2e_tg, allowed_features=active_eff))
         assert "storage" in str(keyboards_mod.main_menu_kb(True, False, allowed_features=active_eff))
 
-        # Earn points toward Tier 3 (loyal=180), request upgrade & admin approves -> DM sent + 5 tokens granted
-        await loyalty.adjust_user_loyalty_points(e2e_id, 180)
+        # Earn points toward Tier 3 (loyal=1800), request upgrade & admin approves -> DM sent + 5 tokens granted
+        await loyalty.adjust_user_loyalty_points(e2e_id, 1800)
         req_res = await loyalty.request_tier_upgrade(e2e_id)
         req_id = req_res["request"]["id"]
         q_app = _FakeQuery(f"ae:upga:{req_id}:n", 42)
@@ -445,12 +445,12 @@ async def run_all():
                     for alias in node.names:
                         assert alias.name not in ("entitlements", "loyalty")
 
-        # 2) All 19 controllable features in core/feature_registry.py are guarded in plugins/
+        # 2) All 20 controllable features in core/feature_registry.py are guarded in plugins/
         plugins_blob = "\n".join(
             p.read_text(encoding="utf-8") for p in (ROOT / "plugins").glob("*.py")
         )
         ctrl = list_controllable_features()
-        assert len(ctrl) == 19
+        assert len(ctrl) == 20
         for feat in ctrl:
             assert (
                 f'_is_entitled("{feat.key}")' in plugins_blob

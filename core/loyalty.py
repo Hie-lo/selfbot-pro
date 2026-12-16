@@ -27,6 +27,7 @@ from database.models import (
     LoyaltyTier,
     LoyaltyUpgradeRequest,
     User,
+    UserDailyGameStat,
     UserGameStat,
     UserPurchasedFeature,
     row_to_dict,
@@ -54,7 +55,23 @@ _MEDIA_COST_KEYS: dict[str, str] = {
     "video": "prompt_cost_video",
 }
 
+GAME_REWARD_COMPETITIVE_WIN = 35
+GAME_REWARD_HOST_COMPLETION = 20
+GAME_REWARD_TOD_HOST = 30
+GAME_REWARD_TOD_PLAYER = 20
+GAME_REWARD_C4_DRAW = 10
+
+DAILY_GAME_CAP_PAID = 200
+DAILY_GAME_CAP_TRIAL = 60
+MAX_DAILY_HOST_BONUSES = 3
+MAX_PAIRWISE_DAILY_REWARDS = 2
+
+MINES_ALLOWED_BETS: frozenset[int] = frozenset({25, 50, 100, 250, 500})
+MINES_MAX_PAYOUT = 12_500
+
 _USER_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+_PAIRWISE_GAME_REWARDS: dict[tuple[int, str, str], int] = {}
+_PAIRWISE_MAX_KEYS = 4096
 
 
 def _get_user_lock(user_id: int) -> asyncio.Lock:
@@ -765,7 +782,7 @@ async def request_tier_upgrade(
                         .returning(User.loyalty_points)
                     )
                     if res_ded.scalar_one_or_none() is None:
-                        raise ValueError("امتیاز کافی برای ارتقای سطح ندارید.")
+                        raise ValueError("سکه کافی برای ارتقای سطح ندارید.")
                     await s.refresh(u_tx)
 
                 tokens_awarded = await _apply_tier_transition_in_tx(
@@ -813,7 +830,7 @@ async def request_tier_upgrade(
                 )
                 rem = res_ded.scalar_one_or_none()
                 if rem is None:
-                    raise ValueError("امتیاز کافی برای ارتقای سطح ندارید.")
+                    raise ValueError("سکه کافی برای ارتقای سطح ندارید.")
                 remaining_points = int(rem)
             else:
                 remaining_points = pre_pts
@@ -892,7 +909,7 @@ async def purchase_locked_feature(
 
             cost = int(flag.unlock_point_cost or 0)
             if cost <= 0:
-                raise ValueError("قیمت امتیازی این قابلیت هنوز تنظیم نشده است.")
+                raise ValueError("قیمت سکه‌ای این قابلیت هنوز تنظیم نشده است.")
 
             res_ded = await s.execute(
                 update(User)
@@ -902,7 +919,7 @@ async def purchase_locked_feature(
             )
             rem = res_ded.scalar_one_or_none()
             if rem is None:
-                raise ValueError("امتیاز کافی برای خرید این قابلیت ندارید.")
+                raise ValueError("سکه کافی برای خرید این قابلیت ندارید.")
 
             s.add(
                 UserPurchasedFeature(
@@ -1383,3 +1400,263 @@ async def get_user_profile_summary(user_id: int) -> dict:
         "total_games_won": sum(g["wins_count"] for g in games),
         "games": games,
     }
+
+
+# ═══════ 6. Phase 9 Daily-Capped Game Coins & Mines Betting ═══════
+
+
+def _prune_pairwise_tracker(today: str) -> None:
+    if len(_PAIRWISE_GAME_REWARDS) <= _PAIRWISE_MAX_KEYS:
+        return
+    stale = [k for k in _PAIRWISE_GAME_REWARDS if k[2] != today]
+    for k in stale:
+        _PAIRWISE_GAME_REWARDS.pop(k, None)
+    while len(_PAIRWISE_GAME_REWARDS) > _PAIRWISE_MAX_KEYS:
+        _PAIRWISE_GAME_REWARDS.pop(next(iter(_PAIRWISE_GAME_REWARDS)))
+
+
+async def grant_game_reward(
+    telegram_user_id: int,
+    base_points: int,
+    *,
+    game_type: str,
+    won: bool | None,
+    is_host: bool,
+    host_bonus_portion: int | None = None,
+    opponent_key: str | None = None,
+    now_ts: float | int | datetime | None = None,
+) -> dict:
+    """
+    اعطای پاداش سکه‌ای بازی با سقف روزانه ماندگار (DB)، سقف میزبانی و ضد-فارم حریف/اتاق.
+    مهمان‌های ثبت‌نشده بدون خطا وضعیت `unregistered_or_banned` و `awarded=0` می‌گیرند.
+    """
+    user_dict = await db.get_user(int(telegram_user_id))
+    if user_dict is None or bool(user_dict.get("is_banned")):
+        return {"awarded": 0, "reason": "unregistered_or_banned"}
+
+    db_uid = int(user_dict["id"])
+    gkey = (game_type or "").strip()
+    if (
+        not gkey
+        or len(gkey) > 32
+        or not gkey.isascii()
+        or not all(c.isalnum() or c in "_-" for c in gkey)
+    ):
+        raise ValueError(f"Invalid game_type: {game_type!r}")
+
+    req_pts = max(0, int(base_points))
+    ts_f = _to_utc_ts(now_ts)
+    today = _utc_day_str(ts_f)
+    opp_norm = str(opponent_key).strip() if opponent_key else None
+
+    async with _get_user_lock(db_uid):
+        async with _tx() as s:
+            u_row = await s.get(User, db_uid)
+            if u_row is None or bool(u_row.is_banned):
+                return {"awarded": 0, "reason": "unregistered_or_banned"}
+
+            if won is not None:
+                win_inc = 1 if won else 0
+                await s.execute(
+                    sqlite_insert(UserGameStat)
+                    .values(
+                        user_id=db_uid,
+                        game_key=gkey,
+                        plays_count=1,
+                        wins_count=win_inc,
+                        last_played_at=ts_f,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["user_id", "game_key"],
+                        set_={
+                            "plays_count": UserGameStat.plays_count + 1,
+                            "wins_count": UserGameStat.wins_count + win_inc,
+                            "last_played_at": ts_f,
+                        },
+                    )
+                )
+
+            daily_row = await s.scalar(
+                select(UserDailyGameStat).where(
+                    UserDailyGameStat.user_id == db_uid,
+                    UserDailyGameStat.day_key == today,
+                )
+            )
+            cur_earned = int(daily_row.points_earned or 0) if daily_row is not None else 0
+            cur_host_cnt = int(daily_row.host_bonuses_count or 0) if daily_row is not None else 0
+            daily_cap = (
+                DAILY_GAME_CAP_TRIAL
+                if (u_row.plan == "trial" or u_row.tier_slug == "starter")
+                else DAILY_GAME_CAP_PAID
+            )
+            cur_bal = int(u_row.loyalty_points or 0)
+
+            if opp_norm:
+                _prune_pairwise_tracker(today)
+                if _PAIRWISE_GAME_REWARDS.get((db_uid, opp_norm, today), 0) >= MAX_PAIRWISE_DAILY_REWARDS:
+                    return {
+                        "awarded": 0,
+                        "reason": "pairwise_cap",
+                        "daily_earned": cur_earned,
+                        "daily_cap": daily_cap,
+                        "balance": cur_bal,
+                    }
+
+            host_part = 0
+            if is_host:
+                default_host_part = GAME_REWARD_HOST_COMPLETION if host_bonus_portion is None else int(host_bonus_portion)
+                host_part = max(0, min(req_pts, default_host_part))
+
+            effective_pts = req_pts
+            host_bonus_counted = False
+            if is_host and host_part > 0:
+                if cur_host_cnt >= MAX_DAILY_HOST_BONUSES:
+                    effective_pts = max(0, req_pts - host_part)
+                    if effective_pts == 0:
+                        return {
+                            "awarded": 0,
+                            "reason": "host_cap",
+                            "daily_earned": cur_earned,
+                            "daily_cap": daily_cap,
+                            "balance": cur_bal,
+                        }
+                else:
+                    host_bonus_counted = True
+
+            if effective_pts == 0:
+                return {
+                    "awarded": 0,
+                    "reason": "no_reward",
+                    "daily_earned": cur_earned,
+                    "daily_cap": daily_cap,
+                    "balance": cur_bal,
+                }
+
+            awarded = max(0, min(effective_pts, daily_cap - cur_earned))
+            if awarded == 0:
+                return {
+                    "awarded": 0,
+                    "reason": "daily_cap_reached",
+                    "daily_earned": cur_earned,
+                    "daily_cap": daily_cap,
+                    "balance": cur_bal,
+                }
+
+            host_inc = 1 if host_bonus_counted else 0
+            await s.execute(
+                sqlite_insert(UserDailyGameStat)
+                .values(
+                    user_id=db_uid,
+                    day_key=today,
+                    points_earned=awarded,
+                    games_rewarded=1,
+                    host_bonuses_count=host_inc,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id", "day_key"],
+                    set_={
+                        "points_earned": UserDailyGameStat.points_earned + awarded,
+                        "games_rewarded": UserDailyGameStat.games_rewarded + 1,
+                        "host_bonuses_count": UserDailyGameStat.host_bonuses_count + host_inc,
+                    },
+                )
+            )
+            res_bal = await s.execute(
+                update(User)
+                .where(User.id == db_uid)
+                .values(
+                    loyalty_points=User.loyalty_points + awarded,
+                    activity_points_total=User.activity_points_total + awarded,
+                )
+                .returning(User.loyalty_points)
+            )
+            new_bal = int(res_bal.scalar_one())
+
+            if opp_norm:
+                pkey = (db_uid, opp_norm, today)
+                _PAIRWISE_GAME_REWARDS[pkey] = _PAIRWISE_GAME_REWARDS.get(pkey, 0) + 1
+
+        return {
+            "awarded": awarded,
+            "reason": "ok",
+            "daily_earned": cur_earned + awarded,
+            "daily_cap": daily_cap,
+            "balance": new_bal,
+        }
+
+
+async def place_mines_bet(telegram_user_id: int, bet_amount: int) -> dict:
+    """کسر اتمیک سکه برای شروع بازی مین‌روب (بدون وابستگی به سقف رایگان روزانه)."""
+    if isinstance(bet_amount, bool):
+        raise ValueError("مقدار شرط نامعتبر است.")
+    bet = int(bet_amount)
+    if bet not in MINES_ALLOWED_BETS:
+        raise ValueError("مبلغ شرط باید یکی از گزینه‌های مجاز (۲۵ تا ۵۰۰ سکه) باشد.")
+
+    user_dict = await db.get_user(int(telegram_user_id))
+    if user_dict is None or bool(user_dict.get("is_banned")):
+        raise ValueError("برای شرط‌بندی در مین‌روب ابتدا ربات را با /start راه‌اندازی کنید.")
+    db_uid = int(user_dict["id"])
+
+    async with _get_user_lock(db_uid):
+        async with _tx() as s:
+            res = await s.execute(
+                update(User)
+                .where(User.id == db_uid, User.loyalty_points >= bet)
+                .values(loyalty_points=User.loyalty_points - bet)
+                .returning(User.loyalty_points)
+            )
+            new_bal = res.scalar_one_or_none()
+            if new_bal is None:
+                raise ValueError("سکه کافی برای این شرط ندارید.")
+
+            ts_f = time.time()
+            await s.execute(
+                sqlite_insert(UserGameStat)
+                .values(user_id=db_uid, game_key="mines", plays_count=1, wins_count=0, last_played_at=ts_f)
+                .on_conflict_do_update(
+                    index_elements=["user_id", "game_key"],
+                    set_={"plays_count": UserGameStat.plays_count + 1, "last_played_at": ts_f},
+                )
+            )
+
+    return {"user_id": db_uid, "bet_amount": bet, "balance": int(new_bal)}
+
+
+async def settle_mines_cashout(
+    telegram_user_id: int,
+    payout_amount: int,
+    *,
+    is_win: bool = True,
+) -> dict:
+    """واریز اتمیک جایزه برداشت یا بازپرداخت انصراف مین‌روب (خارج از سقف بازی رایگان)."""
+    if isinstance(payout_amount, bool):
+        raise ValueError("مبلغ واریز نامعتبر است.")
+    pay = int(payout_amount)
+    if not (0 < pay <= MINES_MAX_PAYOUT):
+        raise ValueError(f"مبلغ واریز نامعتبر است: {pay}")
+
+    user_dict = await db.get_user(int(telegram_user_id))
+    if user_dict is None:
+        raise ValueError("حساب کاربری پیدا نشد.")
+    db_uid = int(user_dict["id"])
+
+    async with _get_user_lock(db_uid):
+        async with _tx() as s:
+            res = await s.execute(
+                update(User)
+                .where(User.id == db_uid)
+                .values(loyalty_points=User.loyalty_points + pay)
+                .returning(User.loyalty_points)
+            )
+            new_bal = res.scalar_one_or_none()
+            if new_bal is None:
+                raise ValueError("حساب کاربری پیدا نشد.")
+            if is_win:
+                await s.execute(
+                    update(UserGameStat)
+                    .where(UserGameStat.user_id == db_uid, UserGameStat.game_key == "mines")
+                    .values(wins_count=UserGameStat.wins_count + 1)
+                )
+
+    return {"user_id": db_uid, "payout_amount": pay, "balance": int(new_bal)}

@@ -379,14 +379,14 @@ async def test_first_paid_tier2_jump_and_trial_streak_guards():
         now_ts=t0,
     )
     assert r1["bonus_applied"] == 0 and r1["streak"] == 1
-    assert r1["points_added"] == 10 and r1["total_points"] == 10
+    assert r1["points_added"] == 150 and r1["total_points"] == 150
     assert r1["upgrade_result"]["status"] == "auto_approved"
     assert r1["upgrade_result"]["to_tier"] == "active"
     assert r1["upgrade_result"]["tokens_awarded"] == 3
     u1 = await db.get_user_by_id(uid)
-    assert u1["tier_slug"] == "active" and u1["loyalty_points"] == 10 and u1["ai_tokens"] == 3
+    assert u1["tier_slug"] == "active" and u1["loyalty_points"] == 150 and u1["ai_tokens"] == 3
 
-    # Renewal within grace period on Tier 2 -> awards streak bonus (+5), stays Tier 2 (Tier 3 requires 180)
+    # Renewal within grace period on Tier 2 -> awards streak bonus (+75), stays Tier 2 (Tier 3 requires 1800)
     prev_exp2 = t0 + timedelta(days=30)
     r2 = await loyalty.award_subscription_loyalty(
         uid,
@@ -395,8 +395,8 @@ async def test_first_paid_tier2_jump_and_trial_streak_guards():
         previous_plan="premium",
         now_ts=prev_exp2 + timedelta(days=1),
     )
-    assert r2["streak"] == 2 and r2["bonus_applied"] == 5 and r2["points_added"] == 15
-    assert r2["total_points"] == 25 and r2["upgrade_result"] is None
+    assert r2["streak"] == 2 and r2["bonus_applied"] == 75 and r2["points_added"] == 225
+    assert r2["total_points"] == 375 and r2["upgrade_result"] is None
 
     # /activate with days < 25 skips accrual, Tier-2 jump AND referral payout!
     ref_u = await db.create_user(10302, "RefHolder", "rh")
@@ -437,7 +437,7 @@ async def test_point_locked_features_engine():
         pass
 
     lock_auto = await db.set_global_feature_point_lock("save_from_link", True)
-    assert lock_auto["is_point_locked"] is True and lock_auto["unlock_point_cost"] == 25
+    assert lock_auto["is_point_locked"] is True and lock_auto["unlock_point_cost"] == 250
     lock_upd = await db.set_global_feature_point_lock("save_from_link", True, 40)
     assert lock_upd["unlock_point_cost"] == 40
     # Preserves cost when disabling lock without cost arg
@@ -503,11 +503,11 @@ async def test_spendable_points_escrow_and_races():
     usr = await db.create_user(10501, "EscrowUsr", "esu")
     uid = usr["id"]
 
-    # Race between request_tier_upgrade (cost 100 for 'active') and purchase_locked_feature (cost 50)
-    # Give user 110 pts and put 'translate' (Tier 1!) point-locked for 50 pts so BOTH are eligible on starter,
-    # only 1 can succeed with 110 pts!
+    # Race between request_tier_upgrade (cost 1200 for 'active') and purchase_locked_feature (cost 50)
+    # Give user 1210 pts and put 'translate' (Tier 1!) point-locked for 50 pts so BOTH are eligible on starter,
+    # only 1 can succeed with 1210 pts!
     await db.set_global_feature_point_lock("translate", True, 50)
-    await loyalty.adjust_user_loyalty_points(uid, 110)
+    await loyalty.adjust_user_loyalty_points(uid, 1210)
 
     race = await asyncio.gather(
         loyalty.request_tier_upgrade(uid),
@@ -522,44 +522,44 @@ async def test_spendable_points_escrow_and_races():
     # Clean escrow lifecycle on fresh user
     usr2 = await db.create_user(10502, "Escrow2", "esu2")
     uid2 = usr2["id"]
-    # Give 200 pts -> starter CANNOT skip directly to 'loyal' (tier 3); must target 'active' (tier 2, cost 100)
-    await loyalty.adjust_user_loyalty_points(uid2, 200)
+    # Give 2500 pts -> starter CANNOT skip directly to 'loyal' (tier 3); must target 'active' (tier 2, cost 1200)
+    await loyalty.adjust_user_loyalty_points(uid2, 2500)
     req_res = await loyalty.request_tier_upgrade(uid2)
     assert req_res["status"] == "pending"
     assert req_res["request"]["to_tier"] == "active"
-    assert req_res["request"]["points_reserved"] == 100
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 100
+    assert req_res["request"]["points_reserved"] == 1200
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 1300
 
     # While pending, profile shows 100% progress & 0 needed
     prof_pend = await loyalty.get_user_profile_summary(uid2)
     assert prof_pend["pending_upgrade_to"] == "active"
     assert prof_pend["progress_percent"] == 100
     assert prof_pend["points_needed_for_next"] == 0
-    assert prof_pend["pending_points_reserved"] == 100
+    assert prof_pend["pending_points_reserved"] == 1200
 
-    # Reject refunds exact 100 reserved points, double reject fails cleanly
+    # Reject refunds exact 1200 reserved points, double reject fails cleanly
     rej = await loyalty.reject_upgrade_request(req_res["request"]["id"])
-    assert rej["points_refunded"] == 100
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 200
+    assert rej["points_refunded"] == 1200
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 2500
     try:
         await loyalty.reject_upgrade_request(req_res["request"]["id"])
         raise AssertionError("Double reject must fail")
     except ValueError:
         pass
 
-    # Re-request and approve -> NO double-deduct (balance stays 100), transitions tier & awards 3 tokens!
+    # Re-request and approve -> NO double-deduct (balance stays 1300), transitions tier & awards 3 tokens!
     req_res2 = await loyalty.request_tier_upgrade(uid2)
     app_res = await loyalty.approve_upgrade_request(req_res2["request"]["id"])
     assert app_res["to_tier"] == "active" and app_res["tokens_awarded"] == 3
     u2_app = await db.get_user_by_id(uid2)
-    assert u2_app["tier_slug"] == "active" and u2_app["loyalty_points"] == 100
+    assert u2_app["tier_slug"] == "active" and u2_app["loyalty_points"] == 1300
 
-    # Pending request for 'loyal' (cost 180): give +100 -> 200 pts, request 'loyal' (leaves 20), then manual demote -> supersedes & refunds 180 -> balance 200!
-    await loyalty.adjust_user_loyalty_points(uid2, 100)
+    # Pending request for 'loyal' (cost 1800): give +1000 -> 2300 pts, request 'loyal' (leaves 500), then manual demote -> supersedes & refunds 1800 -> balance 2300!
+    await loyalty.adjust_user_loyalty_points(uid2, 1000)
     req_loyal = await loyalty.request_tier_upgrade(uid2)
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 20
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 500
     await loyalty.set_user_tier_manual(uid2, "starter")
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 200
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 2300
     async with db.get_session_factory()() as s:
         row_l = await s.get(LoyaltyUpgradeRequest, req_loyal["request"]["id"])
         assert row_l.status == "superseded"
@@ -568,19 +568,19 @@ async def test_spendable_points_escrow_and_races():
     async with db.get_session_factory()() as s:
         legacy_req = LoyaltyUpgradeRequest(
             user_id=uid2, from_tier="starter", to_tier="active",
-            points_snapshot=200, activity_points_snapshot=0, status="pending",
+            points_snapshot=2300, activity_points_snapshot=0, status="pending",
             points_reserved=0, created_at=1.0,
         )
         s.add(legacy_req)
         await s.commit()
         leg_id = legacy_req.id
     leg_rej = await loyalty.reject_upgrade_request(leg_id)
-    assert leg_rej["points_refunded"] == 0 and (await db.get_user_by_id(uid2))["loyalty_points"] == 200
+    assert leg_rej["points_refunded"] == 0 and (await db.get_user_by_id(uid2))["loyalty_points"] == 2300
 
     # requires_admin_approval=False instant upgrade + accurate remaining_points even if cost == 0
     await db.update_tier_config("active", requires_admin_approval=False)
     inst = await loyalty.request_tier_upgrade(uid2)
-    assert inst["status"] == "auto_approved" and inst["remaining_points"] == 100
+    assert inst["status"] == "auto_approved" and inst["remaining_points"] == 1100
     print("  ✓ test_spendable_points_escrow_and_races")
 
 
@@ -657,16 +657,16 @@ async def test_referral_system_and_anti_fraud():
     )
     # Wait: award_referral_loyalty uses referral_rewarded atomic check, so only 1 referral payout fires!
     ref_after = await db.get_user_by_id(ref_id)
-    assert ref_after["loyalty_points"] == 15
+    assert ref_after["loyalty_points"] == 300
     assert ref_after["referral_count"] == 1
     ref_dms = [m for m in bot_dm_fail.sent if m["chat_id"] == 10601]
-    assert len(ref_dms) == 1 and "+15" in ref_dms[0]["text"]
+    assert len(ref_dms) == 1 and "+300" in ref_dms[0]["text"]
     assert not race or True  # both completed cleanly without DM exception bubbling
 
     # 4) Second renewal pays 0 more referral points
     bot2 = _FakeBot()
     await ae.on_subscription_granted(bot2, inv["id"], 30, calc_plan_expiry(30, None), previous_plan="premium")
-    assert (await db.get_user_by_id(ref_id))["loyalty_points"] == 15
+    assert (await db.get_user_by_id(ref_id))["loyalty_points"] == 300
     assert (await db.get_user_by_id(ref_id))["referral_count"] == 1
 
     # 5) Banned referrer gets 0 payout without breaking invitee approval
@@ -789,7 +789,7 @@ async def test_pre_6a_sqlite_migration_clean():
     tiers = await db.list_tiers()
     assert tiers[0]["features"]["translate"] is True
     mps = [t["min_points"] for t in tiers]
-    assert mps[0] == 0 and mps[1] == 100
+    assert mps[0] == 0 and mps[1] == 1200
     assert all(mps[i] < mps[i + 1] for i in range(len(mps) - 1)), f"Non-monotonic: {mps}"
 
     assert (await db.get_user(95001))["trial_used"] is True

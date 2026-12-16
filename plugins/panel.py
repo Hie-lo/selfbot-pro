@@ -48,6 +48,7 @@ FEATURE_NAMES = {
     "ai_prompt": "✨ پرامپت مستقیم AI",
     "emoji_id": "✨ استخراج ایموجی پرمیوم",
     "name_clock": "🕒 ساعت کنار اسم",
+    "inline_games": "🎮 بازی‌های گروهی و شرطی",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -55,7 +56,7 @@ FEATURE_NAMES = {
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
              "forward_channel", "typing_animation", "user_info", "translate",
-             "spam", "ai_prompt", "emoji_id"}
+             "spam", "ai_prompt", "emoji_id", "inline_games"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -85,6 +86,8 @@ _MANUAL_NAMES = {
     "ایموجی": "emoji_id",
     "ساعت": "name_clock",
     "ساعت کنار اسم": "name_clock",
+    "بازی": "inline_games",
+    "بازی‌ها": "inline_games",
 }
 
 
@@ -475,6 +478,29 @@ class PanelPlugin(BasePlugin):
         self._add_handler(
             admin_backup_cmd,
             events.NewMessage(pattern=_BACKUP_CMD_RE, outgoing=True),
+        )
+
+        # ── پشتیبانی off-state برای دستورات بازی در صورت عدم لود پلاگین ──
+        async def games_off_launcher(event):
+            if not event.out:
+                return
+            from core.plugin_manager import get_active_plugins
+            if "inline_games" in get_active_plugins(self.user_id):
+                return
+            from plugins.inline_games import execute_inline_game_command
+            await execute_inline_game_command(
+                self.client,
+                self.user_id,
+                event,
+                bot_peer_cache=self._clock_peer_cache,
+            )
+
+        self._add_handler(
+            games_off_launcher,
+            events.NewMessage(
+                pattern=r"^\.(بازی|جاسوس|جرات|حقیقت|دوز|سنگ|دوئل|مین)(?:\s|$)",
+                outgoing=True,
+            ),
         )
 
         self.logger.info("loaded")

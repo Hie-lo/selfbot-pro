@@ -408,7 +408,7 @@ async def render_admin_user(query, db_user_id: int):
         tier_title = html.escape(str((tier_obj or {}).get("title_fa") or tier_slug))
         pts = int(user.get("loyalty_points") or 0)
         toks = int(user.get("ai_tokens") or 0)
-        loyalty_line = f"🏅 سطح: <b>{tier_title}</b> · ⚡ امتیاز: <b>{pts:,}</b> · 🪙 توکن: <b>{toks:,}</b>"
+        loyalty_line = f"🏅 سطح: <b>{tier_title}</b> · 🪙 سکه: <b>{pts:,}</b> · 🎟 توکن: <b>{toks:,}</b>"
         if "\n\nبرای فعال‌سازی" in base_text:
             base_text = base_text.replace(
                 "\n\nبرای فعال‌سازی",
