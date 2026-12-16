@@ -536,6 +536,15 @@ def _match_game_articles(articles: list[tuple[str, InlineQueryResultArticle]], q
     return matched or [art for _, art in articles]
 
 
+async def _is_inline_games_enabled(db_uid: int) -> bool:
+    if not await entitlements.is_feature_allowed(db_uid, "inline_games"):
+        return False
+    ft = await db.get_feature_entry(db_uid, "inline_games")
+    if ft is not None and not bool(ft.get("is_enabled", True)):
+        return False
+    return True
+
+
 async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """پاسخ به `@bot_username <کلمه بازی>` با ۵ بازی (فقط برای کاربران مجاز)."""
     iq = update.inline_query
@@ -546,7 +555,7 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await iq.answer([], cache_time=0, is_personal=True)
         return
     db_uid = int(actor["id"])
-    if not await entitlements.is_feature_allowed(db_uid, "inline_games"):
+    if not await _is_inline_games_enabled(db_uid):
         await iq.answer([], cache_time=0, is_personal=True)
         return
 
@@ -571,7 +580,7 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
     first_name = _actor_name(iq.from_user) or str(actor.get("first_name") or "بازیکن")
     results: list[InlineQueryResultArticle] = []
 
-    if await entitlements.is_feature_allowed(db_uid, "inline_games"):
+    if await _is_inline_games_enabled(db_uid):
         bal = int(actor.get("loyalty_points") or 0)
         results.extend(art for _, art in _game_articles_for_user(db_uid, iq.from_user.id, first_name, bal))
 
@@ -752,7 +761,7 @@ async def _ensure_lobby_game(
         host_user = await db.get_user_by_id(int(host_db_id))
         if host_user is None or bool(host_user.get("is_banned")):
             return None, "⛔ میزبان این بازی در سیستم یافت نشد."
-        if not await entitlements.is_feature_allowed(int(host_db_id), "inline_games"):
+        if not await _is_inline_games_enabled(int(host_db_id)):
             return None, "⛔ این قابلیت برای میزبان فعال نیست."
 
         host_tg = int(host_user["telegram_id"])
@@ -822,7 +831,13 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # ── 0) هاب بازی‌ها در پیوی ربات (`gm:hub`) ──
     if sub == "hub":
         user = await db.get_user(actor_tg)
-        allowed = await entitlements.get_effective_features(int(user["id"])) if user else frozenset()
+        if user:
+            uid_h = int(user["id"])
+            allowed = await entitlements.get_effective_features(uid_h)
+            if not await _is_inline_games_enabled(uid_h):
+                allowed = allowed - {"inline_games"}
+        else:
+            allowed = frozenset()
         view = build_games_hub_view(allowed)
         if view is None:
             await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
@@ -1194,7 +1209,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
 
             # act == "g": شروع با قفل creation_lock برای جلوگیری از دو بار کسر سکه
-            if not await entitlements.is_feature_allowed(owner_uid, "inline_games"):
+            if not await _is_inline_games_enabled(owner_uid):
                 await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
                 return
 

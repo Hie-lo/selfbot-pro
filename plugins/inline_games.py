@@ -11,6 +11,7 @@ import re
 from telethon import events
 
 from core import entitlements, runtime
+from database import db
 from plugins.base import BasePlugin
 
 _CMD_TO_QUERY: dict[str, str] = {
@@ -48,6 +49,9 @@ async def execute_inline_game_command(
     if not getattr(event, "out", False):
         return
     if not await entitlements.is_feature_allowed(user_id, "inline_games"):
+        return
+    ft = await db.get_feature_entry(user_id, "inline_games")
+    if ft is not None and not bool(ft.get("is_enabled", True)):
         return
 
     raw = (getattr(event, "raw_text", None) or "").strip()

@@ -592,6 +592,7 @@ class MinesGame(BaseGameSession):
         if len(self.opened_tiles) >= max_safe:
             self.cashed_out = True
             self.finished = True
+            self.settled = True
             self.payout_amount = self.current_payout
             return True, "auto_win", f"🏆 همه‌ی خانه‌های امن باز شد! برداشت: {self.payout_amount:,} سکه"
 

@@ -43,6 +43,8 @@ from core.games_engine import (  # noqa: E402
 from bot import inline_games as ig_mod  # noqa: E402
 from bot import user_profile as up_mod  # noqa: E402
 from database import db  # noqa: E402
+from plugins.inline_games import execute_inline_game_command  # noqa: E402
+from plugins.panel import PanelPlugin  # noqa: E402
 
 
 class _FakeQuery:
@@ -291,6 +293,60 @@ async def test_inline_popup_launcher():
     iq_denied_game = _FakeInlineQuery("جاسوس", 301, first_name="Gamer")
     await ig_mod.inline_game_query(_iq_upd(iq_denied_game), _Ctx())
     assert iq_denied_game.results == []
+
+    # Re-allow entitlement, then test FeatureToggle OFF state across inline_game_query,
+    # inline_popup_launcher, selfbot execute_inline_game_command, AND plugins/panel.py delegation!
+    await db.set_user_feature_override(uid, "inline_games", "inherit")
+    await db.set_feature(uid, "inline_games", False)
+
+    iq_ft_off = _FakeInlineQuery("مین", 301, first_name="Gamer")
+    await ig_mod.inline_game_query(_iq_upd(iq_ft_off), _Ctx())
+    assert iq_ft_off.results == []
+
+    iq_pop_off = _FakeInlineQuery("", 301, first_name="Gamer")
+    await ig_mod.inline_popup_launcher(_iq_upd(iq_pop_off), _Ctx())
+    assert iq_pop_off.results is not None and len(iq_pop_off.results) == 1  # help only
+
+    class _MockClient:
+        def __init__(self):
+            self.queried = False
+            self._handlers = []
+
+        def add_event_handler(self, fn, ev):
+            self._handlers.append((fn, ev))
+
+        async def get_input_entity(self, _):
+            self.queried = True
+            return "bot_peer"
+
+        async def inline_query(self, *args, **kwargs):
+            self.queried = True
+            return []
+
+    class _MockSBEvent:
+        def __init__(self, text: str):
+            self.out = True
+            self.raw_text = text
+            self.chat_id = 301
+            self.edited = []
+
+        async def edit(self, txt, **_kw):
+            self.edited.append(txt)
+
+    mc = _MockClient()
+    sb_ev = _MockSBEvent(".بازی")
+    await execute_inline_game_command(mc, uid, sb_ev, bot_peer_cache=[None])
+    assert mc.queried is False and sb_ev.edited == []
+
+    # Verify plugins/panel.py games_off_launcher respects FeatureToggle OFF too
+    panel = PanelPlugin(mc, uid)
+    await panel.start()
+    games_handler = next(fn for fn, _ in mc._handlers if getattr(fn, "__name__", "") == "games_off_launcher")
+    sb_ev2 = _MockSBEvent(".مین")
+    await games_handler(sb_ev2)
+    assert mc.queried is False and sb_ev2.edited == []
+
+    await db.set_feature(uid, "inline_games", True)
     print("  ✓ test_inline_popup_launcher")
 
 
@@ -344,6 +400,16 @@ async def test_daily_caps_and_antifarm():
     added_sum = sum(r["awarded"] for r in results)
     assert added_sum == 140
     assert (await db.get_user_by_id(u_paid["id"]))["loyalty_points"] == 200
+
+    # Pairwise tracker pruning: stale day_key != today_key MUST be pruned even when len <= _PAIRWISE_MAX_KEYS
+    assert len(loyalty._PAIRWISE_GAME_REWARDS) <= loyalty._PAIRWISE_MAX_KEYS
+    assert len(loyalty._PAIRWISE_GAME_REWARDS) > 0
+    next_day_ts = day_ts + 86400.0
+    next_day_key = loyalty._utc_day_str(next_day_ts)
+    await loyalty.grant_game_reward(
+        401, 20, game_type="c4", won=True, is_host=False, opponent_key="tg:700", now_ts=next_day_ts
+    )
+    assert all(k[2] == next_day_key for k in loyalty._PAIRWISE_GAME_REWARDS)
     print("  ✓ test_daily_caps_and_antifarm")
 
 
@@ -520,6 +586,26 @@ async def test_mines_concurrency_and_eviction():
     await ig_mod.cb_inline_games(_cb_upd(q_boom), _Ctx())
     assert gm3.finished and gm3.hit_mine == mine_idx and "💥" in q_boom.edits[-1][0]
     assert (await db.get_user_by_id(uid))["loyalty_points"] == bal_after_bet3
+
+    # Concurrent race between hitting a mine on move 1 (gm:mn:o) and cancel/refund (gm:mn:x) under g.lock
+    mk4 = "imid_mn_race"
+    pre_race_bal = (await db.get_user_by_id(uid))["loyalty_points"]
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:25:5:{uid}", 601, inline_message_id=mk4)), _Ctx())
+    gm4 = get_game_by_msg_key(mk4)
+    mine4 = next(iter(gm4.mine_positions))
+    q_r_boom = _FakeQuery(f"gm:mn:o:{gm4.game_id}:{mine4}", 601, inline_message_id=mk4)
+    q_r_cancel = _FakeQuery(f"gm:mn:x:{gm4.game_id}", 601, inline_message_id=mk4)
+    await asyncio.gather(
+        ig_mod.cb_inline_games(_cb_upd(q_r_boom), _Ctx()),
+        ig_mod.cb_inline_games(_cb_upd(q_r_cancel), _Ctx()),
+    )
+    post_race_bal = (await db.get_user_by_id(uid))["loyalty_points"]
+    assert gm4.finished and gm4.settled
+    assert post_race_bal in (pre_race_bal - 25, pre_race_bal)
+    if gm4.hit_mine is not None:
+        assert gm4.cancelled is False and post_race_bal == pre_race_bal - 25
+    else:
+        assert gm4.cancelled is True and post_race_bal == pre_race_bal
 
     # Abandoned-game eviction (IDLE_EXPIRY_SECONDS)
     now_after = gm3.last_activity_at + IDLE_EXPIRY_SECONDS + 5.0

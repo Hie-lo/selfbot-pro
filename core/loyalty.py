@@ -1406,8 +1406,6 @@ async def get_user_profile_summary(user_id: int) -> dict:
 
 
 def _prune_pairwise_tracker(today: str) -> None:
-    if len(_PAIRWISE_GAME_REWARDS) <= _PAIRWISE_MAX_KEYS:
-        return
     stale = [k for k in _PAIRWISE_GAME_REWARDS if k[2] != today]
     for k in stale:
         _PAIRWISE_GAME_REWARDS.pop(k, None)
