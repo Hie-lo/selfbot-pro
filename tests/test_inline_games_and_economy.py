@@ -782,6 +782,331 @@ async def test_ui_ux_bidi_and_html_integrity():
     print("  ✓ test_ui_ux_bidi_and_html_integrity")
 
 
+async def test_mines_free_play_random_and_rematch():
+    await _reset_fresh_db()
+    # Zero-balance user can play Free Play freely!
+    u0 = await db.create_user(801, "ZeroUser", "z0")
+    uid0 = u0["id"]
+    max_cb = [0]
+
+    # Payout math invariants
+    assert calc_mines_payout(0, 5, 1) == 0
+    assert calc_mines_payout(-25, 5, 3) == 0
+    try:
+        await loyalty.place_mines_bet(801, 0)
+        raise AssertionError("place_mines_bet must reject 0")
+    except ValueError:
+        pass
+    try:
+        await loyalty.settle_mines_cashout(801, 0, is_win=True)
+        raise AssertionError("settle_mines_cashout must reject 0")
+    except ValueError:
+        pass
+    try:
+        MinesGame.create_board(
+            game_id="badfree", msg_key="mk_bf", host_db_id=uid0, host_tg_id=801,
+            host_name="ZeroUser", bet_amount=0, mines_count=5, now_mono=1.0, allow_free_play=False,
+        )
+        raise AssertionError("allow_free_play=False must reject bet=0")
+    except ValueError:
+        pass
+
+    # Spy on loyalty DB escrow helpers to prove bet=0 NEVER touches DB escrow!
+    orig_place = loyalty.place_mines_bet
+    orig_settle = loyalty.settle_mines_cashout
+    escrow_calls = [0]
+
+    async def _spy_place(*a, **kw):
+        escrow_calls[0] += 1
+        return await orig_place(*a, **kw)
+
+    async def _spy_settle(*a, **kw):
+        escrow_calls[0] += 1
+        return await orig_settle(*a, **kw)
+
+    loyalty.place_mines_bet = _spy_place
+    loyalty.settle_mines_cashout = _spy_settle
+    try:
+        # Invalid bet rejection (10, -25)
+        for bad_bet in (10, -25):
+            q_bad = _FakeQuery(f"gm:mn:g:{bad_bet}:5:{uid0}", 801, inline_message_id="mk_fp_bad")
+            await ig_mod.cb_inline_games(_cb_upd(q_bad), _Ctx())
+            assert q_bad.answers[-1][1] is True and get_game_by_msg_key("mk_fp_bad") is None
+
+        # Select bet=0 (config card) -> start Free Play -> 6 rows, rnd on row 6, balance stays 0
+        mk_fp1 = "mk_fp_1"
+        q_cfg = _FakeQuery(f"gm:mn:c:0:12:{uid0}", 801, inline_message_id=mk_fp1)
+        await ig_mod.cb_inline_games(_cb_upd(q_cfg), _Ctx())
+        _assert_markup_bytes_and_styles(q_cfg.edits[-1][1], max_cb)
+        assert "بازی آزاد" in q_cfg.edits[-1][0]
+
+        q_start = _FakeQuery(f"gm:mn:g:0:12:{uid0}", 801, inline_message_id=mk_fp1)
+        await ig_mod.cb_inline_games(_cb_upd(q_start), _Ctx())
+        gm1 = get_game_by_msg_key(mk_fp1)
+        assert isinstance(gm1, MinesGame) and gm1.is_free_play
+        assert len(q_start.edits[-1][1].inline_keyboard) == 6
+        assert any(b.callback_data == f"gm:mn:rnd:{gm1.game_id}" for b in q_start.edits[-1][1].inline_keyboard[-1])
+
+        # Open guaranteed safe tile + cashout (record)
+        safe0 = next(i for i in range(25) if i not in gm1.mine_positions)
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:o:{gm1.game_id}:{safe0}", 801, inline_message_id=mk_fp1)), _Ctx())
+        assert gm1.current_multiplier > 1.0 and gm1.current_payout == 0
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:w:{gm1.game_id}", 801, inline_message_id=mk_fp1)), _Ctx())
+        assert gm1.finished and gm1.cashed_out and gm1.payout_amount == 0
+
+        # Rematch clears msg_key, returns to config preserving bet=0 & mines=12, zero DB charge
+        old_gid1 = gm1.game_id
+        q_rm1 = _FakeQuery(f"gm:mn:rm:{old_gid1}", 801, inline_message_id=mk_fp1)
+        await ig_mod.cb_inline_games(_cb_upd(q_rm1), _Ctx())
+        assert get_game(old_gid1) is None and get_game_by_msg_key(mk_fp1) is None
+        _assert_markup_bytes_and_styles(q_rm1.edits[-1][1], max_cb)
+        assert f"gm:mn:g:0:12:{uid0}" in str(q_rm1.edits[-1][1])
+
+        # Second round via rematch: auto-win all safe tiles -> 0 payout
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:0:12:{uid0}", 801, inline_message_id=mk_fp1)), _Ctx())
+        gm2 = get_game_by_msg_key(mk_fp1)
+        assert gm2 is not None and gm2.game_id != old_gid1
+        for idx in range(25):
+            if idx not in gm2.mine_positions:
+                await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:o:{gm2.game_id}:{idx}", 801, inline_message_id=mk_fp1)), _Ctx())
+        assert gm2.finished and gm2.cashed_out and gm2.payout_amount == 0
+
+        # Round 3: random tile + hit mine + cancel pre-move-1
+        mk_fp3 = "mk_fp_3"
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:0:3:{uid0}", 801, inline_message_id=mk_fp3)), _Ctx())
+        gm3 = get_game_by_msg_key(mk_fp3)
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:rnd:{gm3.game_id}", 801, inline_message_id=mk_fp3)), _Ctx())
+        assert len(gm3.opened_tiles) == 1 or gm3.hit_mine is not None
+        if not gm3.finished:
+            m_idx = next(iter(gm3.mine_positions))
+            await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:o:{gm3.game_id}:{m_idx}", 801, inline_message_id=mk_fp3)), _Ctx())
+            assert gm3.finished and gm3.hit_mine == m_idx
+
+        mk_fp4 = "mk_fp_4"
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:0:5:{uid0}", 801, inline_message_id=mk_fp4)), _Ctx())
+        gm4 = get_game_by_msg_key(mk_fp4)
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:x:{gm4.game_id}", 801, inline_message_id=mk_fp4)), _Ctx())
+        assert gm4.cancelled and gm4.finished
+
+        assert escrow_calls[0] == 0
+        assert (await db.get_user_by_id(uid0))["loyalty_points"] == 0
+    finally:
+        loyalty.place_mines_bet = orig_place
+        loyalty.settle_mines_cashout = orig_settle
+
+    # Paid Mines auto-win settles ONCE & random button respects non-owner block
+    u_paid = await db.create_user(802, "PaidMines", "pm")
+    uid_p = u_paid["id"]
+    await loyalty.adjust_user_loyalty_points(uid_p, 200)
+    mk_pm = "mk_paid_mn"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:50:12:{uid_p}", 802, inline_message_id=mk_pm)), _Ctx())
+    gm_p = get_game_by_msg_key(mk_pm)
+    q_rnd_bad = _FakeQuery(f"gm:mn:rnd:{gm_p.game_id}", 801, inline_message_id=mk_pm)
+    await ig_mod.cb_inline_games(_cb_upd(q_rnd_bad), _Ctx())
+    assert q_rnd_bad.answers[-1][1] is True
+    for idx in range(25):
+        if idx not in gm_p.mine_positions:
+            await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:o:{gm_p.game_id}:{idx}", 802, inline_message_id=mk_pm)), _Ctx())
+    assert gm_p.finished and gm_p.cashed_out and gm_p.payout_amount > 50
+    assert (await db.get_user_by_id(uid_p))["loyalty_points"] == 200 - 50 + gm_p.payout_amount
+    # Rematch returns to paid config (bet=50) without deducting extra coins!
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:rm:{gm_p.game_id}", 802, inline_message_id=mk_pm)), _Ctx())
+    assert (await db.get_user_by_id(uid_p))["loyalty_points"] == 200 - 50 + gm_p.payout_amount
+    assert max_cb[0] <= 64
+    print(f"  ✓ test_mines_free_play_random_and_rematch (max cb: {max_cb[0]}B)")
+
+
+async def test_options_concurrency_and_expired_rematch():
+    await _reset_fresh_db()
+    h = await db.create_user(811, "OptHost", "oh")
+    g1 = await db.create_user(812, "OptGuest", "og")
+    hid = h["id"]
+
+    # Concurrent pre-lobby option toggle + opponent join under get_creation_lock(msg_key)
+    mk_race = "mk_opt_race"
+    q_opt = _FakeQuery(f"gm:rp:opt:{hid}", 811, inline_message_id=mk_race)
+    q_join = _FakeQuery(f"gm:rp:j:{hid}", 812, inline_message_id=mk_race)
+    await asyncio.gather(
+        ig_mod.cb_inline_games(_cb_upd(q_opt), _Ctx()),
+        ig_mod.cb_inline_games(_cb_upd(q_join), _Ctx()),
+    )
+    gr = get_game_by_msg_key(mk_race)
+    assert isinstance(gr, RpsGame) and gr.phase == "playing"
+    # Whichever acquired lock second saw playing (if opt second) OR applied target_wins=3 BEFORE join!
+    if gr.target_wins == 2:
+        assert q_opt.answers[-1][1] is True  # rejected cleanly because join ran first!
+    else:
+        assert gr.target_wins == 3
+
+    # Stale option click AFTER started rejected cleanly
+    q_stale_opt = _FakeQuery(f"gm:rp:opt:{hid}", 811, inline_message_id=mk_race)
+    await ig_mod.cb_inline_games(_cb_upd(q_stale_opt), _Ctx())
+    assert q_stale_opt.answers[-1][1] is True
+
+    # Non-host cannot toggle options
+    mk_nh = "mk_opt_nh"
+    q_nh = _FakeQuery(f"gm:c4:opt:{hid}", 812, inline_message_id=mk_nh)
+    await ig_mod.cb_inline_games(_cb_upd(q_nh), _Ctx())
+    assert q_nh.answers[-1][1] is True
+
+    # Expired rematch alerts cleanly without crashing
+    for sub_t in ("sp", "td", "c4", "rp", "mn"):
+        q_exp = _FakeQuery(f"gm:{sub_t}:rm:deadbeef", 811, inline_message_id="mk_exp")
+        await ig_mod.cb_inline_games(_cb_upd(q_exp), _Ctx())
+        assert "منقضی شده است" in q_exp.answers[-1][0] and q_exp.answers[-1][1] is True
+    assert g1["id"] != hid
+    print("  ✓ test_options_concurrency_and_expired_rematch")
+
+
+async def test_host_controls_kicks_surrender_and_rematches():
+    await _reset_fresh_db()
+    max_cb = [0]
+    users = [await db.create_user(820 + i, f"Player{i}", f"p{i}") for i in range(6)]
+    hid = users[0]["id"]
+
+    # ── 1) ToD: prompt_mode, pool recycling (>26 draws), guards, skip, reroll, kick by target_tg_id, rematch ──
+    mk_td = "mk_td_adv"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:opt:{hid}", 820, inline_message_id=mk_td)), _Ctx())  # mix -> truth
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:j:{hid}", 821, inline_message_id=mk_td)), _Ctx())
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:j:{hid}", 822, inline_message_id=mk_td)), _Ctx())
+    gtd = get_game_by_msg_key(mk_td)
+    assert isinstance(gtd, TodGame) and gtd.prompt_mode == "truth"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:s:{hid}", 820, inline_message_id=mk_td)), _Ctx())
+
+    # Server-side prompt_mode enforcement: dare rejected in truth-only mode!
+    q_bad_dare = _FakeQuery(f"gm:td:d:{gtd.game_id}", 820, inline_message_id=mk_td)
+    await ig_mod.cb_inline_games(_cb_upd(q_bad_dare), _Ctx())
+    assert q_bad_dare.answers[-1][1] is True
+    # Empty next-turn rejected before prompt drawn
+    q_empty_next = _FakeQuery(f"gm:td:n:{gtd.game_id}", 820, inline_message_id=mk_td)
+    await ig_mod.cb_inline_games(_cb_upd(q_empty_next), _Ctx())
+    assert q_empty_next.answers[-1][1] is True
+
+    # Draw + reroll once (second reroll rejected!)
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:t:{gtd.game_id}", 820, inline_message_id=mk_td)), _Ctx())
+    first_p = gtd.current_prompt
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:rr:{gtd.game_id}", 820, inline_message_id=mk_td)), _Ctx())
+    assert gtd.rerolled_this_turn is True and gtd.current_prompt != first_p
+    q_rr2 = _FakeQuery(f"gm:td:rr:{gtd.game_id}", 820, inline_message_id=mk_td)
+    await ig_mod.cb_inline_games(_cb_upd(q_rr2), _Ctx())
+    assert q_rr2.answers[-1][1] is True
+
+    # Skip advances turn WITHOUT incrementing turns_completed!
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:sk:{gtd.game_id}", 820, inline_message_id=mk_td)), _Ctx())
+    assert gtd.turns_completed == 0 and gtd.current_player().tg_id == 821
+
+    # Pool exhaustion recycling (> 26 draws) with zero IndexError
+    for _ in range(30):
+        cur_p = gtd.current_player().tg_id
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:t:{gtd.game_id}", cur_p, inline_message_id=mk_td)), _Ctx())
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:n:{gtd.game_id}", cur_p, inline_message_id=mk_td)), _Ctx())
+    assert gtd.turns_completed == 30
+
+    # Non-host kick rejected; host kick menu shows target_tg_id callbacks & kicks Player2 (822) cleanly
+    q_km_bad = _FakeQuery(f"gm:td:km:{gtd.game_id}", 821, inline_message_id=mk_td)
+    await ig_mod.cb_inline_games(_cb_upd(q_km_bad), _Ctx())
+    assert q_km_bad.answers[-1][1] is True
+    q_km = _FakeQuery(f"gm:td:km:{gtd.game_id}", 820, inline_message_id=mk_td)
+    await ig_mod.cb_inline_games(_cb_upd(q_km), _Ctx())
+    _assert_markup_bytes_and_styles(q_km.edits[-1][1], max_cb)
+    assert f"gm:td:kk:{gtd.game_id}:822" in str(q_km.edits[-1][1])
+
+    # Kick 822 -> still 2 players (820, 821); then kick 821 -> <2 players -> immediate finish with 0 coins!
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:kk:{gtd.game_id}:822", 820, inline_message_id=mk_td)), _Ctx())
+    assert len(gtd.players) == 2
+    pts_820_before = (await db.get_user_by_id(hid))["loyalty_points"]
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:kk:{gtd.game_id}:821", 820, inline_message_id=mk_td)), _Ctx())
+    assert gtd.finished and gtd.settled and (await db.get_user_by_id(hid))["loyalty_points"] == pts_820_before
+
+    # Rematch creates fresh lobby with NEW gid preserving prompt_mode=="truth" & cleared kicked_tg_ids
+    old_td_gid = gtd.game_id
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:rm:{old_td_gid}", 820, inline_message_id=mk_td)), _Ctx())
+    gtd_new = get_game_by_msg_key(mk_td)
+    assert gtd_new is not None and gtd_new.game_id != old_td_gid and gtd_new.prompt_mode == "truth"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:td:j:{hid}", 822, inline_message_id=mk_td)), _Ctx())
+    assert 822 in gtd_new.player_ids()  # unblocked on rematch!
+
+    # ── 2) RPS: Bo1 free play, Bo5, early surrender (0 coins) vs late surrender, rematch ──
+    mk_rps1 = "mk_rps_bo1"
+    for _ in range(3):  # Bo3 -> Bo5 -> Bo7 -> Bo1
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:opt:{hid}", 820, inline_message_id=mk_rps1)), _Ctx())
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:j:{hid}", 821, inline_message_id=mk_rps1)), _Ctx())
+    gr_bo1 = get_game_by_msg_key(mk_rps1)
+    assert isinstance(gr_bo1, RpsGame) and gr_bo1.target_wins == 1
+    p821_pts = (await db.get_user_by_id(users[1]["id"]))["loyalty_points"]
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:m:{gr_bo1.game_id}:r", 820, inline_message_id=mk_rps1)), _Ctx())
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:m:{gr_bo1.game_id}:p", 821, inline_message_id=mk_rps1)), _Ctx())
+    assert gr_bo1.finished and (await db.get_user_by_id(users[1]["id"]))["loyalty_points"] == p821_pts  # Bo1 gives 0 coins!
+
+    # Early surrender on Bo3 before 1 completed round -> 0 coins!
+    mk_rps_sr = "mk_rps_sr"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:j:{hid}", 821, inline_message_id=mk_rps_sr)), _Ctx())
+    gr_sr = get_game_by_msg_key(mk_rps_sr)
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:sr:{gr_sr.game_id}", 820, inline_message_id=mk_rps_sr)), _Ctx())
+    assert gr_sr.finished and gr_sr.winner_tg_id == 821
+    assert (await db.get_user_by_id(users[1]["id"]))["loyalty_points"] == p821_pts  # 0 coins on early surrender!
+
+    # Valid surrender after round 1 completed -> winner gets coins, rematch preserves target_wins!
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:rm:{gr_sr.game_id}", 820, inline_message_id=mk_rps_sr)), _Ctx())
+    gr_sr2 = get_game_by_msg_key(mk_rps_sr)
+    assert gr_sr2.game_id != gr_sr.game_id
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:j:{hid}", 821, inline_message_id=mk_rps_sr)), _Ctx())
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:m:{gr_sr2.game_id}:r", 820, inline_message_id=mk_rps_sr)), _Ctx())
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:m:{gr_sr2.game_id}:p", 821, inline_message_id=mk_rps_sr)), _Ctx())
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:rp:sr:{gr_sr2.game_id}", 820, inline_message_id=mk_rps_sr)), _Ctx())
+    assert (await db.get_user_by_id(users[1]["id"]))["loyalty_points"] > p821_pts
+
+    # ── 3) Spyfall: 2-spy fallback (<5 players), 5-player 2-spy catching/tie, kick, rematch ──
+    mk_sp_fb = "mk_sp_fb"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:opt:{hid}", 820, inline_message_id=mk_sp_fb)), _Ctx())
+    for tg in (821, 822):
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:j:{hid}", tg, inline_message_id=mk_sp_fb)), _Ctx())
+    gsp_fb = get_game_by_msg_key(mk_sp_fb)
+    q_st_fb = _FakeQuery(f"gm:sp:s:{hid}", 820, inline_message_id=mk_sp_fb)
+    await ig_mod.cb_inline_games(_cb_upd(q_st_fb), _Ctx())
+    assert "کمتر از ۵ نفر" in q_st_fb.answers[-1][0] and len(gsp_fb.spy_tg_ids) == 1
+
+    # 5-player 2-spy round + kick civilian cleans votes & resolves / kick spy cancels cleanly
+    mk_sp2 = "mk_sp_2spy"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:opt:{hid}", 820, inline_message_id=mk_sp2)), _Ctx())
+    for tg in (821, 822, 823, 824):
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:j:{hid}", tg, inline_message_id=mk_sp2)), _Ctx())
+    gsp2 = get_game_by_msg_key(mk_sp2)
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:s:{hid}", 820, inline_message_id=mk_sp2)), _Ctx())
+    assert len(gsp2.spy_tg_ids) == 2
+    one_spy = next(iter(gsp2.spy_tg_ids))
+    q_sp_role = _FakeQuery(f"gm:sp:r:{gsp2.game_id}", one_spy, inline_message_id=mk_sp2)
+    await ig_mod.cb_inline_games(_cb_upd(q_sp_role), _Ctx())
+    assert len(q_sp_role.answers[-1][0]) <= 190 and "۲ جاسوس" in q_sp_role.answers[-1][0]
+    # Kicking a spy mid-game cancels with 0 coins!
+    target_spy = next((x for x in gsp2.spy_tg_ids if x != 820), None)
+    if target_spy is not None:
+        pts_pre_k = (await db.get_user_by_id(hid))["loyalty_points"]
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:kk:{gsp2.game_id}:{target_spy}", 820, inline_message_id=mk_sp2)), _Ctx())
+        assert gsp2.finished and gsp2.settled and (await db.get_user_by_id(hid))["loyalty_points"] == pts_pre_k
+        old_sp_gid = gsp2.game_id
+        await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:sp:rm:{old_sp_gid}", 820, inline_message_id=mk_sp2)), _Ctx())
+        assert get_game_by_msg_key(mk_sp2).game_id != old_sp_gid and get_game_by_msg_key(mk_sp2).spy_count == 2
+
+    # ── 4) Connect 4: guest first turn, early surrender (0 coins) vs >=7 moves surrender, rematch ──
+    mk_c4 = "mk_c4_adv"
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:c4:opt:{hid}", 820, inline_message_id=mk_c4)), _Ctx())  # host -> guest
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:c4:j:{hid}", 821, inline_message_id=mk_c4)), _Ctx())
+    gc4 = get_game_by_msg_key(mk_c4)
+    assert gc4.first_turn_mode == "guest" and gc4.turn_slot == 2
+    c4_pts_before = (await db.get_user_by_id(hid))["loyalty_points"]
+    # Surrender at move 0 -> 0 coins!
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:c4:sr:{gc4.game_id}", 821, inline_message_id=mk_c4)), _Ctx())
+    assert gc4.finished and gc4.winner_slot == 1
+    assert (await db.get_user_by_id(hid))["loyalty_points"] == c4_pts_before
+
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:c4:rm:{gc4.game_id}", 820, inline_message_id=mk_c4)), _Ctx())
+    gc4_new = get_game_by_msg_key(mk_c4)
+    assert gc4_new.game_id != gc4.game_id and gc4_new.first_turn_mode == "guest"
+    assert max_cb[0] <= 64
+    print(f"  ✓ test_host_controls_kicks_surrender_and_rematches (max cb: {max_cb[0]}B)")
+
+
 async def _main():
     await test_economy_rebalance_and_migration_v9()
     await test_inline_popup_launcher()
@@ -789,6 +1114,9 @@ async def _main():
     await test_gameplay_spyfall_tod_c4_rps()
     await test_mines_concurrency_and_eviction()
     await test_ui_ux_bidi_and_html_integrity()
+    await test_mines_free_play_random_and_rematch()
+    await test_options_concurrency_and_expired_rematch()
+    await test_host_controls_kicks_surrender_and_rematches()
     await db.close_db()
     print("ALL PHASE 9 INLINE GAMES & COIN ECONOMY TESTS PASSED")
 

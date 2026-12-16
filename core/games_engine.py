@@ -116,7 +116,9 @@ DARE_PROMPTS: tuple[str, ...] = (
 )
 
 MINES_COUNTS: tuple[int, ...] = (3, 5, 8, 12)
-MINES_BETS: tuple[int, ...] = (25, 50, 100, 250, 500)
+MINES_FREE_BET: int = 0
+MINES_PAID_BETS: tuple[int, ...] = (25, 50, 100, 250, 500)
+MINES_BETS: tuple[int, ...] = (0, 25, 50, 100, 250, 500)
 
 
 def calc_mines_multiplier(mines_count: int, safe_opened: int) -> float:
@@ -136,8 +138,10 @@ def calc_mines_multiplier(mines_count: int, safe_opened: int) -> float:
 
 
 def calc_mines_payout(bet_amount: int, mines_count: int, safe_opened: int) -> int:
-    """محاسبه جایزه برداشت در مین‌روب؛ حداقل `bet + 1` روی هر خانه سالم، حداکثر `12,500`."""
+    """محاسبه جایزه برداشت در مین‌روب؛ برای بازی آزاد (`bet <= 0`) همیشه `0` برمی‌گرداند."""
     bet = int(bet_amount)
+    if bet <= 0:
+        return 0
     if safe_opened <= 0:
         return bet
     mult = calc_mines_multiplier(mines_count, safe_opened)
@@ -179,18 +183,33 @@ class SpyfallGame(BaseGameSession):
     players: list[PlayerInfo] = field(default_factory=list)
     phase: str = "lobby"  # "lobby" | "playing" | "voting" | "finished"
     location: str = ""
+    spy_count: int = 1  # 1 | 2
     spy_tg_id: int | None = None
+    spy_tg_ids: set[int] = field(default_factory=set)
     roles_by_tg_id: dict[int, str] = field(default_factory=dict)
     votes: dict[int, int] = field(default_factory=dict)
     accused_tg_id: int | None = None
     spy_caught: bool | None = None
+    kicked_tg_ids: set[int] = field(default_factory=set)
+    cancel_reason_notice: str = ""
 
     def player_ids(self) -> set[int]:
         return {p.tg_id for p in self.players}
 
+    def toggle_spy_count(self, actor_tg_id: int) -> tuple[bool, str]:
+        if int(actor_tg_id) != self.host_tg_id:
+            return False, "⛔ فقط سازنده بازی می‌تواند تنظیمات را تغییر دهد."
+        if self.phase != "lobby":
+            return False, "این بازی قبلاً شروع شده است."
+        self.spy_count = 2 if self.spy_count == 1 else 1
+        self.touch()
+        return True, f"تعداد جاسوس: {self.spy_count} نفر"
+
     def add_player(self, tg_id: int, name: str) -> tuple[bool, str]:
         if self.phase != "lobby":
             return False, "این دست قبلاً شروع شده است."
+        if int(tg_id) in self.kicked_tg_ids:
+            return False, "⛔ شما از این بازی اخراج شده‌اید."
         if tg_id in self.player_ids():
             return False, "شما قبلاً وارد لابی شده‌اید."
         if len(self.players) >= 8:
@@ -206,16 +225,22 @@ class SpyfallGame(BaseGameSession):
             return False, "حداقل ۳ بازیکن برای شروع «جاسوس کیه؟» لازم است."
         loc, role_pool = _RNG.choice(SPYFALL_LOCATIONS)
         self.location = loc
-        chosen_spy = _RNG.choice(self.players)
-        self.spy_tg_id = chosen_spy.tg_id
+        fallback_2_to_1 = (self.spy_count == 2 and len(self.players) < 5)
+        effective_spies = 2 if (self.spy_count == 2 and len(self.players) >= 5) else 1
+        chosen_spies = _RNG.sample(self.players, effective_spies)
+        self.spy_tg_ids = {p.tg_id for p in chosen_spies}
+        self.spy_tg_id = chosen_spies[0].tg_id
         roles = list(role_pool)
         _RNG.shuffle(roles)
-        others = [p for p in self.players if p.tg_id != self.spy_tg_id]
+        others = [p for p in self.players if p.tg_id not in self.spy_tg_ids]
         self.roles_by_tg_id = {
             p.tg_id: roles[idx % len(roles)] for idx, p in enumerate(others)
         }
         self.phase = "playing"
+        self.cancel_reason_notice = ""
         self.touch()
+        if fallback_2_to_1:
+            return True, "تعداد نفرات کمتر از ۵ نفر است؛ بازی با ۱ جاسوس شروع شد."
         return True, "بازی شروع شد! هر کس دکمه‌ی «👁 مشاهده نقش من» را بزند."
 
     def get_secret_role_alert(self, tg_id: int) -> tuple[bool, str]:
@@ -223,8 +248,12 @@ class SpyfallGame(BaseGameSession):
             return False, "شما در این دست حضور ندارید."
         if self.phase == "lobby":
             return False, "بازی هنوز شروع نشده است."
-        if tg_id == self.spy_tg_id:
-            txt = "🕵️ شما جاسوس هستید! مکان را لو ندهید و تلاش کنید مکان بقیه را حدس بزنید."
+        spies = self.spy_tg_ids or ({self.spy_tg_id} if self.spy_tg_id is not None else set())
+        if tg_id in spies:
+            if len(spies) >= 2:
+                txt = "🕵️ شما یکی از ۲ جاسوس هستید!\nمکان را از صحبت بقیه حدس بزنید."
+            else:
+                txt = "🕵️ شما جاسوس هستید!\nمکان را از صحبت بقیه حدس بزنید."
         else:
             role = self.roles_by_tg_id.get(tg_id, "شهروند")
             txt = f"📍 مکان: {self.location}\n🎭 نقش شما: {role}"
@@ -261,6 +290,7 @@ class SpyfallGame(BaseGameSession):
             return False, "رای‌گیری فعال نیست."
         if by_host and len(self.votes) < 3 and len(self.votes) < len(self.players):
             return False, "برای بستن زودهنگام رای‌گیری حداقل ۳ رای لازم است."
+        spies = self.spy_tg_ids or ({self.spy_tg_id} if self.spy_tg_id is not None else set())
         counts: dict[int, int] = {}
         for suspect_id in self.votes.values():
             counts[suspect_id] = counts.get(suspect_id, 0) + 1
@@ -272,7 +302,7 @@ class SpyfallGame(BaseGameSession):
             top = [uid for uid, c in counts.items() if c == max_v]
             if len(top) == 1:
                 self.accused_tg_id = top[0]
-                self.spy_caught = (self.accused_tg_id == self.spy_tg_id)
+                self.spy_caught = (self.accused_tg_id in spies)
             else:
                 self.accused_tg_id = None
                 self.spy_caught = False
@@ -281,18 +311,76 @@ class SpyfallGame(BaseGameSession):
         self.touch()
         return True, "نتیجه رای‌گیری مشخص شد!"
 
+    def kick_player(self, actor_tg_id: int, target_tg_id: int) -> tuple[bool, str, bool, bool]:
+        """خروجی: (ok, msg, ended_no_reward, voting_completed)."""
+        if int(actor_tg_id) != self.host_tg_id:
+            return False, "⛔ فقط سازنده بازی دسترسی دارد.", False, False
+        if self.finished or self.phase == "finished":
+            return False, "این بازی به پایان رسیده است.", False, False
+        target_id = int(target_tg_id)
+        if target_id == self.host_tg_id:
+            return False, "میزبان نمی‌تواند خودش را اخراج کند.", False, False
+
+        idx = next((i for i, p in enumerate(self.players) if p.tg_id == target_id), None)
+        if idx is None:
+            return False, "بازیکن مورد نظر در بازی حضور ندارد.", False, False
+
+        removed = self.players.pop(idx)
+        self.kicked_tg_ids.add(target_id)
+        self.votes.pop(target_id, None)
+        for voter_id in [v for v, sus in self.votes.items() if sus == target_id]:
+            self.votes.pop(voter_id, None)
+
+        if self.phase in ("playing", "voting"):
+            spies = self.spy_tg_ids or ({self.spy_tg_id} if self.spy_tg_id is not None else set())
+            civilians_left = sum(1 for p in self.players if p.tg_id not in spies)
+            if target_id in spies or len(self.players) < 3 or civilians_left <= len(spies):
+                self.phase = "finished"
+                self.finished = True
+                self.settled = True
+                self.cancelled = True
+                self.cancel_reason_notice = "⚠️ بازی به دلیل اخراج جاسوس یا کمبود بازیکن بدون جایزه لغو شد."
+                self.touch()
+                return True, self.cancel_reason_notice, True, False
+            if self.phase == "voting" and len(self.votes) >= len(self.players):
+                self.finalize_voting(by_host=False)
+                return True, f"👢 {removed.name} اخراج شد و رای‌گیری تکمیل گردید.", False, True
+
+        self.touch()
+        return True, f"👢 {removed.name} از بازی اخراج شد.", False, False
+
+    def create_rematch(self, new_gid: str, now_mono: float) -> "SpyfallGame":
+        return SpyfallGame(
+            game_id=new_gid,
+            msg_key=self.msg_key,
+            game_type="spyfall",
+            host_db_id=self.host_db_id,
+            host_tg_id=self.host_tg_id,
+            host_name=self.host_name,
+            created_at=now_mono,
+            last_activity_at=now_mono,
+            players=[PlayerInfo(tg_id=self.host_tg_id, name=self.host_name)],
+            spy_count=self.spy_count,
+        )
+
 
 @dataclass
 class TodGame(BaseGameSession):
     players: list[PlayerInfo] = field(default_factory=list)
     phase: str = "lobby"  # "lobby" | "playing" | "finished"
+    prompt_mode: str = "mix"  # "mix" | "truth" | "dare"
     turn_index: int = 0
     turns_completed: int = 0
     current_choice: str | None = None  # "truth" | "dare"
     current_prompt: str = ""
     awaiting_next: bool = False
+    rerolled_this_turn: bool = False
+    last_truth_prompt: str = ""
+    last_dare_prompt: str = ""
     truth_deck: list[str] = field(default_factory=list)
     dare_deck: list[str] = field(default_factory=list)
+    kicked_tg_ids: set[int] = field(default_factory=set)
+    cancel_reason_notice: str = ""
 
     def player_ids(self) -> set[int]:
         return {p.tg_id for p in self.players}
@@ -302,9 +390,23 @@ class TodGame(BaseGameSession):
             return None
         return self.players[self.turn_index % len(self.players)]
 
+    def cycle_prompt_mode(self, actor_tg_id: int) -> tuple[bool, str]:
+        if int(actor_tg_id) != self.host_tg_id:
+            return False, "⛔ فقط سازنده بازی می‌تواند تنظیمات را تغییر دهد."
+        if self.phase != "lobby":
+            return False, "این بازی قبلاً شروع شده است."
+        order = ("mix", "truth", "dare")
+        idx = order.index(self.prompt_mode) if self.prompt_mode in order else 0
+        self.prompt_mode = order[(idx + 1) % len(order)]
+        labels = {"mix": "ترکیبی", "truth": "فقط حقیقت", "dare": "فقط جرأت"}
+        self.touch()
+        return True, f"حالت سوال: {labels[self.prompt_mode]}"
+
     def add_player(self, tg_id: int, name: str) -> tuple[bool, str]:
         if self.phase != "lobby":
             return False, "این دست قبلاً شروع شده است."
+        if int(tg_id) in self.kicked_tg_ids:
+            return False, "⛔ شما از این بازی اخراج شده‌اید."
         if tg_id in self.player_ids():
             return False, "شما قبلاً وارد لابی شده‌اید."
         if len(self.players) >= 10:
@@ -328,23 +430,37 @@ class TodGame(BaseGameSession):
         self.current_choice = None
         self.current_prompt = ""
         self.awaiting_next = False
+        self.rerolled_this_turn = False
+        self.cancel_reason_notice = ""
         self.touch()
         return True, "بازی جرأت یا حقیقت شروع شد!"
 
     def _draw_prompt(self, choice: str) -> str:
         if choice == "truth":
             if not self.truth_deck:
-                self.truth_deck = list(TRUTH_PROMPTS)
-                _RNG.shuffle(self.truth_deck)
-            return self.truth_deck.pop()
+                fresh = [p for p in TRUTH_PROMPTS if p != self.last_truth_prompt] or list(TRUTH_PROMPTS)
+                _RNG.shuffle(fresh)
+                self.truth_deck = fresh
+            prompt = self.truth_deck.pop()
+            self.last_truth_prompt = prompt
+            return prompt
         if not self.dare_deck:
-            self.dare_deck = list(DARE_PROMPTS)
-            _RNG.shuffle(self.dare_deck)
-        return self.dare_deck.pop()
+            fresh = [p for p in DARE_PROMPTS if p != self.last_dare_prompt] or list(DARE_PROMPTS)
+            _RNG.shuffle(fresh)
+            self.dare_deck = fresh
+        prompt = self.dare_deck.pop()
+        self.last_dare_prompt = prompt
+        return prompt
 
     def pick_choice(self, tg_id: int, choice: str) -> tuple[bool, str]:
         if self.phase != "playing":
             return False, "بازی فعال نیست."
+        if choice not in ("truth", "dare"):
+            return False, "انتخاب نامعتبر."
+        if self.prompt_mode == "truth" and choice != "truth":
+            return False, "در این بازی فقط «حقیقت» فعال است."
+        if self.prompt_mode == "dare" and choice != "dare":
+            return False, "در این بازی فقط «جرأت» فعال است."
         cur = self.current_player()
         if cur is None or int(tg_id) != cur.tg_id:
             return False, f"الان نوبت {cur.name if cur else 'بازیکن دیگر'} است!"
@@ -353,13 +469,43 @@ class TodGame(BaseGameSession):
         self.current_choice = choice
         self.current_prompt = self._draw_prompt(choice)
         self.awaiting_next = True
+        self.rerolled_this_turn = False
         self.touch()
         return True, "سوال/چالش آماده شد!"
+
+    def reroll_prompt(self, actor_tg_id: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "بازی فعال نیست."
+        if not self.awaiting_next or not self.current_prompt or self.current_choice not in ("truth", "dare"):
+            return False, "هنوز سوالی برای تعویض انتخاب نشده است."
+        cur = self.current_player()
+        if cur is None or int(actor_tg_id) not in (cur.tg_id, self.host_tg_id):
+            return False, "فقط بازیکن نوبت یا میزبان می‌تواند سوال را عوض کند."
+        if self.rerolled_this_turn:
+            return False, "⚠️ در هر نوبت فقط یک‌بار امکان تعویض سوال وجود دارد."
+        self.current_prompt = self._draw_prompt(self.current_choice)
+        self.rerolled_this_turn = True
+        self.touch()
+        return True, "🔄 سوال/چالش تعویض شد!"
+
+    def skip_turn(self, actor_tg_id: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "بازی فعال نیست."
+        cur = self.current_player()
+        if cur is None or int(actor_tg_id) not in (cur.tg_id, self.host_tg_id):
+            return False, "فقط میزبان یا بازیکن نوبت می‌تواند نوبت را رد کند."
+        self.turn_index = (self.turn_index + 1) % len(self.players)
+        self.current_choice = None
+        self.current_prompt = ""
+        self.awaiting_next = False
+        self.rerolled_this_turn = False
+        self.touch()
+        return True, "⏭ نوبت رد شد و نوبت به نفر بعدی رسید."
 
     def next_turn(self, tg_id: int) -> tuple[bool, str]:
         if self.phase != "playing":
             return False, "بازی فعال نیست."
-        if not self.awaiting_next:
+        if not self.awaiting_next or not (self.current_prompt or "").strip():
             return False, "ابتدا بازیکن نوبت باید «حقیقت» یا «جرأت» را انتخاب کند."
         cur = self.current_player()
         if cur is None or (int(tg_id) != cur.tg_id and int(tg_id) != self.host_tg_id):
@@ -369,8 +515,56 @@ class TodGame(BaseGameSession):
         self.current_choice = None
         self.current_prompt = ""
         self.awaiting_next = False
+        self.rerolled_this_turn = False
         self.touch()
         return True, "نوبت بعدی!"
+
+    def kick_player(self, actor_tg_id: int, target_tg_id: int) -> tuple[bool, str, bool]:
+        """خروجی: (ok, msg, ended_no_reward)."""
+        if int(actor_tg_id) != self.host_tg_id:
+            return False, "⛔ فقط سازنده بازی دسترسی دارد.", False
+        if self.finished or self.phase == "finished":
+            return False, "این بازی به پایان رسیده است.", False
+        target_id = int(target_tg_id)
+        if target_id == self.host_tg_id:
+            return False, "میزبان نمی‌تواند خودش را اخراج کند.", False
+
+        idx = next((i for i, p in enumerate(self.players) if p.tg_id == target_id), None)
+        if idx is None:
+            return False, "بازیکن مورد نظر در بازی حضور ندارد.", False
+
+        was_playing = (self.phase == "playing")
+        cur_idx_before = (self.turn_index % len(self.players)) if self.players else 0
+        removed = self.players.pop(idx)
+        self.kicked_tg_ids.add(target_id)
+
+        if was_playing:
+            if len(self.players) < 2:
+                self.current_choice = None
+                self.current_prompt = ""
+                self.awaiting_next = False
+                self.rerolled_this_turn = False
+                self.phase = "finished"
+                self.finished = True
+                self.settled = True
+                self.cancelled = True
+                self.cancel_reason_notice = "⚠️ تعداد بازیکنان کافی نیست — بازی بدون جایزه پایان یافت."
+                self.touch()
+                return True, self.cancel_reason_notice, True
+
+            if idx == cur_idx_before:
+                self.current_choice = None
+                self.current_prompt = ""
+                self.awaiting_next = False
+                self.rerolled_this_turn = False
+                self.turn_index = idx % len(self.players)
+            elif idx < cur_idx_before:
+                self.turn_index = max(0, cur_idx_before - 1) % len(self.players)
+            else:
+                self.turn_index = cur_idx_before % len(self.players)
+
+        self.touch()
+        return True, f"👢 {removed.name} از بازی اخراج شد.", False
 
     def end_game(self, tg_id: int) -> tuple[bool, str]:
         if self.phase != "playing":
@@ -382,17 +576,45 @@ class TodGame(BaseGameSession):
         self.touch()
         return True, "بازی به پایان رسید!"
 
+    def create_rematch(self, new_gid: str, now_mono: float) -> "TodGame":
+        return TodGame(
+            game_id=new_gid,
+            msg_key=self.msg_key,
+            game_type="tod",
+            host_db_id=self.host_db_id,
+            host_tg_id=self.host_tg_id,
+            host_name=self.host_name,
+            created_at=now_mono,
+            last_activity_at=now_mono,
+            players=[PlayerInfo(tg_id=self.host_tg_id, name=self.host_name)],
+            prompt_mode=self.prompt_mode,
+        )
+
 
 @dataclass
 class Connect4Game(BaseGameSession):
     opp_tg_id: int | None = None
     opp_name: str = ""
     phase: str = "lobby"  # "lobby" | "playing" | "finished"
+    first_turn_mode: str = "host"  # "host" | "guest" | "random"
     board: list[list[int]] = field(default_factory=lambda: [[0] * 7 for _ in range(6)])
     turn_slot: int = 1  # 1 = host (🔴), 2 = opp (🟡)
     total_moves: int = 0
     winner_slot: int | None = None
     is_draw: bool = False
+    surrendered_by_tg_id: int | None = None
+
+    def cycle_first_turn_mode(self, actor_tg_id: int) -> tuple[bool, str]:
+        if int(actor_tg_id) != self.host_tg_id:
+            return False, "⛔ فقط سازنده بازی می‌تواند تنظیمات را تغییر دهد."
+        if self.phase != "lobby":
+            return False, "این دوئل قبلاً شروع شده است."
+        order = ("host", "guest", "random")
+        idx = order.index(self.first_turn_mode) if self.first_turn_mode in order else 0
+        self.first_turn_mode = order[(idx + 1) % len(order)]
+        labels = {"host": "شروع: میزبان 🔴", "guest": "شروع: حریف 🟡", "random": "شروع: تصادفی 🎲"}
+        self.touch()
+        return True, labels[self.first_turn_mode]
 
     def join_opponent(self, tg_id: int, name: str) -> tuple[bool, str]:
         if self.phase != "lobby":
@@ -402,9 +624,15 @@ class Connect4Game(BaseGameSession):
         self.opp_tg_id = int(tg_id)
         self.opp_name = name or "حریف"
         self.phase = "playing"
-        self.turn_slot = 1
+        if self.first_turn_mode == "guest":
+            self.turn_slot = 2
+        elif self.first_turn_mode == "random":
+            self.turn_slot = _RNG.choice((1, 2))
+        else:
+            self.turn_slot = 1
         self.touch()
-        return True, "بازی شروع شد! نوبت 🔴 است."
+        starter_dot = "🔴" if self.turn_slot == 1 else "🟡"
+        return True, f"بازی شروع شد! نوبت {starter_dot} است."
 
     def _check_win(self, row: int, col: int, slot: int) -> bool:
         dirs = ((0, 1), (1, 0), (1, 1), (1, -1))
@@ -459,18 +687,64 @@ class Connect4Game(BaseGameSession):
         self.turn_slot = 2 if slot == 1 else 1
         return True, "حرکت ثبت شد!"
 
+    def surrender(self, actor_tg_id: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "دوئل در حال اجرا نیست."
+        uid = int(actor_tg_id)
+        if uid not in (self.host_tg_id, self.opp_tg_id):
+            return False, "شما بازیکن این دوئل نیستید."
+        self.surrendered_by_tg_id = uid
+        self.winner_slot = 2 if uid == self.host_tg_id else 1
+        self.phase = "finished"
+        self.finished = True
+        self.touch()
+        return True, "🏳️ تسلیم ثبت شد و حریف برنده اعلام گردید."
+
+    def create_rematch(self, new_gid: str, now_mono: float) -> "Connect4Game":
+        return Connect4Game(
+            game_id=new_gid,
+            msg_key=self.msg_key,
+            game_type="c4",
+            host_db_id=self.host_db_id,
+            host_tg_id=self.host_tg_id,
+            host_name=self.host_name,
+            created_at=now_mono,
+            last_activity_at=now_mono,
+            first_turn_mode=self.first_turn_mode,
+        )
+
 
 @dataclass
 class RpsGame(BaseGameSession):
     opp_tg_id: int | None = None
     opp_name: str = ""
     phase: str = "lobby"  # "lobby" | "playing" | "finished"
+    target_wins: int = 2  # 2 (Bo3), 3 (Bo5), 4 (Bo7), 1 (Bo1 free-play)
     round_num: int = 1
+    rounds_completed: int = 0
     host_score: int = 0
     opp_score: int = 0
     round_picks: dict[int, str] = field(default_factory=dict)  # tg_id -> "r" | "p" | "s"
     last_round_note: str = ""
     winner_tg_id: int | None = None
+    surrendered_by_tg_id: int | None = None
+
+    def cycle_target_wins(self, actor_tg_id: int) -> tuple[bool, str]:
+        if int(actor_tg_id) != self.host_tg_id:
+            return False, "⛔ فقط سازنده بازی می‌تواند تنظیمات را تغییر دهد."
+        if self.phase != "lobby":
+            return False, "این دوئل قبلاً شروع شده است."
+        order = (2, 3, 4, 1)
+        idx = order.index(self.target_wins) if self.target_wins in order else 0
+        self.target_wins = order[(idx + 1) % len(order)]
+        labels = {
+            2: "۳ دست (۲ برد)",
+            3: "۵ دست (۳ برد)",
+            4: "۷ دست (۴ برد)",
+            1: "تک‌دست (بازی آزاد)",
+        }
+        self.touch()
+        return True, f"فرمت دوئل: {labels[self.target_wins]}"
 
     def join_opponent(self, tg_id: int, name: str) -> tuple[bool, str]:
         if self.phase != "lobby":
@@ -514,12 +788,13 @@ class RpsGame(BaseGameSession):
             self.last_round_note = f"دست {self.round_num}: برد {self.opp_name} ({icons[m_opp]} > {icons[m_host]})"
 
         self.round_picks.clear()
-        if self.host_score >= 2:
+        self.rounds_completed += 1
+        if self.host_score >= self.target_wins:
             self.winner_tg_id = self.host_tg_id
             self.phase = "finished"
             self.finished = True
             return True, self.last_round_note
-        if self.opp_score >= 2:
+        if self.opp_score >= self.target_wins:
             self.winner_tg_id = int(self.opp_tg_id)
             self.phase = "finished"
             self.finished = True
@@ -528,20 +803,73 @@ class RpsGame(BaseGameSession):
         self.round_num += 1
         return True, self.last_round_note
 
+    def surrender(self, actor_tg_id: int) -> tuple[bool, str]:
+        if self.phase != "playing":
+            return False, "دوئل فعال نیست."
+        uid = int(actor_tg_id)
+        if uid not in (self.host_tg_id, self.opp_tg_id):
+            return False, "شما در این دوئل حضور ندارید."
+        self.surrendered_by_tg_id = uid
+        self.winner_tg_id = self.opp_tg_id if uid == self.host_tg_id else self.host_tg_id
+        self.phase = "finished"
+        self.finished = True
+        self.touch()
+        return True, "🏳️ تسلیم ثبت شد و حریف برنده گردید."
+
+    def create_rematch(self, new_gid: str, now_mono: float) -> "RpsGame":
+        return RpsGame(
+            game_id=new_gid,
+            msg_key=self.msg_key,
+            game_type="rps",
+            host_db_id=self.host_db_id,
+            host_tg_id=self.host_tg_id,
+            host_name=self.host_name,
+            created_at=now_mono,
+            last_activity_at=now_mono,
+            target_wins=self.target_wins,
+        )
+
 
 @dataclass
 class MinesGame(BaseGameSession):
     bet_amount: int = 50
     mines_count: int = 5
+    allow_free_play: bool = True
     mine_positions: frozenset[int] = field(default_factory=frozenset)
     opened_tiles: set[int] = field(default_factory=set)
     hit_mine: int | None = None
     cashed_out: bool = False
     payout_amount: int = 0
 
+    @property
+    def is_free_play(self) -> bool:
+        return self.bet_amount <= 0
+
     @classmethod
-    def create_board(cls, *, game_id: str, msg_key: str, host_db_id: int, host_tg_id: int, host_name: str, bet_amount: int, mines_count: int, now_mono: float) -> "MinesGame":
-        mines = frozenset(_RNG.sample(range(25), int(mines_count)))
+    def create_board(
+        cls,
+        *,
+        game_id: str,
+        msg_key: str,
+        host_db_id: int,
+        host_tg_id: int,
+        host_name: str,
+        bet_amount: int,
+        mines_count: int,
+        now_mono: float,
+        allow_free_play: bool = True,
+    ) -> "MinesGame":
+        bet = int(bet_amount)
+        mines_c = int(mines_count)
+        if mines_c not in MINES_COUNTS:
+            raise ValueError("تعداد مین نامعتبر است.")
+        if bet == MINES_FREE_BET:
+            if not allow_free_play:
+                raise ValueError("بازی آزاد در این مود فعال نیست.")
+        elif bet not in MINES_PAID_BETS:
+            raise ValueError("مبلغ شرط نامعتبر است.")
+
+        mines = frozenset(_RNG.sample(range(25), mines_c))
         return cls(
             game_id=game_id,
             msg_key=msg_key,
@@ -551,8 +879,9 @@ class MinesGame(BaseGameSession):
             host_name=host_name,
             created_at=now_mono,
             last_activity_at=now_mono,
-            bet_amount=int(bet_amount),
-            mines_count=int(mines_count),
+            bet_amount=bet,
+            mines_count=mines_c,
+            allow_free_play=allow_free_play,
             mine_positions=mines,
         )
 
@@ -594,9 +923,21 @@ class MinesGame(BaseGameSession):
             self.finished = True
             self.settled = True
             self.payout_amount = self.current_payout
+            if self.is_free_play:
+                return True, "auto_win", f"🏆 همه‌ی خانه‌های امن باز شد! رکورد ضریب: {self.current_multiplier:.2f}x"
             return True, "auto_win", f"🏆 همه‌ی خانه‌های امن باز شد! برداشت: {self.payout_amount:,} سکه"
 
         return True, "safe", f"💎 امن! ضریب فعلی: {self.current_multiplier:.2f}x"
+
+    def open_random_tile(self, tg_id: int) -> tuple[bool, str, str]:
+        if int(tg_id) != self.host_tg_id:
+            return False, "err", "⛔ این بازی متعلق به کاربر دیگری است."
+        if self.finished:
+            return False, "err", "این دست به پایان رسیده است."
+        unopened = [i for i in range(25) if i not in self.opened_tiles]
+        if not unopened:
+            return False, "err", "خانه‌ای برای باز کردن باقی نمانده است."
+        return self.open_tile(tg_id, _RNG.choice(unopened))
 
     def prepare_cashout(self, tg_id: int) -> tuple[bool, int, str]:
         if int(tg_id) != self.host_tg_id:
@@ -611,6 +952,8 @@ class MinesGame(BaseGameSession):
         self.settled = True
         self.payout_amount = payout
         self.touch()
+        if self.is_free_play:
+            return True, 0, f"🏁 رکورد {self.current_multiplier:.2f}x ثبت شد!"
         return True, payout, f"💰 {payout:,} سکه برداشت شد!"
 
     def prepare_cancel_refund(self, tg_id: int) -> tuple[bool, int, str]:
@@ -623,8 +966,10 @@ class MinesGame(BaseGameSession):
         self.cancelled = True
         self.finished = True
         self.settled = True
-        self.payout_amount = self.bet_amount
+        self.payout_amount = max(0, self.bet_amount)
         self.touch()
+        if self.is_free_play:
+            return True, 0, "↩️ بازی آزاد بسته شد."
         return True, self.bet_amount, f"↩️ بازی لغو شد و {self.bet_amount:,} سکه بازگشت."
 
 
@@ -677,9 +1022,18 @@ def evict_expired_games(now_mono: float | None = None) -> int:
 
 def register_game(game: BaseGameSession, now_mono: float | None = None) -> BaseGameSession:
     evict_expired_games(now_mono)
+    _cancelled_msg_keys.pop(game.msg_key, None)
     _games_by_id[game.game_id] = game
     _game_id_by_msg_key[game.msg_key] = game.game_id
     return game
+
+
+def unregister_game(game: BaseGameSession) -> None:
+    """حذف ایمن بازی از رجیستری پیش از rematch (پاک‌سازی msg_key و gid)."""
+    _games_by_id.pop(game.game_id, None)
+    if _game_id_by_msg_key.get(game.msg_key) == game.game_id:
+        _game_id_by_msg_key.pop(game.msg_key, None)
+    _cancelled_msg_keys.pop(game.msg_key, None)
 
 
 def new_game_id() -> str:

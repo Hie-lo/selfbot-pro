@@ -48,6 +48,7 @@ from core.games_engine import (
     mark_msg_cancelled,
     new_game_id,
     register_game,
+    unregister_game,
 )
 from database import db
 
@@ -96,8 +97,9 @@ async def _safe_edit(query, text: str, reply_markup: InlineKeyboardMarkup | None
 
 
 def _pips(score: int, target: int = 2) -> str:
-    filled = max(0, min(target, int(score)))
-    return ("🟢" * filled) + ("⚪" * (target - filled))
+    t = max(1, int(target))
+    filled = max(0, min(t, int(score)))
+    return ("🟢" * filled) + ("⚪" * (t - filled))
 
 
 _RPS_NOTE_WIN_RE = re.compile(r"^(دست \d+:\s*)برد (.+?) \((.+?) > (.+?)\)$")
@@ -151,9 +153,44 @@ def _format_reward_entry(
     return None
 
 
-# ═══════════════════════════════════════════════════
-# رندر متن و کیبورد کارت‌های ۵ بازی
-# ═══════════════════════════════════════════════════
+_TOD_MODE_LABELS = {
+    "mix": "ترکیبی",
+    "truth": "فقط حقیقت",
+    "dare": "فقط جرأت",
+}
+
+_RPS_FORMAT_LABELS = {
+    2: "۳ دست (۲ برد)",
+    3: "۵ دست (۳ برد)",
+    4: "۷ دست (۴ برد)",
+    1: "تک‌دست (بازی آزاد • بدون سکه)",
+}
+
+_C4_FIRST_TURN_LABELS = {
+    "host": "شروع: میزبان 🔴",
+    "guest": "شروع: حریف 🟡",
+    "random": "شروع: تصادفی 🎲",
+}
+
+
+def render_kick_menu_card(sub: str, g: SpyfallGame | TodGame) -> tuple[str, InlineKeyboardMarkup]:
+    title = "🕵️ اخراج از «جاسوس کیه؟»" if sub == "sp" else "🔥 اخراج از «جرأت یا حقیقت»"
+    targets = [p for p in g.players if p.tg_id != g.host_tg_id]
+    rows: list[list] = []
+    row: list = []
+    for p in targets:
+        bname = sanitize_plain_name(p.name, max_len=14)
+        row.append(styled_button(f"👢 {bname}", callback_data=f"gm:{sub}:kk:{g.game_id}:{p.tg_id}", style="danger"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([styled_button("🔙 بازگشت به بازی", callback_data=f"gm:{sub}:kb:{g.game_id}", style="primary")])
+    body = "<blockquote>▫️ بازیکن مورد نظر را برای اخراج انتخاب کنید (فقط سازنده بازی).</blockquote>"
+    if not targets:
+        body = "<blockquote>▫️ بازیکنی برای اخراج وجود ندارد.</blockquote>"
+    return f"👢 <b>{title}</b>\n\n{body}", InlineKeyboardMarkup(rows)
 
 
 def render_spyfall_lobby_card(
@@ -162,6 +199,8 @@ def render_spyfall_lobby_card(
     host_name: str = "میزبان",
     *,
     host_tg_id: int | None = None,
+    spy_count: int = 1,
+    gid: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     plist = players or [PlayerInfo(tg_id=0, name=host_name)]
     lines_p = []
@@ -170,25 +209,36 @@ def render_spyfall_lobby_card(
         crown = "👑 " if is_host else ""
         lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
     names_block = "\n".join(lines_p)
+    sc = 2 if int(spy_count) == 2 else 1
+    spy_hint = "۲ جاسوس (برای ۵+ نفر)" if sc == 2 else "۱ جاسوس"
     text = (
         f"🕵️ <b>جاسوس کیه؟</b> • ⏳ در انتظار بازیکن ({len(plist)}/8 نفر • حداقل ۳ نفر)\n\n"
         f"<blockquote>{names_block}</blockquote>\n\n"
-        "▫️ یک نفر مخفیانه <b>جاسوس</b> است و مکان را نمی‌داند.\n"
+        f"▫️ تنظیمات: <b>{spy_hint}</b> • یک یا دو نفر مکان را نمی‌دانند.\n"
         "🏆 برد: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
-    kb = InlineKeyboardMarkup([
+    rows = [
         [styled_button("🎮 پیوستن به بازی", callback_data=f"gm:sp:j:{host_db_id}", style="primary")],
-        [
-            styled_button("▶️ شروع بازی (۳+ نفر)", callback_data=f"gm:sp:s:{host_db_id}", style="success"),
-            styled_button("❌ لغو", callback_data=f"gm:sp:x:{host_db_id}", style="danger"),
-        ],
-    ])
-    return text, kb
+        [styled_button(f"🕵️ جاسوس: {sc} نفر", callback_data=f"gm:sp:opt:{host_db_id}")],
+    ]
+    bottom = [styled_button("▶️ شروع بازی (۳+ نفر)", callback_data=f"gm:sp:s:{host_db_id}", style="success")]
+    if gid and len(plist) > 1:
+        bottom.append(styled_button("👢 اخراج", callback_data=f"gm:sp:km:{gid}", style="danger"))
+    bottom.append(styled_button("❌ لغو", callback_data=f"gm:sp:x:{host_db_id}", style="danger"))
+    rows.append(bottom)
+    return text, InlineKeyboardMarkup(rows)
 
 
 def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_spyfall_lobby_card(g.host_db_id, g.players, g.host_name, host_tg_id=g.host_tg_id)
+        return render_spyfall_lobby_card(
+            g.host_db_id,
+            g.players,
+            g.host_name,
+            host_tg_id=g.host_tg_id,
+            spy_count=g.spy_count,
+            gid=g.game_id,
+        )
 
     gid = g.game_id
     if g.phase == "playing":
@@ -197,18 +247,20 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
             crown = "👑 " if p.tg_id == g.host_tg_id else ""
             lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
         names_block = "\n".join(lines_p)
+        sp_cnt = len(g.spy_tg_ids) if g.spy_tg_ids else 1
         text = (
-            f"🕵️ <b>جاسوس کیه؟</b> • 🔥 در حال گفتگو ({len(g.players)} نفر)\n\n"
+            f"🕵️ <b>جاسوس کیه؟</b> • 🔥 در حال گفتگو ({len(g.players)} نفر • {sp_cnt} جاسوس)\n\n"
             f"<blockquote>{names_block}</blockquote>\n\n"
             "▫️ نقش خود را مخفیانه ببینید و با پرس‌وجو جاسوس را پیدا کنید.\n"
             "▫️ وقتی آماده بودید، دکمه‌ی رای‌گیری را بزنید."
         )
+        ctrl_row = [styled_button("🗳 شروع رای‌گیری", callback_data=f"gm:sp:vo:{gid}", style="success")]
+        if len(g.players) > 1:
+            ctrl_row.append(styled_button("👢 اخراج", callback_data=f"gm:sp:km:{gid}", style="danger"))
+        ctrl_row.append(styled_button("❌ پایان/لغو", callback_data=f"gm:sp:x:{g.host_db_id}", style="danger"))
         kb = InlineKeyboardMarkup([
             [styled_button("👁 مشاهده نقش من", callback_data=f"gm:sp:r:{gid}", style="primary")],
-            [
-                styled_button("🗳 شروع رای‌گیری", callback_data=f"gm:sp:vo:{gid}", style="success"),
-                styled_button("❌ پایان/لغو", callback_data=f"gm:sp:x:{g.host_db_id}", style="danger"),
-            ],
+            ctrl_row,
         ])
         return text, kb
 
@@ -229,27 +281,40 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
                 row = []
         if row:
             rows.append(row)
-        rows.append([styled_button("🔒 بستن رای‌گیری (میزبان)", callback_data=f"gm:sp:vf:{gid}", style="primary")])
+        v_ctrl = [styled_button("🔒 بستن رای‌گیری (میزبان)", callback_data=f"gm:sp:vf:{gid}", style="primary")]
+        if len(g.players) > 1:
+            v_ctrl.append(styled_button("👢 اخراج", callback_data=f"gm:sp:km:{gid}", style="danger"))
+        rows.append(v_ctrl)
         return text, InlineKeyboardMarkup(rows)
 
-    raw_spy_name = next((p.name for p in g.players if p.tg_id == g.spy_tg_id), "جاسوس")
-    spy_name = sanitize_display_name(raw_spy_name)
+    spies = g.spy_tg_ids or ({g.spy_tg_id} if g.spy_tg_id is not None else set())
+    rematch_kb = InlineKeyboardMarkup([[styled_button("🔁 دست جدید", callback_data=f"gm:sp:rm:{gid}", style="primary")]])
+    if g.cancel_reason_notice:
+        parts = [
+            "🏁 <b>پایان بازی «جاسوس کیه؟»</b>",
+            f"<blockquote>{html.escape(g.cancel_reason_notice)}</blockquote>",
+        ]
+        return "\n\n".join(parts), rematch_kb
+
+    spy_names = [sanitize_display_name(p.name) for p in g.players if p.tg_id in spies]
+    spy_display = "، ".join(spy_names) if spy_names else sanitize_display_name("جاسوس")
     if g.spy_caught:
         outcome = "🎉 <b>جاسوس لو رفت! شهروندان برنده شدند.</b>"
     else:
         outcome = "😈 <b>جاسوس فرار کرد و برنده شد!</b>"
+    spy_lbl = "جاسوس‌ها" if len(spies) >= 2 else "جاسوس"
     parts = [
         "🏁 <b>پایان بازی «جاسوس کیه؟»</b>",
         outcome,
         (
-            f"<blockquote>🕵️ جاسوس: <b>{spy_name}</b>\n"
+            f"<blockquote>🕵️ {spy_lbl}: <b>{spy_display}</b>\n"
             f"📍 مکان: <b>{html.escape(g.location)}</b></blockquote>"
         ),
     ]
     rew = _render_rewards_block(reward_notes)
     if rew:
         parts.append(rew)
-    return "\n\n".join(parts), None
+    return "\n\n".join(parts), rematch_kb
 
 
 def render_tod_lobby_card(
@@ -258,6 +323,8 @@ def render_tod_lobby_card(
     host_name: str = "میزبان",
     *,
     host_tg_id: int | None = None,
+    prompt_mode: str = "mix",
+    gid: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     plist = players or [PlayerInfo(tg_id=0, name=host_name)]
     lines_p = []
@@ -266,24 +333,35 @@ def render_tod_lobby_card(
         crown = "👑 " if is_host else ""
         lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
     names_block = "\n".join(lines_p)
+    mode_lbl = _TOD_MODE_LABELS.get(prompt_mode, "ترکیبی")
     text = (
         f"🔥 <b>جرأت یا حقیقت گروهی</b> • ⏳ در انتظار بازیکن ({len(plist)}/10 نفر • حداقل ۲ نفر)\n\n"
         f"<blockquote>{names_block}</blockquote>\n\n"
+        f"▫️ حالت سوال: <b>{mode_lbl}</b>\n"
         "🪙 بعد از ۳ دور: میزبان <code>+30</code> سکه و اعضا <code>+20</code> سکه"
     )
-    kb = InlineKeyboardMarkup([
+    rows = [
         [styled_button("🎮 پیوستن به بازی", callback_data=f"gm:td:j:{host_db_id}", style="primary")],
-        [
-            styled_button("▶️ شروع بازی (۲+ نفر)", callback_data=f"gm:td:s:{host_db_id}", style="success"),
-            styled_button("❌ لغو", callback_data=f"gm:td:x:{host_db_id}", style="danger"),
-        ],
-    ])
-    return text, kb
+        [styled_button(f"🎭 حالت: {mode_lbl}", callback_data=f"gm:td:opt:{host_db_id}")],
+    ]
+    bottom = [styled_button("▶️ شروع بازی (۲+ نفر)", callback_data=f"gm:td:s:{host_db_id}", style="success")]
+    if gid and len(plist) > 1:
+        bottom.append(styled_button("👢 اخراج", callback_data=f"gm:td:km:{gid}", style="danger"))
+    bottom.append(styled_button("❌ لغو", callback_data=f"gm:td:x:{host_db_id}", style="danger"))
+    rows.append(bottom)
+    return text, InlineKeyboardMarkup(rows)
 
 
 def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_tod_lobby_card(g.host_db_id, g.players, g.host_name, host_tg_id=g.host_tg_id)
+        return render_tod_lobby_card(
+            g.host_db_id,
+            g.players,
+            g.host_name,
+            host_tg_id=g.host_tg_id,
+            prompt_mode=g.prompt_mode,
+            gid=g.game_id,
+        )
 
     gid = g.game_id
     if g.phase == "playing":
@@ -297,26 +375,42 @@ def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[
                 f"🎯 نوبت: <b>{cur_name}</b> • تکمیل‌شده: <code>{g.turns_completed}</code> • حداقل ۳ دور برای جایزه 🪙\n\n"
                 f"<blockquote>{kind_hdr}\n{html.escape(g.current_prompt)}</blockquote>"
             )
-            kb = InlineKeyboardMarkup([
+            kb_rows: list[list] = [
                 [styled_button("✅ انجام شد / نفر بعد", callback_data=f"gm:td:n:{gid}", style="success")],
-                [styled_button("🏁 پایان بازی", callback_data=f"gm:td:e:{gid}", style="danger")],
-            ])
-        else:
-            text = (
-                f"🔥 <b>جرأت یا حقیقت گروهی</b> • دور {turn_no}\n\n"
-                f"<blockquote>🎯 نوبت: <b>{cur_name}</b>\n"
-                f"📊 دورهای تکمیل‌شده: <code>{g.turns_completed}</code> • حداقل ۳ دور برای جایزه 🪙</blockquote>\n\n"
-                f"👇 <b>{cur_name}</b> حقیقت یا جرأت را انتخاب کند:"
-            )
-            kb = InlineKeyboardMarkup([
-                [
-                    styled_button("💬 حقیقت", callback_data=f"gm:td:t:{gid}", style="primary"),
-                    styled_button("🔥 جرأت", callback_data=f"gm:td:d:{gid}", style="danger"),
-                ],
-                [styled_button("🏁 پایان بازی", callback_data=f"gm:td:e:{gid}")],
-            ])
-        return text, kb
+            ]
+            mid_row: list = []
+            if not g.rerolled_this_turn:
+                mid_row.append(styled_button("🔄 تعویض سوال", callback_data=f"gm:td:rr:{gid}", style="primary"))
+            mid_row.append(styled_button("⏭ نفر بعدی", callback_data=f"gm:td:sk:{gid}"))
+            kb_rows.append(mid_row)
+            ctrl_row: list = []
+            if len(g.players) > 1:
+                ctrl_row.append(styled_button("👢 اخراج", callback_data=f"gm:td:km:{gid}", style="danger"))
+            ctrl_row.append(styled_button("🏁 پایان بازی", callback_data=f"gm:td:e:{gid}", style="danger"))
+            kb_rows.append(ctrl_row)
+            return text, InlineKeyboardMarkup(kb_rows)
 
+        mode_lbl = _TOD_MODE_LABELS.get(g.prompt_mode, "ترکیبی")
+        text = (
+            f"🔥 <b>جرأت یا حقیقت گروهی</b> • دور {turn_no}\n\n"
+            f"<blockquote>🎯 نوبت: <b>{cur_name}</b>\n"
+            f"📊 دورهای تکمیل‌شده: <code>{g.turns_completed}</code> • حالت: <b>{mode_lbl}</b></blockquote>\n\n"
+            f"👇 <b>{cur_name}</b> انتخاب کند:"
+        )
+        pick_row = []
+        if g.prompt_mode in ("mix", "truth"):
+            pick_row.append(styled_button("💬 حقیقت", callback_data=f"gm:td:t:{gid}", style="primary"))
+        if g.prompt_mode in ("mix", "dare"):
+            pick_row.append(styled_button("🔥 جرأت", callback_data=f"gm:td:d:{gid}", style="danger"))
+        kb_rows = [pick_row]
+        ctrl_row = [styled_button("⏭ نفر بعدی", callback_data=f"gm:td:sk:{gid}")]
+        if len(g.players) > 1:
+            ctrl_row.append(styled_button("👢 اخراج", callback_data=f"gm:td:km:{gid}", style="danger"))
+        ctrl_row.append(styled_button("🏁 پایان بازی", callback_data=f"gm:td:e:{gid}"))
+        kb_rows.append(ctrl_row)
+        return text, InlineKeyboardMarkup(kb_rows)
+
+    rematch_kb = InlineKeyboardMarkup([[styled_button("🔁 دور جدید", callback_data=f"gm:td:rm:{gid}", style="primary")]])
     parts = [
         "🏁 <b>پایان جرأت یا حقیقت</b>",
         (
@@ -324,24 +418,34 @@ def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[
             f"👥 بازیکنان: <code>{len(g.players)}</code> نفر</blockquote>"
         ),
     ]
-    if g.turns_completed < 3:
+    if g.cancel_reason_notice:
+        parts.append(f"<blockquote>{html.escape(g.cancel_reason_notice)}</blockquote>")
+    elif g.turns_completed < 3:
         parts.append("ℹ️ برای دریافت جایزه حداقل ۳ دور کامل لازم بود.")
     rew = _render_rewards_block(reward_notes)
     if rew:
         parts.append(rew)
-    return "\n\n".join(parts), None
+    return "\n\n".join(parts), rematch_kb
 
 
-def render_c4_lobby_card(host_db_id: int, host_name: str = "میزبان") -> tuple[str, InlineKeyboardMarkup]:
+def render_c4_lobby_card(
+    host_db_id: int,
+    host_name: str = "میزبان",
+    *,
+    first_turn_mode: str = "host",
+) -> tuple[str, InlineKeyboardMarkup]:
     p1 = sanitize_display_name(host_name)
+    turn_lbl = _C4_FIRST_TURN_LABELS.get(first_turn_mode, "شروع: میزبان 🔴")
     text = (
         "🔴 <b>چهار در یک ردیف</b> • ⏳ در انتظار حریف\n\n"
         f"<blockquote>🔴 بازیکن ۱: <b>{p1}</b>\n"
         "🟡 بازیکن ۲: <i>در انتظار بازیکن دوم…</i></blockquote>\n\n"
+        f"▫️ نوبت اول: <b>{turn_lbl}</b>\n"
         "🏆 برد: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("🟡 پیوستن و شروع دوئل", callback_data=f"gm:c4:j:{host_db_id}", style="success")],
+        [styled_button(f"🎯 {turn_lbl}", callback_data=f"gm:c4:opt:{host_db_id}")],
         [styled_button("❌ لغو", callback_data=f"gm:c4:x:{host_db_id}", style="danger")],
     ])
     return text, kb
@@ -349,7 +453,7 @@ def render_c4_lobby_card(host_db_id: int, host_name: str = "میزبان") -> tu
 
 def render_c4_card(g: Connect4Game, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_c4_lobby_card(g.host_db_id, g.host_name)
+        return render_c4_lobby_card(g.host_db_id, g.host_name, first_turn_mode=g.first_turn_mode)
 
     cell_map = {0: "⚪", 1: "🔴", 2: "🟡"}
     board_rows = ["1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣"]
@@ -372,7 +476,8 @@ def render_c4_card(g: Connect4Game, reward_notes: list[str] | None = None) -> tu
             styled_button(f"{c + 1}⬇️", callback_data=f"gm:c4:m:{g.game_id}:{c}")
             for c in range(7)
         ]
-        return text, InlineKeyboardMarkup([col_btns])
+        sur_row = [styled_button("🏳️ تسلیم", callback_data=f"gm:c4:sr:{g.game_id}", style="danger")]
+        return text, InlineKeyboardMarkup([col_btns, sur_row])
 
     if g.winner_slot == 1:
         res_line = f"🏆 <b>برنده: 🔴 {p1}</b>"
@@ -390,24 +495,41 @@ def render_c4_card(g: Connect4Game, reward_notes: list[str] | None = None) -> tu
         ),
         res_line,
     ]
+    if g.surrendered_by_tg_id is not None:
+        sur_name = p1 if g.surrendered_by_tg_id == g.host_tg_id else p2
+        parts.append(f"🏳️ با انصراف <b>{sur_name}</b> به پایان رسید.")
     if g.winner_slot is not None and g.total_moves < 7:
         parts.append("ℹ️ برد زیر ۷ حرکت بدون جایزه است.")
     rew = _render_rewards_block(reward_notes)
     if rew:
         parts.append(rew)
-    return "\n\n".join(parts), None
+    rematch_kb = InlineKeyboardMarkup([[styled_button("🔁 دست جدید", callback_data=f"gm:c4:rm:{g.game_id}", style="primary")]])
+    return "\n\n".join(parts), rematch_kb
 
 
-def render_rps_lobby_card(host_db_id: int, host_name: str = "میزبان") -> tuple[str, InlineKeyboardMarkup]:
+def render_rps_lobby_card(
+    host_db_id: int,
+    host_name: str = "میزبان",
+    *,
+    target_wins: int = 2,
+) -> tuple[str, InlineKeyboardMarkup]:
     p1 = sanitize_display_name(host_name)
+    tw = target_wins if target_wins in (1, 2, 3, 4) else 2
+    fmt_lbl = _RPS_FORMAT_LABELS[tw]
+    reward_line = (
+        "🆓 تک‌دست (بازی آزاد • بدون سکه)"
+        if tw == 1
+        else f"🏆 فرمت <b>{fmt_lbl}</b>: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
+    )
     text = (
         "✂️ <b>دوئل سنگ‌کاغذقیچی</b> • ⏳ در انتظار حریف\n\n"
         f"<blockquote>🔴 میزبان: <b>{p1}</b>\n"
         "🔵 حریف: <i>در انتظار بازیکن دوم…</i></blockquote>\n\n"
-        "🏆 برد ۲ از ۳: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
+        f"{reward_line}"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("⚔️ پذیرش دوئل", callback_data=f"gm:rp:j:{host_db_id}", style="success")],
+        [styled_button(f"⚙️ فرمت: {fmt_lbl}", callback_data=f"gm:rp:opt:{host_db_id}")],
         [styled_button("❌ لغو", callback_data=f"gm:rp:x:{host_db_id}", style="danger")],
     ])
     return text, kb
@@ -415,33 +537,39 @@ def render_rps_lobby_card(host_db_id: int, host_name: str = "میزبان") -> t
 
 def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_rps_lobby_card(g.host_db_id, g.host_name)
+        return render_rps_lobby_card(g.host_db_id, g.host_name, target_wins=g.target_wins)
 
     p1 = sanitize_display_name(g.host_name)
     p2 = sanitize_display_name(g.opp_name or "حریف")
+    tw = g.target_wins if g.target_wins in (1, 2, 3, 4) else 2
+    max_rounds = {1: 1, 2: 3, 3: 5, 4: 7}[tw]
 
     if g.phase == "playing":
         h_status = "🔒 انتخاب شد" if g.host_tg_id in g.round_picks else "⏳ در انتظار"
         o_status = "🔒 انتخاب شد" if g.opp_tg_id in g.round_picks else "⏳ در انتظار"
         board = (
-            f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score)} • {h_status}\n"
-            f"🔵 <b>{p2}</b>  {_pips(g.opp_score)} • {o_status}</blockquote>"
+            f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score, tw)} • {h_status}\n"
+            f"🔵 <b>{p2}</b>  {_pips(g.opp_score, tw)} • {o_status}</blockquote>"
         )
-        parts = [f"✂️ <b>دوئل سنگ‌کاغذقیچی</b> • 🔥 دست {g.round_num} از ۳", board]
+        mode_tag = "🆓 بازی آزاد (بدون سکه)" if tw == 1 else f"🔥 دست {g.round_num} از {max_rounds}"
+        parts = [f"✂️ <b>دوئل سنگ‌کاغذقیچی</b> • {mode_tag}", board]
         if g.last_round_note:
             parts.append(f"<i>{_format_rps_round_note(g.last_round_note)}</i>")
         parts.append("👇 حرکت خود را مخفیانه انتخاب کنید:")
-        kb = InlineKeyboardMarkup([[
-            styled_button("🪨 سنگ", callback_data=f"gm:rp:m:{g.game_id}:r"),
-            styled_button("📄 کاغذ", callback_data=f"gm:rp:m:{g.game_id}:p"),
-            styled_button("✂️ قیچی", callback_data=f"gm:rp:m:{g.game_id}:s"),
-        ]])
+        kb = InlineKeyboardMarkup([
+            [
+                styled_button("🪨 سنگ", callback_data=f"gm:rp:m:{g.game_id}:r"),
+                styled_button("📄 کاغذ", callback_data=f"gm:rp:m:{g.game_id}:p"),
+                styled_button("✂️ قیچی", callback_data=f"gm:rp:m:{g.game_id}:s"),
+            ],
+            [styled_button("🏳️ تسلیم", callback_data=f"gm:rp:sr:{g.game_id}", style="danger")],
+        ])
         return "\n\n".join(parts), kb
 
     w_name = p1 if g.winner_tg_id == g.host_tg_id else p2
     board = (
-        f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score)} ({g.host_score})\n"
-        f"🔵 <b>{p2}</b>  {_pips(g.opp_score)} ({g.opp_score})</blockquote>"
+        f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score, tw)} ({g.host_score})\n"
+        f"🔵 <b>{p2}</b>  {_pips(g.opp_score, tw)} ({g.opp_score})</blockquote>"
     )
     parts = [
         "🏁 <b>پایان دوئل سنگ‌کاغذقیچی</b>",
@@ -450,10 +578,21 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
     ]
     if g.last_round_note:
         parts.append(f"<i>{_format_rps_round_note(g.last_round_note)}</i>")
+    if g.surrendered_by_tg_id is not None:
+        sur_name = p1 if g.surrendered_by_tg_id == g.host_tg_id else p2
+        if tw == 1:
+            parts.append(f"🏳️ با انصراف <b>{sur_name}</b> (بازی آزاد • بدون سکه).")
+        elif g.rounds_completed < 1:
+            parts.append(f"🏳️ با انصراف زودهنگام <b>{sur_name}</b> (بدون جایزه).")
+        else:
+            parts.append(f"🏳️ با انصراف <b>{sur_name}</b> به پایان رسید.")
+    elif tw == 1:
+        parts.append("🆓 بازی آزاد تک‌دست (بدون سکه).")
     rew = _render_rewards_block(reward_notes)
     if rew:
         parts.append(rew)
-    return "\n\n".join(parts), None
+    rematch_kb = InlineKeyboardMarkup([[styled_button("🔁 دست جدید", callback_data=f"gm:rp:rm:{g.game_id}", style="primary")]])
+    return "\n\n".join(parts), rematch_kb
 
 
 def render_mines_config_card(
@@ -465,30 +604,42 @@ def render_mines_config_card(
 ) -> tuple[str, InlineKeyboardMarkup]:
     owner = sanitize_display_name(owner_name)
     bal_seg = f"  |  🪙 موجودی: <code>{int(balance):,}</code>" if balance is not None else ""
+    if int(bet) == 0:
+        stat_line = f"🆓 حالت: <b>بازی آزاد (بدون سکه)</b>  |  💣 بمب: <code>{mines}</code>{bal_seg}"
+    else:
+        stat_line = f"💰 شرط: <code>{bet:,}</code> سکه  |  💣 بمب: <code>{mines}</code>{bal_seg}"
+
     text = (
         f"💣 <b>مین‌روب شرطی</b> • <b>{owner}</b>\n\n"
-        f"<blockquote>💰 شرط: <code>{bet:,}</code> سکه  |  💣 بمب: <code>{mines}</code>{bal_seg}</blockquote>\n\n"
+        f"<blockquote>{stat_line}</blockquote>\n\n"
         "👇 مبلغ شرط و تعداد بمب را انتخاب و بازی را شروع کنید:"
     )
-    bet_row = [
-        styled_button(
-            f"{'✅ ' if b == bet else ''}{b}",
+
+    def _bet_btn(b: int):
+        label = "🆓 بازی آزاد" if b == 0 else f"{b} 🪙"
+        if b == bet:
+            label = f"✅ {label}" if b > 0 else "✅ 🆓 بازی آزاد"
+        return styled_button(
+            label,
             callback_data=f"gm:mn:c:{b}:{mines}:{owner_db_id}",
+            style="primary" if (b == 0 and bet == 0) else None,
         )
-        for b in MINES_BETS
-    ]
+
+    bet_row1 = [_bet_btn(0), _bet_btn(25), _bet_btn(50)]
+    bet_row2 = [_bet_btn(100), _bet_btn(250), _bet_btn(500)]
     mine_row = [
         styled_button(
-            f"{'✅ ' if m == mines else ''}{m}💣",
+            f"{'✅ ' if m == mines else ''}💣 {m}",
             callback_data=f"gm:mn:c:{bet}:{m}:{owner_db_id}",
         )
         for m in MINES_COUNTS
     ]
+    start_lbl = "🎮 شروع بازی آزاد" if int(bet) == 0 else f"🎲 شروع بازی ({bet:,} سکه)"
     act_row = [
-        styled_button(f"🎲 شروع بازی ({bet} سکه)", callback_data=f"gm:mn:g:{bet}:{mines}:{owner_db_id}", style="success"),
+        styled_button(start_lbl, callback_data=f"gm:mn:g:{bet}:{mines}:{owner_db_id}", style="success"),
         styled_button("❌ بستن", callback_data=f"gm:mn:k:{owner_db_id}", style="danger"),
     ]
-    return text, InlineKeyboardMarkup([bet_row, mine_row, act_row])
+    return text, InlineKeyboardMarkup([bet_row1, bet_row2, mine_row, act_row])
 
 
 def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -497,11 +648,18 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
     if not g.finished:
         mult = g.current_multiplier
         payout = g.current_payout
-        text = (
-            f"💣 <b>مین‌روب شرطی</b> • <b>{owner}</b>\n"
-            f"<blockquote>💰 شرط: <code>{g.bet_amount:,}</code> | 💣 بمب: <code>{g.mines_count}</code> | 💎 سالم: <code>{g.safe_opened}</code>\n"
-            f"📈 ضریب: <code>{mult:.2f}x</code> | 🪙 برداشت: <code>{payout:,}</code> سکه</blockquote>"
-        )
+        if g.is_free_play:
+            text = (
+                f"💣 <b>مین‌روب</b> • <b>{owner}</b>\n"
+                f"<blockquote>🆓 بازی آزاد (بدون سکه) | 💣 بمب: <code>{g.mines_count}</code>\n"
+                f"💎 سالم: <code>{g.safe_opened}</code> | 📈 ضریب: <code>{mult:.2f}x</code></blockquote>"
+            )
+        else:
+            text = (
+                f"💣 <b>مین‌روب شرطی</b> • <b>{owner}</b>\n"
+                f"<blockquote>💰 شرط: <code>{g.bet_amount:,}</code> | 💣 بمب: <code>{g.mines_count}</code> | 💎 سالم: <code>{g.safe_opened}</code>\n"
+                f"📈 ضریب: <code>{mult:.2f}x</code> | 🪙 برداشت: <code>{payout:,}</code> سکه</blockquote>"
+            )
         rows: list[list] = []
         for r in range(5):
             row = []
@@ -512,10 +670,20 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
                 else:
                     row.append(styled_button("⬜", callback_data=f"gm:mn:o:{gid}:{idx}"))
             rows.append(row)
-        if g.safe_opened == 0:
-            rows.append([styled_button(f"❌ انصراف و بازگشت {g.bet_amount:,} سکه", callback_data=f"gm:mn:x:{gid}", style="danger")])
+
+        if g.is_free_play:
+            left_btn = (
+                styled_button("❌ بستن بازی", callback_data=f"gm:mn:x:{gid}", style="danger")
+                if g.safe_opened == 0
+                else styled_button(f"🏁 ثبت رکورد ({mult:.2f}x)", callback_data=f"gm:mn:w:{gid}", style="success")
+            )
         else:
-            rows.append([styled_button(f"💰 برداشت {payout:,} سکه", callback_data=f"gm:mn:w:{gid}", style="success")])
+            left_btn = (
+                styled_button("❌ انصراف و بازگشت سکه", callback_data=f"gm:mn:x:{gid}", style="danger")
+                if g.safe_opened == 0
+                else styled_button(f"💰 برداشت {payout:,} سکه", callback_data=f"gm:mn:w:{gid}", style="success")
+            )
+        rows.append([left_btn, styled_button("🎲 خانه تصادفی", callback_data=f"gm:mn:rnd:{gid}", style="primary")])
         return text, InlineKeyboardMarkup(rows)
 
     grid_lines = []
@@ -534,23 +702,33 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
         grid_lines.append("".join(cells))
     grid_str = "\n".join(grid_lines)
 
-    if g.cancelled:
-        status_hdr = f"↩️ <b>انصراف از بازی</b> — <code>{g.bet_amount:,}</code> سکه بازگشت."
-    elif g.cashed_out:
-        profit = g.payout_amount - g.bet_amount
-        status_hdr = (
-            f"🏆 <b>برداشت موفق!</b> سود: <code>+{profit:,}</code> سکه "
-            f"(کل: <code>{g.payout_amount:,}</code>)"
-        )
+    if g.is_free_play:
+        if g.cancelled:
+            status_hdr = "↩️ <b>بازی آزاد بسته شد.</b>"
+        elif g.cashed_out:
+            status_hdr = f"🏆 <b>رکورد ثبت شد!</b> ضریب: <code>{g.current_multiplier:.2f}x</code> (بدون سکه)"
+        else:
+            status_hdr = "💥 <b>انفجار در بازی آزاد!</b> (بدون کسر سکه)"
+        bal_seg = ""
     else:
-        status_hdr = f"💥 <b>انفجار!</b> باخت: <code>-{g.bet_amount:,}</code> سکه"
+        if g.cancelled:
+            status_hdr = f"↩️ <b>انصراف از بازی</b> — <code>{g.bet_amount:,}</code> سکه بازگشت."
+        elif g.cashed_out:
+            profit = g.payout_amount - g.bet_amount
+            status_hdr = (
+                f"🏆 <b>برداشت موفق!</b> سود: <code>+{profit:,}</code> سکه "
+                f"(کل: <code>{g.payout_amount:,}</code>)"
+            )
+        else:
+            status_hdr = f"💥 <b>انفجار!</b> باخت: <code>-{g.bet_amount:,}</code> سکه"
+        bal_seg = f"\n💳 موجودی: <code>{int(final_balance):,}</code> سکه" if final_balance is not None else ""
 
-    bal_seg = f"\n💳 موجودی: <code>{int(final_balance):,}</code> سکه" if final_balance is not None else ""
+    rematch_kb = InlineKeyboardMarkup([[styled_button("🔁 بازی مجدد", callback_data=f"gm:mn:rm:{gid}", style="primary")]])
     return (
         f"💣 <b>پایان مین‌روب</b> • <b>{owner}</b>\n"
         f"{grid_str}\n"
         f"{status_hdr}{bal_seg}"
-    ), None
+    ), rematch_kb
 
 
 # ═══════════════════════════════════════════════════
@@ -731,9 +909,11 @@ async def _settle_spyfall_rewards(g: SpyfallGame) -> list[str]:
         return []
     g.settled = True
     notes: list[str] = []
+    spies = g.spy_tg_ids or ({g.spy_tg_id} if g.spy_tg_id is not None else set())
     opp_key = "spy:" + ",".join(str(x) for x in sorted(g.player_ids()))
     for p in g.players:
-        won = (p.tg_id != g.spy_tg_id) if g.spy_caught else (p.tg_id == g.spy_tg_id)
+        is_spy = p.tg_id in spies
+        won = (not is_spy) if g.spy_caught else is_spy
         is_host = (p.tg_id == g.host_tg_id)
         pts = (loyalty.GAME_REWARD_COMPETITIVE_WIN if won else 0) + (loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0)
         res = await loyalty.grant_game_reward(
@@ -819,6 +999,10 @@ async def _settle_rps_rewards(g: RpsGame) -> list[str]:
     if g.settled:
         return []
     g.settled = True
+    if g.target_wins == 1:
+        return []
+    if g.surrendered_by_tg_id is not None and g.rounds_completed < 1:
+        return []
     notes: list[str] = []
     pairs = [
         (g.host_tg_id, g.host_name, str(g.opp_tg_id), g.winner_tg_id == g.host_tg_id),
@@ -843,70 +1027,139 @@ async def _settle_rps_rewards(g: RpsGame) -> list[str]:
     return notes
 
 
+async def _get_or_create_lobby_unlocked(
+    game_type: str,
+    host_db_id: int,
+    msg_key: str,
+) -> tuple[object | None, str | None]:
+    """ایجاد/بازیابی لابی وقتی فراخواننده از قبل `get_creation_lock(msg_key)` را در اختیار دارد."""
+    existing = get_game_by_msg_key(msg_key)
+    if existing is not None:
+        return existing, None
+
+    if is_msg_cancelled(msg_key):
+        return None, "⏳ این بازی قبلاً لغو شده است."
+
+    host_user = await db.get_user_by_id(int(host_db_id))
+    if host_user is None or bool(host_user.get("is_banned")):
+        return None, "⛔ میزبان این بازی در سیستم یافت نشد."
+    if not await _is_inline_games_enabled(int(host_db_id)):
+        return None, "⛔ این قابلیت برای میزبان فعال نیست."
+
+    host_tg = int(host_user["telegram_id"])
+    host_name = (host_user.get("first_name") or "").strip() or (
+        f"@{host_user['username']}" if host_user.get("username") else "میزبان"
+    )
+    now = time.monotonic()
+    gid = new_game_id()
+
+    if game_type == "sp":
+        g = SpyfallGame(
+            game_id=gid, msg_key=msg_key, game_type="spyfall",
+            host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            created_at=now, last_activity_at=now,
+            players=[PlayerInfo(tg_id=host_tg, name=host_name)],
+        )
+    elif game_type == "td":
+        g = TodGame(
+            game_id=gid, msg_key=msg_key, game_type="tod",
+            host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            created_at=now, last_activity_at=now,
+            players=[PlayerInfo(tg_id=host_tg, name=host_name)],
+        )
+    elif game_type == "c4":
+        g = Connect4Game(
+            game_id=gid, msg_key=msg_key, game_type="c4",
+            host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            created_at=now, last_activity_at=now,
+        )
+    elif game_type == "rp":
+        g = RpsGame(
+            game_id=gid, msg_key=msg_key, game_type="rps",
+            host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            created_at=now, last_activity_at=now,
+        )
+    else:
+        return None, "❌ نوع بازی نامعتبر است."
+
+    register_game(g, now_mono=now)
+    return g, None
+
+
 async def _ensure_lobby_game(
     game_type: str,
     host_db_id: int,
     msg_key: str,
 ) -> tuple[object | None, str | None]:
-    """
-    ایجاد ایمن لابی تحت قفل `msg_key` با بازیابی خودکار اطلاعات میزبان از DB
-    حتی اگر اولین کلیک توسط حریف انجام شود (نه میزبان).
-    """
+    """ایجاد ایمن لابی تحت قفل `msg_key` با بازیابی خودکار اطلاعات میزبان از DB."""
     if is_msg_cancelled(msg_key):
         return None, "⏳ این بازی قبلاً لغو شده است."
+    async with get_creation_lock(msg_key):
+        return await _get_or_create_lobby_unlocked(game_type, host_db_id, msg_key)
+
+
+def _render_by_sub(sub: str, g, reward_notes: list[str] | None = None):
+    if sub == "sp":
+        return render_spyfall_card(g, reward_notes)
+    if sub == "td":
+        return render_tod_card(g, reward_notes)
+    if sub == "c4":
+        return render_c4_card(g, reward_notes)
+    if sub == "rp":
+        return render_rps_card(g, reward_notes)
+    return "", None
+
+
+async def _handle_multiplayer_rematch(query, sub: str, gid: str, msg_key: str, actor_tg: int) -> None:
+    expected_cls = {"sp": SpyfallGame, "td": TodGame, "c4": Connect4Game, "rp": RpsGame}.get(sub)
+    if expected_cls is None or not isinstance(get_game(gid), expected_cls):
+        await query.answer("⏳ این بازی منقضی شده است؛ یک بازی جدید باز کنید.", show_alert=True)
+        return
 
     async with get_creation_lock(msg_key):
-        existing = get_game_by_msg_key(msg_key)
-        if existing is not None:
-            return existing, None
+        old = get_game(gid)
+        if not isinstance(old, expected_cls):
+            await query.answer("⏳ این بازی منقضی شده است؛ یک بازی جدید باز کنید.", show_alert=True)
+            return
+        async with old.lock:
+            if actor_tg != old.host_tg_id:
+                await query.answer("⛔ فقط سازنده بازی می‌تواند دست جدید بسازد.", show_alert=True)
+                return
+            if not old.finished:
+                await query.answer("این بازی هنوز به پایان نرسیده است.", show_alert=True)
+                return
+            new_gid = new_game_id()
+            new_g = old.create_rematch(new_gid, time.monotonic())
+            unregister_game(old)
+            register_game(new_g, now_mono=new_g.created_at)
 
-        if is_msg_cancelled(msg_key):
-            return None, "⏳ این بازی قبلاً لغو شده است."
+    t_txt, t_kb = _render_by_sub(sub, new_g)
+    await query.answer("🔁 لابی جدید آماده شد!")
+    await _safe_edit(query, t_txt, t_kb)
 
-        host_user = await db.get_user_by_id(int(host_db_id))
-        if host_user is None or bool(host_user.get("is_banned")):
-            return None, "⛔ میزبان این بازی در سیستم یافت نشد."
-        if not await _is_inline_games_enabled(int(host_db_id)):
-            return None, "⛔ این قابلیت برای میزبان فعال نیست."
 
-        host_tg = int(host_user["telegram_id"])
-        host_name = (host_user.get("first_name") or "").strip() or (
-            f"@{host_user['username']}" if host_user.get("username") else "میزبان"
-        )
-        now = time.monotonic()
-        gid = new_game_id()
-
-        if game_type == "sp":
-            g = SpyfallGame(
-                game_id=gid, msg_key=msg_key, game_type="spyfall",
-                host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
-                created_at=now, last_activity_at=now,
-                players=[PlayerInfo(tg_id=host_tg, name=host_name)],
-            )
-        elif game_type == "td":
-            g = TodGame(
-                game_id=gid, msg_key=msg_key, game_type="tod",
-                host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
-                created_at=now, last_activity_at=now,
-                players=[PlayerInfo(tg_id=host_tg, name=host_name)],
-            )
-        elif game_type == "c4":
-            g = Connect4Game(
-                game_id=gid, msg_key=msg_key, game_type="c4",
-                host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
-                created_at=now, last_activity_at=now,
-            )
-        elif game_type == "rp":
-            g = RpsGame(
-                game_id=gid, msg_key=msg_key, game_type="rps",
-                host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
-                created_at=now, last_activity_at=now,
-            )
-        else:
-            return None, "❌ نوع بازی نامعتبر است."
-
-        register_game(g, now_mono=now)
-        return g, None
+async def _apply_mines_open_result(
+    query,
+    g: MinesGame,
+    actor_tg: int,
+    ok: bool,
+    kind: str,
+    msg: str,
+) -> None:
+    if not ok:
+        await query.answer(msg, show_alert=True)
+        return
+    final_bal = None
+    if not g.is_free_play:
+        if kind == "auto_win":
+            res = await loyalty.settle_mines_cashout(actor_tg, g.payout_amount, is_win=True)
+            final_bal = int(res["balance"])
+        elif kind == "boom":
+            u_now = await db.get_user(actor_tg)
+            final_bal = int((u_now or {}).get("loyalty_points") or 0)
+    await query.answer(msg, show_alert=(kind in ("boom", "auto_win")))
+    t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
+    await _safe_edit(query, t_txt, t_kb)
 
 
 async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -956,6 +1209,47 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer("❌ دستور نامعتبر", show_alert=True)
         return
     act = parts[2]
+
+    # ── تنظیمات پیش‌لابی مشترک (`gm:<sp|td|c4|rp>:opt:<host_uid>`) ──
+    if act == "opt" and sub in ("sp", "td", "c4", "rp") and len(parts) == 4:
+        try:
+            host_uid = int(parts[3])
+        except ValueError:
+            await query.answer("❌ شناسه نامعتبر", show_alert=True)
+            return
+        if is_msg_cancelled(msg_key):
+            await query.answer("⏳ این بازی قبلاً لغو شده است.", show_alert=True)
+            return
+        async with get_creation_lock(msg_key):
+            g, err = await _get_or_create_lobby_unlocked(sub, host_uid, msg_key)
+            if err or g is None:
+                await query.answer(err or "⏳ این بازی فعال نیست.", show_alert=True)
+                return
+            async with g.lock:
+                if actor_tg != g.host_tg_id:
+                    await query.answer("⛔ فقط سازنده بازی می‌تواند تنظیمات را تغییر دهد.", show_alert=True)
+                    return
+                if getattr(g, "phase", None) != "lobby":
+                    await query.answer("این بازی قبلاً شروع شده است.", show_alert=True)
+                    return
+                if sub == "sp":
+                    ok, msg = g.toggle_spy_count(actor_tg)
+                elif sub == "td":
+                    ok, msg = g.cycle_prompt_mode(actor_tg)
+                elif sub == "c4":
+                    ok, msg = g.cycle_first_turn_mode(actor_tg)
+                else:
+                    ok, msg = g.cycle_target_wins(actor_tg)
+                await query.answer(msg, show_alert=not ok)
+                if ok:
+                    t_txt, t_kb = _render_by_sub(sub, g)
+                    await _safe_edit(query, t_txt, t_kb)
+        return
+
+    # ── Rematch مشترک (`gm:<sp|td|c4|rp>:rm:<gid>`) ──
+    if act == "rm" and sub in ("sp", "td", "c4", "rp") and len(parts) == 4:
+        await _handle_multiplayer_rematch(query, sub, parts[3], msg_key, actor_tg)
+        return
 
     # ── ۱) جاسوس کیه؟ (`gm:sp:...`) ──
     if sub == "sp":
@@ -1014,7 +1308,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await _safe_edit(query, t_txt, t_kb)
             return
 
-        if act in ("r", "vo", "vf", "v") and len(parts) >= 4:
+        if act in ("r", "vo", "vf", "v", "km", "kb", "kk") and len(parts) >= 4:
             gid = parts[3]
             g = get_game(gid)
             if not isinstance(g, SpyfallGame):
@@ -1023,10 +1317,40 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
             async with g.lock:
                 if act == "r":
-                    ok_role, secret_txt = g.get_secret_role_alert(actor_tg)
-                    if ok_role and actor_tg == g.spy_tg_id:
-                        secret_txt = "🕵️ شما جاسوس هستید!\nمکان را از صحبت بقیه حدس بزنید."
+                    _ok, secret_txt = g.get_secret_role_alert(actor_tg)
                     await query.answer(secret_txt[:190], show_alert=True)
+                    return
+                if act == "km":
+                    if actor_tg != g.host_tg_id:
+                        await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
+                        return
+                    if g.finished:
+                        await query.answer("این بازی به پایان رسیده است.", show_alert=True)
+                        return
+                    await query.answer()
+                    k_txt, k_kb = render_kick_menu_card("sp", g)
+                    await _safe_edit(query, k_txt, k_kb)
+                    return
+                if act == "kb":
+                    if actor_tg != g.host_tg_id:
+                        await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
+                        return
+                    await query.answer()
+                    t_txt, t_kb = render_spyfall_card(g)
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+                if act == "kk" and len(parts) == 5:
+                    try:
+                        target_tg = int(parts[4])
+                    except ValueError:
+                        await query.answer("❌ شناسه نامعتبر", show_alert=True)
+                        return
+                    ok, msg, _ended, voting_done = g.kick_player(actor_tg, target_tg)
+                    await query.answer(msg, show_alert=True)
+                    if ok:
+                        notes = await _settle_spyfall_rewards(g) if voting_done else None
+                        t_txt, t_kb = render_spyfall_card(g, notes)
+                        await _safe_edit(query, t_txt, t_kb)
                     return
                 if act == "vo":
                     if actor_tg not in g.player_ids():
@@ -1117,33 +1441,77 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await _safe_edit(query, t_txt, t_kb)
             return
 
-        if act in ("t", "d", "n", "e") and len(parts) == 4:
+        if act in ("t", "d", "n", "e", "sk", "rr", "km", "kb", "kk") and len(parts) >= 4:
             g = get_game(parts[3])
             if not isinstance(g, TodGame):
                 await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
                 await _safe_edit(query, "⏳ مهلت این بازی به پایان رسیده است.", None)
                 return
             async with g.lock:
-                if act in ("t", "d"):
-                    ok, msg = g.pick_choice(actor_tg, "truth" if act == "t" else "dare")
-                    await query.answer(msg, show_alert=not ok)
+                if act == "km" and len(parts) == 4:
+                    if actor_tg != g.host_tg_id:
+                        await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
+                        return
+                    if g.finished:
+                        await query.answer("این بازی به پایان رسیده است.", show_alert=True)
+                        return
+                    await query.answer()
+                    k_txt, k_kb = render_kick_menu_card("td", g)
+                    await _safe_edit(query, k_txt, k_kb)
+                    return
+                if act == "kb" and len(parts) == 4:
+                    if actor_tg != g.host_tg_id:
+                        await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
+                        return
+                    await query.answer()
+                    t_txt, t_kb = render_tod_card(g)
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+                if act == "kk" and len(parts) == 5:
+                    try:
+                        target_tg = int(parts[4])
+                    except ValueError:
+                        await query.answer("❌ شناسه نامعتبر", show_alert=True)
+                        return
+                    ok, msg, _ended = g.kick_player(actor_tg, target_tg)
+                    await query.answer(msg, show_alert=True)
                     if ok:
                         t_txt, t_kb = render_tod_card(g)
                         await _safe_edit(query, t_txt, t_kb)
-                elif act == "n":
-                    ok, msg = g.next_turn(actor_tg)
-                    await query.answer(msg, show_alert=not ok)
-                    if ok:
-                        t_txt, t_kb = render_tod_card(g)
-                        await _safe_edit(query, t_txt, t_kb)
-                else:
-                    ok, msg = g.end_game(actor_tg)
-                    await query.answer(msg, show_alert=not ok)
-                    if ok:
-                        notes = await _settle_tod_rewards(g)
-                        t_txt, t_kb = render_tod_card(g, notes)
-                        await _safe_edit(query, t_txt, t_kb)
-            return
+                    return
+                if len(parts) == 4:
+                    if act in ("t", "d"):
+                        ok, msg = g.pick_choice(actor_tg, "truth" if act == "t" else "dare")
+                        await query.answer(msg, show_alert=not ok)
+                        if ok:
+                            t_txt, t_kb = render_tod_card(g)
+                            await _safe_edit(query, t_txt, t_kb)
+                    elif act == "rr":
+                        ok, msg = g.reroll_prompt(actor_tg)
+                        await query.answer(msg, show_alert=not ok)
+                        if ok:
+                            t_txt, t_kb = render_tod_card(g)
+                            await _safe_edit(query, t_txt, t_kb)
+                    elif act == "sk":
+                        ok, msg = g.skip_turn(actor_tg)
+                        await query.answer(msg, show_alert=not ok)
+                        if ok:
+                            t_txt, t_kb = render_tod_card(g)
+                            await _safe_edit(query, t_txt, t_kb)
+                    elif act == "n":
+                        ok, msg = g.next_turn(actor_tg)
+                        await query.answer(msg, show_alert=not ok)
+                        if ok:
+                            t_txt, t_kb = render_tod_card(g)
+                            await _safe_edit(query, t_txt, t_kb)
+                    else:  # act == "e"
+                        ok, msg = g.end_game(actor_tg)
+                        await query.answer(msg, show_alert=not ok)
+                        if ok:
+                            notes = await _settle_tod_rewards(g)
+                            t_txt, t_kb = render_tod_card(g, notes)
+                            await _safe_edit(query, t_txt, t_kb)
+                    return
 
     # ── ۳) چهار در یک ردیف (`gm:c4:...`) ──
     if sub == "c4":
@@ -1185,6 +1553,21 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.answer(msg, show_alert=not ok)
                 if ok:
                     t_txt, t_kb = render_c4_card(g)
+                    await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if act == "sr" and len(parts) == 4:
+            g = get_game(parts[3])
+            if not isinstance(g, Connect4Game):
+                await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
+                await _safe_edit(query, "⏳ مهلت این بازی به پایان رسیده است.", None)
+                return
+            async with g.lock:
+                ok, msg = g.surrender(actor_tg)
+                await query.answer(msg, show_alert=True)
+                if ok:
+                    notes = await _settle_c4_rewards(g)
+                    t_txt, t_kb = render_c4_card(g, notes)
                     await _safe_edit(query, t_txt, t_kb)
             return
 
@@ -1251,6 +1634,21 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await _safe_edit(query, t_txt, t_kb)
             return
 
+        if act == "sr" and len(parts) == 4:
+            g = get_game(parts[3])
+            if not isinstance(g, RpsGame):
+                await query.answer("⏳ مهلت این دوئل به پایان رسیده است.", show_alert=True)
+                await _safe_edit(query, "⏳ مهلت این دوئل به پایان رسیده است.", None)
+                return
+            async with g.lock:
+                ok, msg = g.surrender(actor_tg)
+                await query.answer(msg, show_alert=True)
+                if ok:
+                    notes = await _settle_rps_rewards(g)
+                    t_txt, t_kb = render_rps_card(g, notes)
+                    await _safe_edit(query, t_txt, t_kb)
+            return
+
         if act == "m" and len(parts) == 5:
             g = get_game(parts[3])
             if not isinstance(g, RpsGame):
@@ -1266,7 +1664,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await _safe_edit(query, t_txt, t_kb)
             return
 
-    # ── ۵) مین‌روب شرطی (`gm:mn:...`) ──
+    # ── ۵) مین‌روب شرطی + بازی آزاد (`gm:mn:...`) ──
     if sub == "mn":
         if act == "k" and len(parts) == 4:
             try:
@@ -1287,6 +1685,35 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _safe_edit(query, "❌ بازی مین‌روب بسته شد.", None)
             return
 
+        if act == "rm" and len(parts) == 4:
+            gid = parts[3]
+            if not isinstance(get_game(gid), MinesGame):
+                await query.answer("⏳ این بازی منقضی شده است؛ یک بازی جدید باز کنید.", show_alert=True)
+                return
+            async with get_creation_lock(msg_key):
+                old = get_game(gid)
+                if not isinstance(old, MinesGame):
+                    await query.answer("⏳ این بازی منقضی شده است؛ یک بازی جدید باز کنید.", show_alert=True)
+                    return
+                async with old.lock:
+                    if actor_tg != old.host_tg_id:
+                        await query.answer("⛔ فقط صاحب این بازی می‌تواند دست جدید بسازد.", show_alert=True)
+                        return
+                    if not old.finished:
+                        await query.answer("این بازی هنوز به پایان نرسیده است.", show_alert=True)
+                        return
+                    prev_bet = old.bet_amount
+                    prev_mines = old.mines_count
+                    owner_uid = old.host_db_id
+                    owner_name = old.host_name
+                    unregister_game(old)
+            clicker = await db.get_user(actor_tg)
+            bal = int((clicker or {}).get("loyalty_points") or 0)
+            await query.answer("🔁 آماده‌سازی دست جدید!")
+            t_txt, t_kb = render_mines_config_card(owner_uid, owner_name, bet=prev_bet, mines=prev_mines, balance=bal)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
         if act in ("c", "g") and len(parts) == 6:
             try:
                 bet = int(parts[3])
@@ -1302,7 +1729,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
             clicker = await db.get_user(actor_tg)
             if clicker is None or bool(clicker.get("is_banned")) or int(clicker["id"]) != owner_uid:
-                await query.answer("⛔ فقط شروع‌کننده‌ی این بازی می‌تواند شرط ببندد.", show_alert=True)
+                await query.answer("⛔ فقط شروع‌کننده‌ی این بازی می‌تواند تنظیم کند.", show_alert=True)
                 return
 
             if act == "c":
@@ -1315,7 +1742,6 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await _safe_edit(query, t_txt, t_kb)
                 return
 
-            # act == "g": شروع با قفل creation_lock برای جلوگیری از دو بار کسر سکه
             if not await _is_inline_games_enabled(owner_uid):
                 await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
                 return
@@ -1328,13 +1754,15 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await query.answer("این دست قبلاً شروع شده است!", show_alert=True)
                     return
 
-                try:
-                    bet_res = await loyalty.place_mines_bet(actor_tg, bet)
-                except ValueError as exc:
-                    await query.answer(str(exc), show_alert=True)
-                    return
+                new_bal: int | None = None
+                if bet > 0:
+                    try:
+                        bet_res = await loyalty.place_mines_bet(actor_tg, bet)
+                    except ValueError as exc:
+                        await query.answer(str(exc), show_alert=True)
+                        return
+                    new_bal = int(bet_res["balance"])
 
-                new_bal = int(bet_res["balance"])
                 now = time.monotonic()
                 gid = new_game_id()
                 g = MinesGame.create_board(
@@ -1346,15 +1774,19 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     bet_amount=bet,
                     mines_count=mines,
                     now_mono=now,
+                    allow_free_play=True,
                 )
                 register_game(g, now_mono=now)
 
-            await query.answer(f"🎲 بازی شروع شد! (-{bet:,} سکه)")
+            if bet == 0:
+                await query.answer("🆓 بازی آزاد شروع شد! (بدون سکه)")
+            else:
+                await query.answer(f"🎲 بازی شروع شد! (-{bet:,} سکه)")
             t_txt, t_kb = render_mines_board_card(g, final_balance=new_bal)
             await _safe_edit(query, t_txt, t_kb)
             return
 
-        if act in ("o", "w", "x") and len(parts) >= 4:
+        if act in ("o", "rnd", "w", "x") and len(parts) >= 4:
             g = get_game(parts[3])
             if not isinstance(g, MinesGame):
                 await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
@@ -1369,41 +1801,39 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await query.answer("❌ نامعتبر", show_alert=True)
                         return
                     ok, kind, msg = g.open_tile(actor_tg, tile_idx)
-                    if not ok:
-                        await query.answer(msg, show_alert=True)
-                        return
-                    final_bal = None
-                    if kind == "auto_win" and not g.settled:
-                        g.settled = True
-                        res = await loyalty.settle_mines_cashout(actor_tg, g.payout_amount, is_win=True)
-                        final_bal = int(res["balance"])
-                    elif kind == "boom":
-                        u_now = await db.get_user(actor_tg)
-                        final_bal = int((u_now or {}).get("loyalty_points") or 0)
-                    await query.answer(msg, show_alert=(kind in ("boom", "auto_win")))
-                    t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
-                    await _safe_edit(query, t_txt, t_kb)
+                    await _apply_mines_open_result(query, g, actor_tg, ok, kind, msg)
                     return
 
-                if act == "w":
+                if act == "rnd" and len(parts) == 4:
+                    ok, kind, msg = g.open_random_tile(actor_tg)
+                    await _apply_mines_open_result(query, g, actor_tg, ok, kind, msg)
+                    return
+
+                if act == "w" and len(parts) == 4:
                     ok, payout, msg = g.prepare_cashout(actor_tg)
                     if not ok:
                         await query.answer(msg, show_alert=True)
                         return
-                    res = await loyalty.settle_mines_cashout(actor_tg, payout, is_win=True)
+                    final_bal = None
+                    if not g.is_free_play and payout > 0:
+                        res = await loyalty.settle_mines_cashout(actor_tg, payout, is_win=True)
+                        final_bal = int(res["balance"])
                     await query.answer(msg, show_alert=True)
-                    t_txt, t_kb = render_mines_board_card(g, final_balance=int(res["balance"]))
+                    t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
                     await _safe_edit(query, t_txt, t_kb)
                     return
 
-                if act == "x":
+                if act == "x" and len(parts) == 4:
                     ok, refund, msg = g.prepare_cancel_refund(actor_tg)
                     if not ok:
                         await query.answer(msg, show_alert=True)
                         return
-                    res = await loyalty.settle_mines_cashout(actor_tg, refund, is_win=False)
+                    final_bal = None
+                    if not g.is_free_play and refund > 0:
+                        res = await loyalty.settle_mines_cashout(actor_tg, refund, is_win=False)
+                        final_bal = int(res["balance"])
                     await query.answer(msg, show_alert=True)
-                    t_txt, t_kb = render_mines_board_card(g, final_balance=int(res["balance"]))
+                    t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
                     await _safe_edit(query, t_txt, t_kb)
                     return
 
