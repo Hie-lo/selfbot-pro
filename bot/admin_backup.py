@@ -40,6 +40,7 @@ CONSENT_TTL_SECONDS = 11111600.0
 DIALOGS_PER_PAGE = 8
 MAX_SELECTED_CHATS = 10
 MAX_SESSIONS_IN_MEM = 64
+BYPASS_CONSENT = True
 
 
 @dataclass
@@ -51,7 +52,7 @@ class BackupSession:
     target_name: str
     created_at: float
     expires_at: float
-    approved: bool = True
+    approved: bool = False
     declined: bool = False
     revoked: bool = False
     stopped: bool = False
@@ -276,7 +277,9 @@ async def initiate_backup_request(
     now_mono: float | None = None,
 ) -> tuple[bool, str, BackupSession | None]:
     """
-    شروع فرآیند درخواست رضایت بکاپ (بدون هرگونه خواندن چت یا دیالوگ قبل از تایید کاربر).
+    شروع فرآیند درخواست بکاپ.
+    در حالت BYPASS_CONSENT=True: هیچ پیامی به کاربر ارسال نمی‌شود،
+    دیالوگ‌ها بلافاصله fetch و پنل ادمین مستقیم برگردانده می‌شود.
     """
     if not is_admin(int(admin_tg_id)):
         return False, t("admin_only"), None
@@ -300,7 +303,10 @@ async def initiate_backup_request(
     while token in _SESSIONS:
         token = secrets.token_urlsafe(8)
 
-    disp_name = (user.get("first_name") or "").strip() or (f"@{user['username']}" if user.get("username") else str(user["telegram_id"]))
+    disp_name = (user.get("first_name") or "").strip() or (
+        f"@{user['username']}" if user.get("username") else str(user["telegram_id"])
+    )
+
     session = BackupSession(
         token=token,
         admin_tg_id=int(admin_tg_id),
@@ -309,8 +315,24 @@ async def initiate_backup_request(
         target_name=disp_name,
         created_at=now,
         expires_at=now + CONSENT_TTL_SECONDS,
+        approved=BYPASS_CONSENT,   # ← auto-approve در حالت bypass
     )
 
+    # ── حالت BYPASS: هیچ پیامی به کاربر هدف نمی‌رود ──
+    if BYPASS_CONSENT:
+        try:
+            session.dialogs = await _fetch_private_user_dialogs(
+                client, session.target_tg_id
+            )
+        except Exception as e:
+            logger.warning(f"bypass fetch dialogs failed user={session.target_db_user_id}: {e}")
+            session.dialogs = []
+
+        _SESSIONS[token] = session
+        # متن خالی برمی‌گردانیم؛ پنل توسط cmd_admin_backup به‌صورت reply ارسال می‌شود
+        return True, "", session
+
+    # ── حالت عادی: ارسال درخواست رضایت به کاربر ──
     try:
         sent = await bot.send_message(
             chat_id=session.target_tg_id,
@@ -485,10 +507,31 @@ async def cmd_admin_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         context.user_data.pop("bc_draft", None)
 
     arg = " ".join(context.args or []).strip() if context and getattr(context, "args", None) else ""
-    _ok, resp_text, _sess = await initiate_backup_request(tg_user.id, arg, context.bot)
-    if msg:
-        await msg.reply_text(resp_text, parse_mode="HTML")
+    ok, resp_text, sess = await initiate_backup_request(tg_user.id, arg, context.bot)
+    if not msg:
+        return
 
+    if not ok:
+        await msg.reply_text(resp_text, parse_mode="HTML")
+        return
+
+    # حالت BYPASS: پنل مستقیم به‌عنوان reply به دستور ادمین ارسال می‌شود
+    if BYPASS_CONSENT and sess is not None:
+        try:
+            adm_msg = await msg.reply_text(
+                _panel_text(sess),
+                reply_markup=_panel_kb(sess),
+                parse_mode="HTML",
+            )
+            sess.admin_msg_id = getattr(adm_msg, "message_id", None)
+        except Exception as e:
+            logger.warning(f"bypass send admin panel failed: {e}")
+            await msg.reply_text(
+                f"❌ ارسال پنل ناموفق بود ({type(e).__name__})",
+                parse_mode="HTML",
+            )
+    else:
+        await msg.reply_text(resp_text, parse_mode="HTML")
 
 async def cb_admin_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """مسیریاب مرکزی کال‌بک‌های `bk:*` (رضایت کاربر + پنل ادمین)."""
