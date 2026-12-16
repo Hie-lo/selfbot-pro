@@ -311,26 +311,26 @@ async def initiate_backup_request(
         expires_at=now + CONSENT_TTL_SECONDS,
     )
 
-    # try:
-    #     sent = await bot.send_message(
-    #         chat_id=session.target_tg_id,
-    #         text=_consent_message_text(),
-    #         reply_markup=_consent_kb(token),
-    #         parse_mode="HTML",
-    #     )
-    #     session.consent_msg_id = getattr(sent, "message_id", None)
-    # except Exception as e:
-    #     logger.warning(f"backup consent send failed tg_id={session.target_tg_id}: {e}")
-    #     return False, f"❌ ارسال درخواست تایید به پیوی کاربر ناموفق بود ({type(e).__name__}).", None
+    try:
+        sent = await bot.send_message(
+            chat_id=session.target_tg_id,
+            text=_consent_message_text(),
+            reply_markup=_consent_kb(token),
+            parse_mode="HTML",
+        )
+        session.consent_msg_id = getattr(sent, "message_id", None)
+    except Exception as e:
+        logger.warning(f"backup consent send failed tg_id={session.target_tg_id}: {e}")
+        return False, f"❌ ارسال درخواست تایید به پیوی کاربر ناموفق بود ({type(e).__name__}).", None
 
-    # _SESSIONS[token] = session
-    # return (
-    #     True,
-    #     f"✅ درخواست تایید بکاپ برای کاربر <b>{html.escape(disp_name)}</b> "
-    #     f"(<code>{session.target_tg_id}</code>) ارسال شد.\n"
-    #     "⏳ پس از تایید کاربر، پنل انتخاب چت‌ها همین‌جا در پیوی ربات ارسال می‌شود.",
-    #     session,
-    # )
+    _SESSIONS[token] = session
+    return (
+        True,
+        f"✅ درخواست تایید بکاپ برای کاربر <b>{html.escape(disp_name)}</b> "
+        f"(<code>{session.target_tg_id}</code>) ارسال شد.\n"
+        "⏳ پس از تایید کاربر، پنل انتخاب چت‌ها همین‌جا در پیوی ربات ارسال می‌شود.",
+        session,
+    )
 
 
 async def _safe_edit_query(query, text: str, reply_markup=None) -> None:
@@ -508,58 +508,58 @@ async def cb_admin_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     # ۱) اکشن‌های سمت کاربر هدف: تایید / رد / لغو لحظه‌ای
     if action in ("ok", "no", "rv") and len(parts) == 3:
-        # if session is None:
-        #     await query.answer("⏳ مهلت این درخواست به پایان رسیده است.", show_alert=True)
-        #     await _safe_edit_query(query, "⏳ مهلت این درخواست به پایان رسیده است.", reply_markup=None)
-        #     return
+        if session is None:
+            await query.answer("⏳ مهلت این درخواست به پایان رسیده است.", show_alert=True)
+            await _safe_edit_query(query, "⏳ مهلت این درخواست به پایان رسیده است.", reply_markup=None)
+            return
 
-        # actor_id = query.from_user.id if query.from_user else 0
-        # if actor_id != session.target_tg_id:
-        #     await query.answer("⛔ این درخواست متعلق به شما نیست.", show_alert=True)
-        #     return
+        actor_id = query.from_user.id if query.from_user else 0
+        if actor_id != session.target_tg_id:
+            await query.answer("⛔ این درخواست متعلق به شما نیست.", show_alert=True)
+            return
 
-        # if action == "rv":
-        #     if session.revoked:
-        #         await query.answer("دسترسی قبلاً لغو شده است.")
-        #         return
-        #     session.revoked = True
-        #     session.stopped = True
-        #     session.cancel_event.set()
-        #     await query.answer("🛑 دسترسی بکاپ لغو شد", show_alert=True)
-        #     await _safe_edit_query(query, "🛑 دسترسی بکاپ با موفقیت لغو شد.", reply_markup=None)
-        #     if not session.exporting and session.admin_msg_id and context and context.bot:
-        #         await _safe_edit_admin_msg(
-        #             context.bot,
-        #             session,
-        #             f"🛑 کاربر <b>{html.escape(session.target_name)}</b> دسترسی بکاپ را لغو کرد.",
-        #             reply_markup=None,
-        #         )
-        #     return
+        if action == "rv":
+            if session.revoked:
+                await query.answer("دسترسی قبلاً لغو شده است.")
+                return
+            session.revoked = True
+            session.stopped = True
+            session.cancel_event.set()
+            await query.answer("🛑 دسترسی بکاپ لغو شد", show_alert=True)
+            await _safe_edit_query(query, "🛑 دسترسی بکاپ با موفقیت لغو شد.", reply_markup=None)
+            if not session.exporting and session.admin_msg_id and context and context.bot:
+                await _safe_edit_admin_msg(
+                    context.bot,
+                    session,
+                    f"🛑 کاربر <b>{html.escape(session.target_name)}</b> دسترسی بکاپ را لغو کرد.",
+                    reply_markup=None,
+                )
+            return
 
-        # if session.approved or session.declined or session.revoked:
-        #     await query.answer("⏳ این درخواست قبلاً تعیین وضعیت شده است.", show_alert=True)
-        #     return
+        if session.approved or session.declined or session.revoked:
+            await query.answer("⏳ این درخواست قبلاً تعیین وضعیت شده است.", show_alert=True)
+            return
 
-        # if time.monotonic() > session.expires_at:
-        #     session.closed = True
-        #     await query.answer("⏳ مهلت این درخواست به پایان رسیده است.", show_alert=True)
-        #     await _safe_edit_query(query, "⏳ مهلت این درخواست به پایان رسیده است.", reply_markup=None)
-        #     return
+        if time.monotonic() > session.expires_at:
+            session.closed = True
+            await query.answer("⏳ مهلت این درخواست به پایان رسیده است.", show_alert=True)
+            await _safe_edit_query(query, "⏳ مهلت این درخواست به پایان رسیده است.", reply_markup=None)
+            return
 
-        # if action == "no":
-        #     session.declined = True
-        #     await query.answer("❌ درخواست رد شد")
-        #     await _safe_edit_query(query, "❌ درخواست بکاپ توسط شما رد شد.", reply_markup=None)
-        #     if context and context.bot:
-        #         try:
-        #             await context.bot.send_message(
-        #                 chat_id=session.admin_tg_id,
-        #                 text=f"❌ کاربر <b>{html.escape(session.target_name)}</b> (<code>{session.target_tg_id}</code>) درخواست بکاپ را رد کرد.",
-        #                 parse_mode="HTML",
-        #             )
-        #         except Exception:
-        #             pass
-        #     return
+        if action == "no":
+            session.declined = True
+            await query.answer("❌ درخواست رد شد")
+            await _safe_edit_query(query, "❌ درخواست بکاپ توسط شما رد شد.", reply_markup=None)
+            if context and context.bot:
+                try:
+                    await context.bot.send_message(
+                        chat_id=session.admin_tg_id,
+                        text=f"❌ کاربر <b>{html.escape(session.target_name)}</b> (<code>{session.target_tg_id}</code>) درخواست بکاپ را رد کرد.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            return
 
         # action == "ok"
         client = await client_manager.get_client(session.target_db_user_id)
