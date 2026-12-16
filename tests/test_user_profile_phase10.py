@@ -578,3 +578,153 @@ def test_games_gender_badges_cached_with_zero_render_queries():
             db.get_user = orig_get_u
 
     asyncio.run(run())
+
+
+def test_ptb_photo_routing_nav_clear_and_seeded_bonus():
+    async def run():
+        await _reset_fresh_db()
+        from telegram import (
+            CallbackQuery,
+            Chat,
+            Document,
+            Message,
+            MessageEntity,
+            PhotoSize,
+            Sticker,
+            Update,
+            User as TgUser,
+            Video,
+        )
+        from telegram.ext import Application
+
+        class _PtbBot:
+            def __init__(self):
+                self.username = "selfbot_test_bot"
+                self.replies: list[str] = []
+                self.edits: list[str] = []
+                self.answers: list[tuple[str | None, bool]] = []
+                self._mid = 1000
+
+            async def send_message(self, chat_id: int, text: str, **_kw):
+                self._mid += 1
+                self.replies.append(text)
+                m = Message(
+                    message_id=self._mid,
+                    date=None,
+                    chat=Chat(id=chat_id, type=Chat.PRIVATE),
+                    text=text,
+                )
+                m.set_bot(self)
+                return m
+
+            async def edit_message_text(self, text: str, **_kw):
+                self.edits.append(text)
+                return True
+
+            async def answer_callback_query(self, callback_query_id=None, text=None, show_alert=False, **_kw):
+                self.answers.append((text, bool(show_alert)))
+                return True
+
+            async def delete_message(self, **_kw):
+                return True
+
+        app = Application.builder().token("1:x").build()
+        handlers_mod.register_handlers(app)
+        pbot = _PtbBot()
+        app.bot = pbot
+        app._initialized = True
+
+        tg_u = TgUser(id=8001, first_name="نگار", is_bot=False, username="negar_u")
+        chat = Chat(id=8001, type=Chat.PRIVATE)
+
+        # 1) /start باید nickname امن را در DB ذخیره کند (بدون هیچ ویرایش دستی nickname)
+        m_start = Message(
+            message_id=1,
+            date=None,
+            chat=chat,
+            from_user=tg_u,
+            text="/start",
+            entities=[MessageEntity(type="bot_command", offset=0, length=6)],
+        )
+        m_start.set_bot(pbot)
+        m_start._unfreeze()
+        u_start = Update(update_id=1, message=m_start)
+        u_start._unfreeze()
+        await app.process_update(u_start)
+
+        u_db = await db.get_user(8001)
+        assert u_db is not None and u_db["nickname"] == "نگار"
+
+        # 2) ورود به حالت آپلود عکس از طریق پروفایل و رد صریح document/video/sticker/text
+        app.user_data[8001]["profile_input"] = {"field": "photo", "expires_at": 9999999999.0}
+        bad_msgs = [
+            Message(
+                message_id=2, date=None, chat=chat, from_user=tg_u,
+                document=Document(file_id="doc1", file_unique_id="du1", mime_type="application/pdf"),
+            ),
+            Message(
+                message_id=3, date=None, chat=chat, from_user=tg_u,
+                video=Video(file_id="vid1", file_unique_id="vu1", width=10, height=10, duration=1),
+            ),
+            Message(
+                message_id=4, date=None, chat=chat, from_user=tg_u,
+                sticker=Sticker(
+                    file_id="stk1", file_unique_id="su1", width=512, height=512,
+                    is_animated=False, is_video=False, type="regular",
+                ),
+            ),
+            Message(message_id=5, date=None, chat=chat, from_user=tg_u, text="متن اشتباه"),
+        ]
+        for idx, bm in enumerate(bad_msgs, 1):
+            bm.set_bot(pbot)
+            bm._unfreeze()
+            upd = Update(update_id=10 + idx, message=bm)
+            upd._unfreeze()
+            await app.process_update(upd)
+            assert "فقط ارسال عکس معمولی تلگرام مجاز است" in pbot.replies[-1]
+            assert "profile_input" in app.user_data[8001]
+
+        # 3) ارسال filters.PHOTO واقعی بدون awaiting_receipt باید توسط handle_receipt_photo به پروفایل برسد و بلعیده نشود
+        # ابتدا 3 فیلد دیگر را پر می‌کنیم (بدون دست‌زدن به nickname!) تا عکس، پاداش ۱۰۰ سکه را تریگر کند
+        ctx_cb = SimpleNamespace(bot=pbot, user_data=app.user_data[8001])
+        await pe.cb_profile_editor(SimpleNamespace(callback_query=_FakeQuery("pf:g:f", 8001, "نگار"), effective_user=tg_u), ctx_cb)
+        await pe.cb_profile_editor(SimpleNamespace(callback_query=_FakeQuery("pf:as:23", 8001, "نگار"), effective_user=tg_u), ctx_cb)
+        await pe.cb_profile_editor(SimpleNamespace(callback_query=_FakeQuery("pf:pv:7", 8001, "نگار"), effective_user=tg_u), ctx_cb)
+
+        app.user_data[8001]["profile_input"] = {"field": "photo", "expires_at": 9999999999.0}
+        m_photo = Message(
+            message_id=20, date=None, chat=chat, from_user=tg_u,
+            photo=[PhotoSize(file_id="AgAC_PTB_REAL_12345", file_unique_id="pu1", width=90, height=90)],
+        )
+        m_photo.set_bot(pbot)
+        m_photo._unfreeze()
+        u_photo = Update(update_id=20, message=m_photo)
+        u_photo._unfreeze()
+        await app.process_update(u_photo)
+
+        u_after = await db.get_user(8001)
+        assert u_after["photo_file_id"] == "AgAC_PTB_REAL_12345"
+        assert u_after["profile_bonus_claimed"] is True
+        assert u_after["loyalty_points"] == 100
+        assert "profile_input" not in app.user_data[8001]
+
+        # 4) کلیک روی دکمه‌های ناوبری غیر از pf:* باید profile_input را در ban_gate پاک کند
+        for nav_cb in ("back_main", "connect", "subscription", "buyplan_pro_1m"):
+            app.user_data[8001]["profile_input"] = {"field": "photo", "expires_at": 9999999999.0}
+            anchor = Message(message_id=30, date=None, chat=chat, from_user=tg_u, text="menu")
+            anchor.set_bot(pbot)
+            cq = CallbackQuery(
+                id=f"cb_{nav_cb}",
+                from_user=tg_u,
+                chat_instance="ci1",
+                data=nav_cb,
+                message=anchor,
+            )
+            cq.set_bot(pbot)
+            cq._unfreeze()
+            upd_cb = Update(update_id=30, callback_query=cq)
+            upd_cb._unfreeze()
+            await app.process_update(upd_cb)
+            assert "profile_input" not in app.user_data[8001], f"Stale profile_input survived {nav_cb}"
+
+    asyncio.run(run())
