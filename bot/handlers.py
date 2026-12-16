@@ -97,6 +97,10 @@ from bot.admin_broadcast import (
     cb_admin_broadcast,
     handle_bc_message_input,
 )
+from bot.admin_backup import (
+    cb_admin_backup,
+    cmd_admin_backup,
+)
 from core.security import (
     validate_phone,
     validate_2fa_password,
@@ -1868,6 +1872,7 @@ def register_handlers(app: Application):
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("activate", cmd_activate))
     app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("backup", cmd_admin_backup))
 
     # ── 2. Callback queries ──
     # کیبورد لاگین
@@ -1967,6 +1972,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_entitlements, pattern=r"^ae:"))
     app.add_handler(CallbackQueryHandler(cb_admin_broadcast, pattern=r"^bc:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_backup, pattern=r"^bk:"))
 
     # ── 5. فوروارد محتوا ──
     app.add_handler(CallbackQueryHandler(cb_fwd_start, pattern="^fwd_start$"))

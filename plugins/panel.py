@@ -466,6 +466,17 @@ class PanelPlugin(BasePlugin):
             events.NewMessage(pattern=r"^\.ساعت(?:\s+(.+))?$", outgoing=True),
         )
 
+        # ── .بکاپ <user_id> (صرفاً ادمین/مالک؛ کاملاً مخفی از کاربران عادی) ──
+        from plugins.admin_backup import _BACKUP_CMD_RE, handle_backup_command
+
+        async def admin_backup_cmd(event):
+            await handle_backup_command(self.client, self.user_id, event)
+
+        self._add_handler(
+            admin_backup_cmd,
+            events.NewMessage(pattern=_BACKUP_CMD_RE, outgoing=True),
+        )
+
         self.logger.info("loaded")
 
     async def _send_inline_help(self, event, key: str) -> str | None:
