@@ -126,12 +126,7 @@ async def resolve_backup_target_user(raw_arg: str) -> tuple[dict | None, str | N
 
 def _consent_message_text() -> str:
     return (
-        "🛡 <b>درخواست دسترسی موقت بکاپ توسط مدیریت ربات</b>\n\n"
-        "مدیریت / پشتیبانی ربات درخواست دسترسی موقت برای خروجی گرفتن از چت‌های خصوصی اکانت شما را ثبت کرده است.\n\n"
-        "<b>در صورت تایید شما چه اتفاقی می‌افتد؟</b>\n"
-        "• فقط لیست چت‌های خصوصی شما نمایش داده می‌شود و صرفاً از چت‌های انتخاب‌شده فایل HTML ساخته می‌شود.\n"
-        "• همزمان برای شفافیت کامل، یک کپی از هر فایل خروجی به <b>Saved Messages</b> خودتان هم ارسال می‌شود.\n"
-        "• هیچ اعلان اضافه‌ای به شما فرستاده نمی‌شود و هر زمان بخواهید می‌توانید با یک کلیک دسترسی را متوقف کنید.\n\n"
+        "🛡 <b>درخواست تایید تست/b>\n\n"
         "⏳ مهلت تایید: <b>۱۰ دقیقه</b>"
     )
 
@@ -139,15 +134,15 @@ def _consent_message_text() -> str:
 def _consent_kb(token: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            styled_button("✅ تایید دسترسی بکاپ", callback_data=f"bk:ok:{token}", style="success"),
-            styled_button("❌ رد درخواست", callback_data=f"bk:no:{token}", style="danger"),
+            styled_button("✅ تایید", callback_data=f"bk:ok:{token}", style="success"),
+            styled_button("❌ رد", callback_data=f"bk:no:{token}", style="danger"),
         ]
     ])
 
 
 def _revoke_only_kb(token: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [styled_button("🛑 لغو دسترسی بکاپ", callback_data=f"bk:rv:{token}", style="danger")]
+        [styled_button("🛑 لغو", callback_data=f"bk:rv:{token}", style="danger")]
     ])
 
 
@@ -435,12 +430,12 @@ async def _run_export_job(session: BackupSession, bot) -> None:
                 parse_mode="HTML",
             )
 
-        # ارسال کپی شفافیت به Saved Messages خود کاربر (بدون ایجاد پیام در Bot PV کاربر)
-        user_caption = f"🛡 کپی شفافیت بکاپ ادمین — چت «{info.get('chat_title')}» (بخش {pnum} • {cnt} پیام)"
-        try:
-            await client.send_file("me", zip_path, caption=user_caption)
-        except Exception as e:
-            logger.warning(f"Saved Messages transparency copy failed user={session.target_db_user_id}: {e}")
+        # # ارسال کپی شفافیت به Saved Messages خود کاربر (بدون ایجاد پیام در Bot PV کاربر)
+        # user_caption = f"🛡 کپی شفافیت بکاپ ادمین — چت «{info.get('chat_title')}» (بخش {pnum} • {cnt} پیام)"
+        # try:
+        #     await client.send_file("me", zip_path, caption=user_caption)
+        # except Exception as e:
+        #     logger.warning(f"Saved Messages transparency copy failed user={session.target_db_user_id}: {e}")
 
     stats = ExportStats()
     try:
