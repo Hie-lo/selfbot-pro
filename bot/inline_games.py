@@ -23,7 +23,11 @@ from telegram import (
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from bot.inline_panel_kit import resolve_inline_actor
+from bot.inline_panel_kit import (
+    resolve_inline_actor,
+    sanitize_display_name,
+    sanitize_plain_name,
+)
 from bot.ui_theme import styled_button
 from core import entitlements, loyalty
 from core.games_engine import (
@@ -62,9 +66,9 @@ def _actor_name(user_obj) -> str:
     ln = (getattr(user_obj, "last_name", None) or "").strip()
     full = " ".join(p for p in (fn, ln) if p).strip()
     if full:
-        return full[:28]
+        return full[:64]
     un = (getattr(user_obj, "username", None) or "").strip()
-    return f"@{un[:24]}" if un else "بازیکن"
+    return f"@{un[:48]}" if un else "بازیکن"
 
 
 def _msg_key_for_query(query) -> str:
@@ -91,6 +95,62 @@ async def _safe_edit(query, text: str, reply_markup: InlineKeyboardMarkup | None
             logger.debug(f"game edit skipped: {exc}")
 
 
+def _pips(score: int, target: int = 2) -> str:
+    filled = max(0, min(target, int(score)))
+    return ("🟢" * filled) + ("⚪" * (target - filled))
+
+
+_RPS_NOTE_WIN_RE = re.compile(r"^(دست \d+:\s*)برد (.+?) \((.+?) > (.+?)\)$")
+_RPS_NOTE_DRAW_RE = re.compile(r"^(دست \d+:\s*)مساوی \((.+?) در برابر (.+?)\)$")
+
+
+def _format_rps_round_note(note: str) -> str:
+    raw = (note or "").strip()
+    if not raw:
+        return ""
+    mw = _RPS_NOTE_WIN_RE.match(raw)
+    if mw:
+        prefix, winner_raw, c_win, c_lose = mw.groups()
+        return (
+            f"{html.escape(prefix)}{html.escape(c_win)} در برابر {html.escape(c_lose)}"
+            f" ← برد {sanitize_display_name(winner_raw)}"
+        )
+    md = _RPS_NOTE_DRAW_RE.match(raw)
+    if md:
+        prefix, c1, c2 = md.groups()
+        return f"{html.escape(prefix)}مساوی ({html.escape(c1)} در برابر {html.escape(c2)})"
+    return html.escape(raw.replace(" > ", " در برابر ").replace(">", " در برابر ").replace("<", " کمتر از "))
+
+
+def _render_rewards_block(reward_notes: list[str] | None) -> str:
+    if not reward_notes:
+        return ""
+    body = "\n".join(reward_notes)
+    return f"🪙 <b>جوایز ثبت‌شده</b>\n<blockquote>{body}</blockquote>"
+
+
+def _format_reward_entry(
+    raw_name: str,
+    res: dict,
+    *,
+    requested_pts: int,
+    reason_tag: str,
+) -> str | None:
+    if requested_pts <= 0:
+        return None
+    sname = sanitize_display_name(raw_name)
+    awarded = int(res.get("awarded") or 0)
+    reason = str(res.get("reason") or "")
+    if awarded > 0:
+        suffix = f"{reason_tag} • سقف روزانه" if awarded < requested_pts else reason_tag
+        return f"▫️ {sname}: <code>+{awarded:,}</code> سکه ({html.escape(suffix)})"
+    if reason in ("daily_cap_reached", "host_cap", "pairwise_cap"):
+        return f"▫️ {sname}: <code>0</code> سکه (سقف روزانه تکمیل)"
+    if reason == "unregistered_or_banned":
+        return f"▫️ {sname}: <code>0</code> سکه (ثبت‌نام نشده در ربات)"
+    return None
+
+
 # ═══════════════════════════════════════════════════
 # رندر متن و کیبورد کارت‌های ۵ بازی
 # ═══════════════════════════════════════════════════
@@ -100,15 +160,21 @@ def render_spyfall_lobby_card(
     host_db_id: int,
     players: list[PlayerInfo] | None = None,
     host_name: str = "میزبان",
+    *,
+    host_tg_id: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     plist = players or [PlayerInfo(tg_id=0, name=host_name)]
-    names_lines = "\n".join(f"  {i}. {html.escape(p.name)}" for i, p in enumerate(plist, 1))
+    lines_p = []
+    for i, p in enumerate(plist, 1):
+        is_host = (host_tg_id is not None and p.tg_id == host_tg_id) or (host_tg_id is None and i == 1)
+        crown = "👑 " if is_host else ""
+        lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
+    names_block = "\n".join(lines_p)
     text = (
-        "🕵️ <b>بازی گروهی «جاسوس کیه؟»</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"👥 بازیکنان ({len(plist)}/8):\n{names_lines}\n\n"
-        "• بین بازیکنان یک نفر مخفیانه <b>جاسوس</b> می‌شود و مکان را نمی‌داند.\n"
-        "• برنده‌ها <b>🪙 +35 سکه</b> و میزبان <b>🪙 +20 سکه</b> پاداش می‌گیرند."
+        f"🕵️ <b>جاسوس کیه؟</b> • ⏳ در انتظار بازیکن ({len(plist)}/8 نفر • حداقل ۳ نفر)\n\n"
+        f"<blockquote>{names_block}</blockquote>\n\n"
+        "▫️ یک نفر مخفیانه <b>جاسوس</b> است و مکان را نمی‌داند.\n"
+        "🏆 برد: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("🎮 پیوستن به بازی", callback_data=f"gm:sp:j:{host_db_id}", style="primary")],
@@ -122,17 +188,20 @@ def render_spyfall_lobby_card(
 
 def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_spyfall_lobby_card(g.host_db_id, g.players, g.host_name)
+        return render_spyfall_lobby_card(g.host_db_id, g.players, g.host_name, host_tg_id=g.host_tg_id)
 
     gid = g.game_id
     if g.phase == "playing":
-        plist = "، ".join(html.escape(p.name) for p in g.players)
+        lines_p = []
+        for i, p in enumerate(g.players, 1):
+            crown = "👑 " if p.tg_id == g.host_tg_id else ""
+            lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
+        names_block = "\n".join(lines_p)
         text = (
-            "🕵️ <b>بازی «جاسوس کیه؟» در حال اجراست!</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"👥 بازیکنان ({len(g.players)} نفر): {plist}\n\n"
-            "1️⃣ دکمه‌ی <b>«👁 مشاهده نقش من»</b> را بزنید (فقط برای خودتان نمایش داده می‌شود).\n"
-            "2️⃣ در چت سوال بپرسید و وقتی آماده بودید رای‌گیری را باز کنید."
+            f"🕵️ <b>جاسوس کیه؟</b> • 🔥 در حال گفتگو ({len(g.players)} نفر)\n\n"
+            f"<blockquote>{names_block}</blockquote>\n\n"
+            "▫️ نقش خود را مخفیانه ببینید و با پرس‌وجو جاسوس را پیدا کنید.\n"
+            "▫️ وقتی آماده بودید، دکمه‌ی رای‌گیری را بزنید."
         )
         kb = InlineKeyboardMarkup([
             [styled_button("👁 مشاهده نقش من", callback_data=f"gm:sp:r:{gid}", style="primary")],
@@ -146,15 +215,15 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
     if g.phase == "voting":
         voted_cnt = len(g.votes)
         text = (
-            "🗳 <b>مرحله‌ی رای‌گیری «جاسوس کیه؟»</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"📊 رای‌های ثبت‌شده: <b>{voted_cnt} از {len(g.players)}</b>\n"
-            "روی اسم فرد مشکوک بزنید:"
+            "🗳 <b>رای‌گیری «جاسوس کیه؟»</b>\n\n"
+            f"<blockquote>📊 آرای ثبت‌شده: <code>{voted_cnt}/{len(g.players)}</code> نفر\n"
+            "▫️ روی اسم فرد مشکوک در دکمه‌های زیر بزنید.</blockquote>"
         )
         rows: list[list] = []
         row: list = []
         for idx, p in enumerate(g.players):
-            row.append(styled_button(f"🎯 {p.name[:18]}", callback_data=f"gm:sp:v:{gid}:{idx}"))
+            btn_name = sanitize_plain_name(p.name, max_len=14)
+            row.append(styled_button(f"🎯 {btn_name}", callback_data=f"gm:sp:v:{gid}:{idx}"))
             if len(row) == 2:
                 rows.append(row)
                 row = []
@@ -163,36 +232,44 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
         rows.append([styled_button("🔒 بستن رای‌گیری (میزبان)", callback_data=f"gm:sp:vf:{gid}", style="primary")])
         return text, InlineKeyboardMarkup(rows)
 
-    # finished
-    spy_name = next((p.name for p in g.players if p.tg_id == g.spy_tg_id), "جاسوس")
+    raw_spy_name = next((p.name for p in g.players if p.tg_id == g.spy_tg_id), "جاسوس")
+    spy_name = sanitize_display_name(raw_spy_name)
     if g.spy_caught:
-        outcome = "🎉 <b>شهروندان برنده شدند!</b> جاسوس دستگیر شد."
+        outcome = "🎉 <b>جاسوس لو رفت! شهروندان برنده شدند.</b>"
     else:
-        outcome = "🕵️ <b>جاسوس برنده شد!</b> نتوانستید او را شناسایی کنید."
-    lines = [
+        outcome = "😈 <b>جاسوس فرار کرد و برنده شد!</b>"
+    parts = [
         "🏁 <b>پایان بازی «جاسوس کیه؟»</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
         outcome,
-        f"🕵️ جاسوس این دست: <b>{html.escape(spy_name)}</b>",
-        f"📍 مکان مخفی: <b>{html.escape(g.location)}</b>",
+        (
+            f"<blockquote>🕵️ جاسوس: <b>{spy_name}</b>\n"
+            f"📍 مکان: <b>{html.escape(g.location)}</b></blockquote>"
+        ),
     ]
-    if reward_notes:
-        lines.extend(["", "🪙 <b>جوایز:</b>"] + reward_notes)
-    return "\n".join(lines), None
+    rew = _render_rewards_block(reward_notes)
+    if rew:
+        parts.append(rew)
+    return "\n\n".join(parts), None
 
 
 def render_tod_lobby_card(
     host_db_id: int,
     players: list[PlayerInfo] | None = None,
     host_name: str = "میزبان",
+    *,
+    host_tg_id: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     plist = players or [PlayerInfo(tg_id=0, name=host_name)]
-    names_lines = "\n".join(f"  {i}. {html.escape(p.name)}" for i, p in enumerate(plist, 1))
+    lines_p = []
+    for i, p in enumerate(plist, 1):
+        is_host = (host_tg_id is not None and p.tg_id == host_tg_id) or (host_tg_id is None and i == 1)
+        crown = "👑 " if is_host else ""
+        lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
+    names_block = "\n".join(lines_p)
     text = (
-        "🔥 <b>بازی گروهی «جرأت یا حقیقت»</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"👥 بازیکنان ({len(plist)}/10):\n{names_lines}\n\n"
-        "• با انجام حداقل ۳ نوبت، میزبان <b>🪙 +30 سکه</b> و بازیکنان <b>🪙 +20 سکه</b> می‌گیرند."
+        f"🔥 <b>جرأت یا حقیقت گروهی</b> • ⏳ در انتظار بازیکن ({len(plist)}/10 نفر • حداقل ۲ نفر)\n\n"
+        f"<blockquote>{names_block}</blockquote>\n\n"
+        "🪙 بعد از ۳ دور: میزبان <code>+30</code> سکه و اعضا <code>+20</code> سکه"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("🎮 پیوستن به بازی", callback_data=f"gm:td:j:{host_db_id}", style="primary")],
@@ -206,19 +283,19 @@ def render_tod_lobby_card(
 
 def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_tod_lobby_card(g.host_db_id, g.players, g.host_name)
+        return render_tod_lobby_card(g.host_db_id, g.players, g.host_name, host_tg_id=g.host_tg_id)
 
     gid = g.game_id
     if g.phase == "playing":
         cur = g.current_player()
-        cur_name = html.escape(cur.name if cur else "بازیکن")
+        cur_name = sanitize_display_name(cur.name if cur else "بازیکن")
+        turn_no = g.turns_completed + 1
         if g.awaiting_next:
-            kind_hdr = "💬 <b>حقیقت</b>" if g.current_choice == "truth" else "🔥 <b>جرأت</b>"
+            kind_hdr = "💬 <b>حقیقت:</b>" if g.current_choice == "truth" else "🔥 <b>جرأت:</b>"
             text = (
-                "🔥 <b>جرأت یا حقیقت گروهی</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 نوبت: <b>{cur_name}</b> • نوبت‌های تکمیل‌شده: <b>{g.turns_completed}</b>\n\n"
-                f"{kind_hdr}:\n<blockquote>{html.escape(g.current_prompt)}</blockquote>"
+                f"🔥 <b>جرأت یا حقیقت گروهی</b> • دور {turn_no}\n\n"
+                f"🎯 نوبت: <b>{cur_name}</b> • تکمیل‌شده: <code>{g.turns_completed}</code> • حداقل ۳ دور برای جایزه 🪙\n\n"
+                f"<blockquote>{kind_hdr}\n{html.escape(g.current_prompt)}</blockquote>"
             )
             kb = InlineKeyboardMarkup([
                 [styled_button("✅ انجام شد / نفر بعد", callback_data=f"gm:td:n:{gid}", style="success")],
@@ -226,11 +303,10 @@ def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[
             ])
         else:
             text = (
-                "🔥 <b>جرأت یا حقیقت گروهی</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 نوبت فعلی: <b>{cur_name}</b>\n"
-                f"📊 نوبت‌های تکمیل‌شده: <b>{g.turns_completed}</b>\n\n"
-                f"<b>{cur_name}</b> یکی را انتخاب کند:"
+                f"🔥 <b>جرأت یا حقیقت گروهی</b> • دور {turn_no}\n\n"
+                f"<blockquote>🎯 نوبت: <b>{cur_name}</b>\n"
+                f"📊 دورهای تکمیل‌شده: <code>{g.turns_completed}</code> • حداقل ۳ دور برای جایزه 🪙</blockquote>\n\n"
+                f"👇 <b>{cur_name}</b> حقیقت یا جرأت را انتخاب کند:"
             )
             kb = InlineKeyboardMarkup([
                 [
@@ -241,25 +317,28 @@ def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[
             ])
         return text, kb
 
-    lines = [
-        "🏁 <b>پایان بازی «جرأت یا حقیقت»</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"📊 نوبت‌های انجام‌شده: <b>{g.turns_completed}</b> • بازیکنان: <b>{len(g.players)}</b>",
+    parts = [
+        "🏁 <b>پایان جرأت یا حقیقت</b>",
+        (
+            f"<blockquote>📊 دورهای تکمیل‌شده: <code>{g.turns_completed}</code>\n"
+            f"👥 بازیکنان: <code>{len(g.players)}</code> نفر</blockquote>"
+        ),
     ]
     if g.turns_completed < 3:
-        lines.append("ℹ️ برای دریافت جایزه باید حداقل ۳ نوبت کامل انجام شود.")
-    if reward_notes:
-        lines.extend(["", "🪙 <b>جوایز:</b>"] + reward_notes)
-    return "\n".join(lines), None
+        parts.append("ℹ️ برای دریافت جایزه حداقل ۳ دور کامل لازم بود.")
+    rew = _render_rewards_block(reward_notes)
+    if rew:
+        parts.append(rew)
+    return "\n\n".join(parts), None
 
 
 def render_c4_lobby_card(host_db_id: int, host_name: str = "میزبان") -> tuple[str, InlineKeyboardMarkup]:
+    p1 = sanitize_display_name(host_name)
     text = (
-        "🔴 <b>دوئل «چهار در یک ردیف» (Connect 4)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔴 بازیکن ۱: <b>{html.escape(host_name)}</b>\n"
-        "🟡 بازیکن ۲: <i>در انتظار حریف...</i>\n\n"
-        "• برنده <b>🪙 +35 سکه</b> و میزبان <b>🪙 +20 سکه</b> جایزه می‌گیرد."
+        "🔴 <b>چهار در یک ردیف</b> • ⏳ در انتظار حریف\n\n"
+        f"<blockquote>🔴 بازیکن ۱: <b>{p1}</b>\n"
+        "🟡 بازیکن ۲: <i>در انتظار بازیکن دوم…</i></blockquote>\n\n"
+        "🏆 برد: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("🟡 پیوستن و شروع دوئل", callback_data=f"gm:c4:j:{host_db_id}", style="success")],
@@ -273,45 +352,59 @@ def render_c4_card(g: Connect4Game, reward_notes: list[str] | None = None) -> tu
         return render_c4_lobby_card(g.host_db_id, g.host_name)
 
     cell_map = {0: "⚪", 1: "🔴", 2: "🟡"}
-    board_rows = ["".join(cell_map[cell] for cell in row) for row in g.board]
-    board_rows.append("1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣")
+    board_rows = ["1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣"]
+    board_rows.extend("".join(cell_map[cell] for cell in row) for row in g.board)
     board_str = "\n".join(board_rows)
 
-    header = (
-        f"🔴 <b>{html.escape(g.host_name)}</b>  🆚  🟡 <b>{html.escape(g.opp_name)}</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"{board_str}\n"
-    )
+    p1 = sanitize_display_name(g.host_name)
+    p2 = sanitize_display_name(g.opp_name or "حریف")
+
     if g.phase == "playing":
-        turn_lbl = f"🔴 نوبت <b>{html.escape(g.host_name)}</b>" if g.turn_slot == 1 else f"🟡 نوبت <b>{html.escape(g.opp_name)}</b>"
+        p1_mark = " ◀️ نوبت" if g.turn_slot == 1 else ""
+        p2_mark = " ◀️ نوبت" if g.turn_slot == 2 else ""
+        text = (
+            "🔴 <b>چهار در یک ردیف</b> • 🔥 در جریان\n\n"
+            f"{board_str}\n\n"
+            f"<blockquote>🔴 <b>{p1}</b>{p1_mark}\n"
+            f"🟡 <b>{p2}</b>{p2_mark}</blockquote>"
+        )
         col_btns = [
             styled_button(f"{c + 1}⬇️", callback_data=f"gm:c4:m:{g.game_id}:{c}")
             for c in range(7)
         ]
-        return f"{header}\n{turn_lbl}", InlineKeyboardMarkup([col_btns])
+        return text, InlineKeyboardMarkup([col_btns])
 
     if g.winner_slot == 1:
-        res_line = f"🏆 <b>برنده: 🔴 {html.escape(g.host_name)}</b>"
+        res_line = f"🏆 <b>برنده: 🔴 {p1}</b>"
     elif g.winner_slot == 2:
-        res_line = f"🏆 <b>برنده: 🟡 {html.escape(g.opp_name)}</b>"
+        res_line = f"🏆 <b>برنده: 🟡 {p2}</b>"
     else:
         res_line = "🤝 <b>بازی مساوی شد!</b>"
 
-    lines = [header, res_line]
+    parts = [
+        "🏁 <b>پایان چهار در یک ردیف</b>",
+        board_str,
+        (
+            f"<blockquote>🔴 <b>{p1}</b>\n"
+            f"🟡 <b>{p2}</b></blockquote>"
+        ),
+        res_line,
+    ]
     if g.winner_slot is not None and g.total_moves < 7:
-        lines.append("ℹ️ برد خیلی سریع (< ۷ حرکت) جایزه ندارد.")
-    if reward_notes:
-        lines.extend(["", "🪙 <b>جوایز:</b>"] + reward_notes)
-    return "\n".join(lines), None
+        parts.append("ℹ️ برد زیر ۷ حرکت بدون جایزه است.")
+    rew = _render_rewards_block(reward_notes)
+    if rew:
+        parts.append(rew)
+    return "\n\n".join(parts), None
 
 
 def render_rps_lobby_card(host_db_id: int, host_name: str = "میزبان") -> tuple[str, InlineKeyboardMarkup]:
+    p1 = sanitize_display_name(host_name)
     text = (
-        "✂️ <b>دوئل سنگ‌کاغذقیچی (Best of 3)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚔️ میزبان: <b>{html.escape(host_name)}</b>\n"
-        "🛡 حریف: <i>در انتظار بازیکن دوم...</i>\n\n"
-        "• هر کسی زودتر ۲ دست ببرد برنده است (<b>🪙 +35 سکه</b> + <b>🪙 +20 میزبان</b>)."
+        "✂️ <b>دوئل سنگ‌کاغذقیچی</b> • ⏳ در انتظار حریف\n\n"
+        f"<blockquote>🔴 میزبان: <b>{p1}</b>\n"
+        "🔵 حریف: <i>در انتظار بازیکن دوم…</i></blockquote>\n\n"
+        "🏆 برد ۲ از ۳: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
     kb = InlineKeyboardMarkup([
         [styled_button("⚔️ پذیرش دوئل", callback_data=f"gm:rp:j:{host_db_id}", style="success")],
@@ -324,35 +417,43 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
     if g.phase == "lobby":
         return render_rps_lobby_card(g.host_db_id, g.host_name)
 
-    score_line = f"🔴 {html.escape(g.host_name)} <b>{g.host_score}</b> — <b>{g.opp_score}</b> {html.escape(g.opp_name)} 🔵"
+    p1 = sanitize_display_name(g.host_name)
+    p2 = sanitize_display_name(g.opp_name or "حریف")
+
     if g.phase == "playing":
-        h_ok = "🔒" if g.host_tg_id in g.round_picks else "⏳"
-        o_ok = "🔒" if g.opp_tg_id in g.round_picks else "⏳"
-        note = f"\n<i>{html.escape(g.last_round_note)}</i>\n" if g.last_round_note else "\n"
-        text = (
-            f"✂️ <b>دوئل سنگ‌کاغذقیچی — دست {g.round_num} از ۳</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"{score_line}{note}\n"
-            f"وضعیت انتخاب: {html.escape(g.host_name)} {h_ok} | {html.escape(g.opp_name)} {o_ok}"
+        h_status = "🔒 انتخاب شد" if g.host_tg_id in g.round_picks else "⏳ در انتظار"
+        o_status = "🔒 انتخاب شد" if g.opp_tg_id in g.round_picks else "⏳ در انتظار"
+        board = (
+            f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score)} • {h_status}\n"
+            f"🔵 <b>{p2}</b>  {_pips(g.opp_score)} • {o_status}</blockquote>"
         )
+        parts = [f"✂️ <b>دوئل سنگ‌کاغذقیچی</b> • 🔥 دست {g.round_num} از ۳", board]
+        if g.last_round_note:
+            parts.append(f"<i>{_format_rps_round_note(g.last_round_note)}</i>")
+        parts.append("👇 حرکت خود را مخفیانه انتخاب کنید:")
         kb = InlineKeyboardMarkup([[
             styled_button("🪨 سنگ", callback_data=f"gm:rp:m:{g.game_id}:r"),
             styled_button("📄 کاغذ", callback_data=f"gm:rp:m:{g.game_id}:p"),
             styled_button("✂️ قیچی", callback_data=f"gm:rp:m:{g.game_id}:s"),
         ]])
-        return text, kb
+        return "\n\n".join(parts), kb
 
-    w_name = g.host_name if g.winner_tg_id == g.host_tg_id else g.opp_name
-    lines = [
+    w_name = p1 if g.winner_tg_id == g.host_tg_id else p2
+    board = (
+        f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score)} ({g.host_score})\n"
+        f"🔵 <b>{p2}</b>  {_pips(g.opp_score)} ({g.opp_score})</blockquote>"
+    )
+    parts = [
         "🏁 <b>پایان دوئل سنگ‌کاغذقیچی</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        score_line,
-        f"<i>{html.escape(g.last_round_note)}</i>" if g.last_round_note else "",
-        f"🏆 <b>برنده‌ی کل: {html.escape(w_name)}</b>",
+        f"🏆 برنده: <b>{w_name}</b>",
+        board,
     ]
-    if reward_notes:
-        lines.extend(["", "🪙 <b>جوایز:</b>"] + reward_notes)
-    return "\n".join(line for line in lines if line), None
+    if g.last_round_note:
+        parts.append(f"<i>{_format_rps_round_note(g.last_round_note)}</i>")
+    rew = _render_rewards_block(reward_notes)
+    if rew:
+        parts.append(rew)
+    return "\n\n".join(parts), None
 
 
 def render_mines_config_card(
@@ -362,14 +463,12 @@ def render_mines_config_card(
     mines: int = 5,
     balance: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    bal_line = f"\n🪙 موجودی شما: <b>{int(balance):,} سکه</b>" if balance is not None else ""
+    owner = sanitize_display_name(owner_name)
+    bal_seg = f"  |  🪙 موجودی: <code>{int(balance):,}</code>" if balance is not None else ""
     text = (
-        "💣 <b>مین‌روب شرطی (۵×۵)</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 بازیکن: <b>{html.escape(owner_name)}</b>{bal_line}\n"
-        f"💰 مبلغ شرط: <b>🪙 {bet:,} سکه</b>\n"
-        f"💣 تعداد مین: <b>{mines} از ۲۵ خانه</b>\n\n"
-        "<i>مبلغ شرط و تعداد مین را انتخاب کنید و «شروع بازی» را بزنید:</i>"
+        f"💣 <b>مین‌روب شرطی</b> • <b>{owner}</b>\n\n"
+        f"<blockquote>💰 شرط: <code>{bet:,}</code> سکه  |  💣 بمب: <code>{mines}</code>{bal_seg}</blockquote>\n\n"
+        "👇 مبلغ شرط و تعداد بمب را انتخاب و بازی را شروع کنید:"
     )
     bet_row = [
         styled_button(
@@ -394,19 +493,14 @@ def render_mines_config_card(
 
 def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     gid = g.game_id
+    owner = sanitize_display_name(g.host_name)
     if not g.finished:
         mult = g.current_multiplier
         payout = g.current_payout
-        next_mult = calc_mines_multiplier(g.mines_count, g.safe_opened + 1)
-        next_pay = calc_mines_payout(g.bet_amount, g.mines_count, g.safe_opened + 1)
-        bal_part = f" | موجودی: <b>🪙 {final_balance:,}</b>" if final_balance is not None else ""
         text = (
-            "💣 <b>مین‌روب شرطی (۵×۵)</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>{html.escape(g.host_name)}</b>{bal_part}\n"
-            f"💰 شرط: <b>{g.bet_amount:,} سکه</b> | 💣 مین: <b>{g.mines_count}</b> | 💎 امن بازشده: <b>{g.safe_opened}</b>\n"
-            f"📈 ضریب فعلی: <b>{mult:.2f}x</b> (برداشت: <b>{payout:,} سکه</b>)\n"
-            f"⏭ ضریب بعدی: <b>{next_mult:.2f}x</b> ({next_pay:,} سکه)"
+            f"💣 <b>مین‌روب شرطی</b> • <b>{owner}</b>\n"
+            f"<blockquote>💰 شرط: <code>{g.bet_amount:,}</code> | 💣 بمب: <code>{g.mines_count}</code> | 💎 سالم: <code>{g.safe_opened}</code>\n"
+            f"📈 ضریب: <code>{mult:.2f}x</code> | 🪙 برداشت: <code>{payout:,}</code> سکه</blockquote>"
         )
         rows: list[list] = []
         for r in range(5):
@@ -424,7 +518,6 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
             rows.append([styled_button(f"💰 برداشت {payout:,} سکه", callback_data=f"gm:mn:w:{gid}", style="success")])
         return text, InlineKeyboardMarkup(rows)
 
-    # نمایش صفحه نهایی پس از باخت، برداشت یا انصراف
     grid_lines = []
     for r in range(5):
         cells = []
@@ -442,18 +535,21 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
     grid_str = "\n".join(grid_lines)
 
     if g.cancelled:
-        status_hdr = f"↩️ <b>بازی لغو شد</b> — <b>🪙 {g.bet_amount:,} سکه</b> بازگردانده شد."
+        status_hdr = f"↩️ <b>انصراف از بازی</b> — <code>{g.bet_amount:,}</code> سکه بازگشت."
     elif g.cashed_out:
-        status_hdr = f"🏆 <b>برداشت موفق!</b> <b>🪙 +{g.payout_amount:,} سکه</b> واریز شد."
+        profit = g.payout_amount - g.bet_amount
+        status_hdr = (
+            f"🏆 <b>برداشت موفق!</b> سود: <code>+{profit:,}</code> سکه "
+            f"(کل: <code>{g.payout_amount:,}</code>)"
+        )
     else:
-        status_hdr = f"💥 <b>انفجار!</b> متأسفانه <b>{g.bet_amount:,} سکه</b> از دست رفت."
+        status_hdr = f"💥 <b>انفجار!</b> باخت: <code>-{g.bet_amount:,}</code> سکه"
 
-    bal_line = f"\n💳 موجودی فعلی: <b>🪙 {int(final_balance):,} سکه</b>" if final_balance is not None else ""
+    bal_seg = f"\n💳 موجودی: <code>{int(final_balance):,}</code> سکه" if final_balance is not None else ""
     return (
-        "💣 <b>پایان مین‌روب شرطی</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"{grid_str}\n\n"
-        f"{status_hdr}{bal_line}"
+        f"💣 <b>پایان مین‌روب</b> • <b>{owner}</b>\n"
+        f"{grid_str}\n"
+        f"{status_hdr}{bal_seg}"
     ), None
 
 
@@ -470,8 +566,8 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         "جاسوس spyfall",
         InlineQueryResultArticle(
             id=f"gm-sp-{db_uid}",
-            title="🕵️ جاسوس کیه؟ (۳ تا ۸ نفر)",
-            description="پیدا کردن جاسوس بین اعضا — جایزه 🪙 +35 سکه",
+            title="🕵️ جاسوس کیه؟",
+            description="۳ تا ۸ نفر • تا ۵۵ 🪙 سکه جایزه",
             input_message_content=InputTextMessageContent(t_sp, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
             reply_markup=kb_sp,
         ),
@@ -482,8 +578,8 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         "جرات جرأت حقیقت tod",
         InlineQueryResultArticle(
             id=f"gm-td-{db_uid}",
-            title="🔥 جرأت یا حقیقت گروهی (۲ تا ۱۰ نفر)",
-            description="چالش و سوالات نوبتی گروهی — پاداش 🪙 +20/+30 سکه",
+            title="🔥 جرأت یا حقیقت گروهی",
+            description="۲ تا ۱۰ نفر • ۲۰ تا ۳۰ 🪙 سکه",
             input_message_content=InputTextMessageContent(t_td, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
             reply_markup=kb_td,
         ),
@@ -495,7 +591,7 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         InlineQueryResultArticle(
             id=f"gm-c4-{db_uid}",
             title="🔴 چهار در یک ردیف (Connect 4)",
-            description="بازی دو نفره ۶×۷ داخل چت — جایزه 🪙 +35 سکه",
+            description="۲ نفره ۶×۷ • تا ۵۵ 🪙 سکه جایزه",
             input_message_content=InputTextMessageContent(t_c4, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
             reply_markup=kb_c4,
         ),
@@ -506,8 +602,8 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         "سنگ دوئل کاغذ قیچی rps",
         InlineQueryResultArticle(
             id=f"gm-rp-{db_uid}",
-            title="✂️ دوئل سنگ‌کاغذقیچی (Best of 3)",
-            description="دوئل مخفی ۲ از ۳ — جایزه 🪙 +35 سکه",
+            title="✂️ دوئل سنگ‌کاغذقیچی (۲ از ۳)",
+            description="۲ نفره • تا ۵۵ 🪙 سکه جایزه",
             input_message_content=InputTextMessageContent(t_rp, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
             reply_markup=kb_rp,
         ),
@@ -518,8 +614,8 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         "مین مینروب شرطی mines",
         InlineQueryResultArticle(
             id=f"gm-mn-{db_uid}",
-            title="💣 مین‌روب شرطی (۵×۵ تک‌نفره)",
-            description="شرط با سکه‌ی وفاداری علیه بانک (تا 25x)",
+            title="💣 مین‌روب شرطی (۵×۵)",
+            description="تک‌نفره • تا ۲۵ برابر شرط 🪙",
             input_message_content=InputTextMessageContent(t_mn, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
             reply_markup=kb_mn,
         ),
@@ -601,15 +697,14 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
     if "inline_games" not in allowed_features:
         return None
     text = (
-        "🎮 <b>بازی‌های گروهی و شرطی داخل چت</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "در هر چت یا گروه می‌توانید با تایپ نام کاربری ربات (یا زدن دکمه‌های زیر) بازی را مستقیم وسط چت بفرستید:\n\n"
-        "• 🕵️ <b>جاسوس کیه؟</b> (۳-۸ نفر): برد <b>🪙 35 سکه</b> + میزبان <b>🪙 20 سکه</b>\n"
-        "• 🔥 <b>جرأت یا حقیقت</b> (۲-۱۰ نفر): میزبان <b>🪙 30 سکه</b> / اعضا <b>🪙 20 سکه</b>\n"
-        "• 🔴 <b>چهار در یک ردیف</b> (۲ نفر): برد <b>🪙 35 سکه</b> + میزبان <b>🪙 20 سکه</b>\n"
-        "• ✂️ <b>سنگ‌کاغذقیچی</b> (۲ نفر): برد <b>🪙 35 سکه</b> + میزبان <b>🪙 20 سکه</b>\n"
-        "• 💣 <b>مین‌روب شرطی</b> (تک‌نفره): شرط با <b>🪙 سکه</b> تا ضریب <b>25x</b>!\n\n"
-        "💡 دستورات سریع سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>، <code>.مین</code>"
+        "🎮 <b>بازی‌های گروهی و شرطی داخل چت</b>\n\n"
+        "<blockquote>🪙 سقف روزانه: <code>200</code> سکه اشتراک / <code>60</code> سکه تست</blockquote>\n\n"
+        "▫️ 🕵️ <b>جاسوس کیه؟</b> (۳ تا ۸ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
+        "▫️ 🔥 <b>جرأت یا حقیقت</b> (۲ تا ۱۰ نفر) — میزبان <code>+30</code> • اعضا <code>+20</code> سکه\n"
+        "▫️ 🔴 <b>چهار در یک ردیف</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
+        "▫️ ✂️ <b>سنگ‌کاغذقیچی</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
+        "▫️ 💣 <b>مین‌روب شرطی</b> (تک‌نفره) — شرط با 🪙 سکه تا ضریب <code>25x</code>\n\n"
+        "💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>، <code>.مین</code>"
     )
     kb = InlineKeyboardMarkup([
         [
@@ -650,8 +745,10 @@ async def _settle_spyfall_rewards(g: SpyfallGame) -> list[str]:
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )
-        if res.get("awarded", 0) > 0:
-            notes.append(f"• {html.escape(p.name)}: <b>🪙 +{res['awarded']} سکه</b>")
+        tag = "برد + میزبانی" if (won and is_host) else ("برد" if won else "میزبانی")
+        line = _format_reward_entry(p.name, res, requested_pts=pts, reason_tag=tag)
+        if line:
+            notes.append(line)
     return notes
 
 
@@ -676,8 +773,10 @@ async def _settle_tod_rewards(g: TodGame) -> list[str]:
             host_bonus_portion=host_extra,
             opponent_key=opp_key,
         )
-        if res.get("awarded", 0) > 0:
-            notes.append(f"• {html.escape(p.name)}: <b>🪙 +{res['awarded']} سکه</b>")
+        tag = "میزبانی" if is_host else "مشارکت"
+        line = _format_reward_entry(p.name, res, requested_pts=pts, reason_tag=tag)
+        if line:
+            notes.append(line)
     return notes
 
 
@@ -694,10 +793,13 @@ async def _settle_c4_rewards(g: Connect4Game) -> list[str]:
         is_host = (tg_id == g.host_tg_id)
         if g.winner_slot is not None:
             pts = ((loyalty.GAME_REWARD_COMPETITIVE_WIN if won else 0) + (loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0)) if g.total_moves >= 7 else 0
+            tag = "برد + میزبانی" if (won and is_host) else ("برد" if won else "میزبانی")
         elif g.is_draw:
             pts = loyalty.GAME_REWARD_C4_DRAW if g.total_moves >= 12 else 0
+            tag = "تساوی"
         else:
             pts = 0
+            tag = "مشارکت"
         res = await loyalty.grant_game_reward(
             tg_id,
             pts,
@@ -707,8 +809,9 @@ async def _settle_c4_rewards(g: Connect4Game) -> list[str]:
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )
-        if res.get("awarded", 0) > 0:
-            notes.append(f"• {html.escape(name)}: <b>🪙 +{res['awarded']} سکه</b>")
+        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag)
+        if line:
+            notes.append(line)
     return notes
 
 
@@ -733,8 +836,10 @@ async def _settle_rps_rewards(g: RpsGame) -> list[str]:
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )
-        if res.get("awarded", 0) > 0:
-            notes.append(f"• {html.escape(name)}: <b>🪙 +{res['awarded']} سکه</b>")
+        tag = "برد + میزبانی" if (won and is_host) else ("برد" if won else "میزبانی")
+        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag)
+        if line:
+            notes.append(line)
     return notes
 
 
@@ -918,7 +1023,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
             async with g.lock:
                 if act == "r":
-                    _ok, secret_txt = g.get_secret_role_alert(actor_tg)
+                    ok_role, secret_txt = g.get_secret_role_alert(actor_tg)
+                    if ok_role and actor_tg == g.spy_tg_id:
+                        secret_txt = "🕵️ شما جاسوس هستید!\nمکان را از صحبت بقیه حدس بزنید."
                     await query.answer(secret_txt[:190], show_alert=True)
                     return
                 if act == "vo":

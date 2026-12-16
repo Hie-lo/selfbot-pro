@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import html
 import logging
+import re
+import unicodedata
 
 from telegram import InlineKeyboardMarkup
 from telegram.error import BadRequest
@@ -89,3 +92,53 @@ async def safe_edit_panel(
     except BadRequest as exc:
         if "not modified" not in str(exc).lower():
             raise
+
+
+_SUPERSCRIPT_SUBSCRIPT_DIGITS = "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089\uff10-\uff19"
+_CLOCK_DIGIT = rf"(?:[\d{_SUPERSCRIPT_SUBSCRIPT_DIGITS}])"
+_TRAILING_CLOCK_RE = re.compile(
+    rf"(?:[\s|•\-–—·]*(?:🕒|🕐|🕑|🕓|🕔|🕕|🕖|🕗|🕘|🕙|🕚|🕛|⏰)?\s*(?:[【\[\(]\s*)?{_CLOCK_DIGIT}{{1,2}}\s*[:：\u2236]\s*{_CLOCK_DIGIT}{{2}}(?:\s*[】\]\)])?)+$"
+)
+_LEADING_BULLETS_STRIP = "-•▪▫‣⁃–—·*| "
+
+
+def sanitize_plain_name(raw_name: str | None, *, max_len: int = 14) -> str:
+    """پاک‌سازی نام کاربر از Zalgo، کنترل‌کاراکترهای BiDi، ساعت انتهای اسم و ایزوله‌سازی FSI/PDI."""
+    text = unicodedata.normalize("NFC", raw_name or "")
+    cleaned_chars: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me"):
+            continue
+        if cat == "Cf" and ch != "\u200c":
+            continue
+        if cat == "Cc":
+            if ch in ("\n", "\r", "\t"):
+                cleaned_chars.append(" ")
+            continue
+        cleaned_chars.append(ch)
+
+    name = "".join(cleaned_chars)
+    without_clock = _TRAILING_CLOCK_RE.sub("", name).strip()
+    if without_clock:
+        name = without_clock
+
+    name = re.sub(r"\s+", " ", name).strip()
+    without_bullets = name.lstrip(_LEADING_BULLETS_STRIP).strip()
+    if without_bullets:
+        name = without_bullets
+
+    if not name:
+        name = "بازیکن"
+    elif max_len > 0 and len(name) > max_len:
+        cut = max(1, max_len - 1)
+        name = f"{name[:cut].rstrip()}…"
+
+    return f"\u2068{name}\u2069"
+
+
+def sanitize_display_name(raw_name: str | None, *, max_len: int = 14) -> str:
+    """نسخه HTML-ایمن و ایزوله‌شده‌ی نام بازیکن (`\\u2068...\\u2069`) برای کارت‌های پیام."""
+    plain = sanitize_plain_name(raw_name, max_len=max_len)
+    inner = plain[1:-1] if plain.startswith("\u2068") and plain.endswith("\u2069") else plain
+    return f"\u2068{html.escape(inner)}\u2069"

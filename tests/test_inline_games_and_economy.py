@@ -40,8 +40,10 @@ from core.games_engine import (  # noqa: E402
     get_game,
     get_game_by_msg_key,
 )
+from html.parser import HTMLParser
 from bot import inline_games as ig_mod  # noqa: E402
 from bot import user_profile as up_mod  # noqa: E402
+from bot.inline_panel_kit import sanitize_display_name  # noqa: E402
 from database import db  # noqa: E402
 from plugins.inline_games import execute_inline_game_command  # noqa: E402
 from plugins.panel import PanelPlugin  # noqa: E402
@@ -616,12 +618,177 @@ async def test_mines_concurrency_and_eviction():
     print("  ✓ test_mines_concurrency_and_eviction")
 
 
+async def test_ui_ux_bidi_and_html_integrity():
+    await _reset_fresh_db()
+
+    # 1) sanitize_display_name BiDi, Zalgo, clock, bullet & HTML checks
+    z_clean = sanitize_display_name("ᵗ᷒ᰰ𝑴𝒆𝒘ᵗ᷒ᰰ ¹⁸:¹⁹")
+    assert z_clean.startswith("\u2068") and z_clean.endswith("\u2069")
+    assert "¹⁸" not in z_clean and "᷒" not in z_clean and "𝑴𝒆𝒘" in z_clean
+
+    fa_zwnj = sanitize_display_name("آرش می‌روم 【14:35】")
+    assert fa_zwnj == "\u2068آرش می‌روم\u2069"
+
+    bidi_strip = sanitize_display_name("\u202eEvil\u202c ۱۸:۱۹")
+    assert bidi_strip == "\u2068Evil\u2069" and "\u202e" not in bidi_strip
+
+    xss_clean = sanitize_display_name("<script>alert()</script>")
+    assert "<" not in xss_clean and ">" not in xss_clean and "&lt;script&gt;" in xss_clean
+
+    dash_clean = sanitize_display_name("-Darci")
+    assert dash_clean == "\u2068Darci\u2069"
+
+    bullet_only = sanitize_display_name("  ---  ")
+    assert bullet_only == "\u2068---\u2069"
+    empty_clean = sanitize_display_name("  \u202e  ")
+    assert empty_clean == "\u2068بازیکن\u2069"
+
+    # Strict HTML balance & layout validator
+    _ALLOWED_TAGS = {"b", "i", "code", "blockquote"}
+
+    class _TagChecker(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack: list[str] = []
+
+        def handle_starttag(self, tag, attrs):
+            assert tag in _ALLOWED_TAGS and not attrs, f"Disallowed tag/attrs: <{tag}>"
+            self.stack.append(tag)
+
+        def handle_endtag(self, tag):
+            assert self.stack and self.stack[-1] == tag, f"Unbalanced HTML closing tag: </{tag}>"
+            self.stack.pop()
+
+    import re as _re
+
+    def _assert_clean_card(txt: str):
+        assert "━━" not in txt, f"Banned divider in card:\n{txt}"
+        for ln in txt.splitlines():
+            assert not ln.lstrip().startswith("- "), f"ASCII dash bullet in card:\n{ln}"
+        # Strip valid allowed HTML tags and confirm ZERO raw < or > remain
+        stripped = _re.sub(r"</?(?:b|i|code|blockquote)>", "", txt)
+        assert "<" not in stripped and ">" not in stripped, f"Raw < or > in card text:\n{stripped}"
+        chk = _TagChecker()
+        chk.feed(txt)
+        chk.close()
+        assert not chk.stack, f"Unclosed HTML tags: {chk.stack}"
+
+    # Render & validate ALL 5 games across all phases with hostile BiDi/Zalgo names
+    bad1 = "ᵗ᷒ᰰ𝑴𝒆𝒘ᵗ᷒ᰰ ¹⁸:¹⁹"
+    bad2 = "-Darci <X>\u202e 12:30"
+    u1 = await db.create_user(711, bad1, "u711")
+    u2 = await db.create_user(712, bad2, "u712")
+    u3 = await db.create_user(713, "آرش می‌روم", "u713")
+
+    # Hub + inline popup articles
+    hub_txt, hub_kb = ig_mod.build_games_hub_view({"inline_games"})
+    _assert_clean_card(hub_txt)
+    _assert_markup_bytes_and_styles(hub_kb)
+    for _, art in ig_mod._game_articles_for_user(u1["id"], 711, bad1, 500):
+        _assert_clean_card(art.input_message_content.message_text)
+        _assert_markup_bytes_and_styles(art.reply_markup)
+
+    # Spyfall (lobby, playing, voting, finish + tagged rewards)
+    from core.games_engine import PlayerInfo
+    sp = SpyfallGame(
+        game_id="spui0001", msg_key="mk_ui_sp", game_type="spyfall",
+        host_db_id=u1["id"], host_tg_id=711, host_name=bad1,
+        created_at=1.0, last_activity_at=1.0,
+        players=[PlayerInfo(711, bad1), PlayerInfo(712, bad2), PlayerInfo(713, "آرش می‌روم")],
+    )
+    t, kb = ig_mod.render_spyfall_card(sp)
+    _assert_clean_card(t); _assert_markup_bytes_and_styles(kb)
+    sp.start_game()
+    t, kb = ig_mod.render_spyfall_card(sp)
+    _assert_clean_card(t); _assert_markup_bytes_and_styles(kb)
+    sp.open_voting()
+    t, kb = ig_mod.render_spyfall_card(sp)
+    _assert_clean_card(t); _assert_markup_bytes_and_styles(kb)
+    sp.phase = "finished"; sp.finished = True; sp.spy_caught = True
+    t, _ = ig_mod.render_spyfall_card(sp, [
+        ig_mod._format_reward_entry(bad1, {"awarded": 55, "reason": "ok"}, requested_pts=55, reason_tag="برد + میزبانی"),
+        ig_mod._format_reward_entry(bad2, {"awarded": 0, "reason": "daily_cap_reached"}, requested_pts=35, reason_tag="برد"),
+    ])
+    _assert_clean_card(t)
+    assert "برد + میزبانی" in t and "سقف روزانه تکمیل" in t and "جوایز ثبت‌شده" in t
+
+    # Truth or Dare (lobby, choose, prompt, finish)
+    td = TodGame(
+        game_id="tdui0001", msg_key="mk_ui_td", game_type="tod",
+        host_db_id=u1["id"], host_tg_id=711, host_name=bad1,
+        created_at=1.0, last_activity_at=1.0,
+        players=[PlayerInfo(711, bad1), PlayerInfo(712, bad2)],
+    )
+    _assert_clean_card(ig_mod.render_tod_card(td)[0])
+    td.start_game()
+    _assert_clean_card(ig_mod.render_tod_card(td)[0])
+    td.pick_choice(711, "truth")
+    _assert_clean_card(ig_mod.render_tod_card(td)[0])
+    td.turns_completed = 3; td.phase = "finished"; td.finished = True
+    td_fin, _ = ig_mod.render_tod_card(td, [
+        ig_mod._format_reward_entry(bad1, {"awarded": 30, "reason": "ok"}, requested_pts=30, reason_tag="میزبانی"),
+        ig_mod._format_reward_entry(bad2, {"awarded": 20, "reason": "ok"}, requested_pts=20, reason_tag="مشارکت"),
+    ])
+    _assert_clean_card(td_fin)
+    assert "میزبانی" in td_fin and "مشارکت" in td_fin
+
+    # Connect 4 (lobby, playing, fast-win <7 moves without raw <)
+    c4 = Connect4Game(
+        game_id="c4ui0001", msg_key="mk_ui_c4", game_type="c4",
+        host_db_id=u1["id"], host_tg_id=711, host_name=bad1,
+        created_at=1.0, last_activity_at=1.0,
+    )
+    _assert_clean_card(ig_mod.render_c4_card(c4)[0])
+    c4.join_opponent(712, bad2)
+    _assert_clean_card(ig_mod.render_c4_card(c4)[0])
+    c4.phase = "finished"; c4.finished = True; c4.winner_slot = 1; c4.total_moves = 7
+    c4_fin, _ = ig_mod.render_c4_card(c4, [
+        ig_mod._format_reward_entry(bad2, {"awarded": 35, "reason": "ok"}, requested_pts=35, reason_tag="برد"),
+    ])
+    _assert_clean_card(c4_fin)
+    assert "برد" in c4_fin
+
+    # RPS (lobby, playing with last_round_note containing raw '>', finish)
+    rps = RpsGame(
+        game_id="rpui0001", msg_key="mk_ui_rp", game_type="rps",
+        host_db_id=u1["id"], host_tg_id=711, host_name=bad1,
+        created_at=1.0, last_activity_at=1.0,
+    )
+    _assert_clean_card(ig_mod.render_rps_card(rps)[0])
+    rps.join_opponent(712, bad2)
+    rps.submit_pick(711, "r")
+    _assert_clean_card(ig_mod.render_rps_card(rps)[0])
+    rps.submit_pick(712, "p")  # sets last_round_note with '>'!
+    rps_mid, _ = ig_mod.render_rps_card(rps)
+    _assert_clean_card(rps_mid)
+    assert "در برابر" in rps_mid and "🟢" in rps_mid
+    rps.phase = "finished"; rps.finished = True; rps.winner_tg_id = 712
+    _assert_clean_card(ig_mod.render_rps_card(rps, [
+        ig_mod._format_reward_entry(bad2, {"awarded": 35, "reason": "ok"}, requested_pts=35, reason_tag="برد"),
+    ])[0])
+
+    # Mines (config, compact active HUD <= 5 lines, boom, cashout, cancel)
+    mn_cfg, mn_kb = ig_mod.render_mines_config_card(u1["id"], bad1, balance=500)
+    _assert_clean_card(mn_cfg); _assert_markup_bytes_and_styles(mn_kb)
+    mn = MinesGame.create_board(
+        game_id="mnui0001", msg_key="mk_ui_mn", host_db_id=u1["id"],
+        host_tg_id=711, host_name=bad1, bet_amount=50, mines_count=5, now_mono=1.0,
+    )
+    mn_act, mn_akb = ig_mod.render_mines_board_card(mn, final_balance=450)
+    _assert_clean_card(mn_act); _assert_markup_bytes_and_styles(mn_akb)
+    assert len(mn_act.splitlines()) <= 5, f"Mines HUD too tall: {len(mn_act.splitlines())} lines"
+    mn.cashed_out = True; mn.finished = True; mn.payout_amount = 110
+    _assert_clean_card(ig_mod.render_mines_board_card(mn, final_balance=560)[0])
+    print("  ✓ test_ui_ux_bidi_and_html_integrity")
+
+
 async def _main():
     await test_economy_rebalance_and_migration_v9()
     await test_inline_popup_launcher()
     await test_daily_caps_and_antifarm()
     await test_gameplay_spyfall_tod_c4_rps()
     await test_mines_concurrency_and_eviction()
+    await test_ui_ux_bidi_and_html_integrity()
     await db.close_db()
     print("ALL PHASE 9 INLINE GAMES & COIN ECONOMY TESTS PASSED")
 
