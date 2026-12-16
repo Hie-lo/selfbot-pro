@@ -117,6 +117,11 @@ from bot.inline_games import (
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import cb_user_profile, cb_user_profile_actions
+from bot.profile_editor import (
+    cb_profile_editor,
+    ensure_seeded_nickname,
+    handle_profile_input,
+)
 from bot.onboarding import (
     cb_onboarding,
     register_main_menu_renderer,
@@ -231,6 +236,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
+        context.user_data.pop("profile_input", None)
     user = await get_or_create_user(update)
     args = getattr(context, "args", None)
     if args and not is_admin_id(update.effective_user.id):
@@ -242,6 +248,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     user = await db.get_user(update.effective_user.id) or user
             except Exception as exc:
                 logger.debug(f"bind_user_referrer skipped: {exc}")
+    try:
+        user = await ensure_seeded_nickname(update.effective_user, user)
+    except Exception as exc:
+        logger.debug(f"nickname seed skipped: {exc}")
     show_ob, mark_seen = await should_auto_onboard(
         user, update.effective_user.id, args=args
     )
@@ -258,6 +268,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await db.set_user_onboarding_seen(int(user["id"]), True)
 
     text, markup = await render_main_menu_for_user(update.effective_user, user)
+    if (
+        not is_admin_id(update.effective_user.id)
+        and not bool(user.get("profile_bonus_claimed", False))
+    ):
+        text = f"{text}\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
     await update.message.reply_text(text, reply_markup=markup)
 
 
@@ -842,6 +857,7 @@ async def cb_connect(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ست کردن state
+    context.user_data.pop("profile_input", None)
     context.user_data["awaiting_phone"] = True
     await query.edit_message_text(t("login_start"))
 
@@ -1023,6 +1039,9 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         ok_text = t("login_success")
         if trial_activated:
             ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
+        u_fresh_login = await db.get_user_by_id(user["id"]) or user
+        if not bool(u_fresh_login.get("profile_bonus_claimed", False)):
+            ok_text += "\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
         await query.edit_message_text(
             ok_text,
             reply_markup=await main_kb_for_user(
@@ -1109,8 +1128,22 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if await handle_ai_text(update, context, user["id"]):
             return
 
+    # اولویت ۷: ورودی متنی ویرایش پروفایل کاربری (فقط وقتی هیچ state اولویت‌دارتری فعال نیست)
+    if context.user_data.get("profile_input") and not context.user_data.get("awaiting_receipt"):
+        if await handle_profile_input(update, context):
+            return
+
     # هیچ state ای نیست → نادیده بگیر
     return
+
+
+async def handle_private_media_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """مسیریاب رسانه خصوصی: رسید پرداخت در اولویت است، سپس ورودی عکس پروفایل کاربری."""
+    if context.user_data.get("awaiting_receipt"):
+        await handle_receipt_photo(update, context)
+        return
+    if context.user_data.get("profile_input"):
+        await handle_profile_input(update, context)
 
 
 async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1151,6 +1184,9 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok_text = t("login_success")
         if trial_activated:
             ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
+        u_fresh_login = await db.get_user_by_id(user["id"]) or user
+        if not bool(u_fresh_login.get("profile_bonus_claimed", False)):
+            ok_text += "\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
         await safe_send(
             update.effective_chat,
             ok_text,
@@ -1754,6 +1790,9 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if context.user_data.get("bc_draft"):
             if (cb and not (cb.data or "").startswith("bc:")) or is_slash:
                 context.user_data.pop("bc_draft", None)
+        if context.user_data.get("profile_input"):
+            if (cb and not (cb.data or "").startswith("pf:")) or is_slash:
+                context.user_data.pop("profile_input", None)
 
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):
@@ -1942,6 +1981,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
+    app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
     app.add_handler(CallbackQueryHandler(cb_disconnect, pattern="^disconnect$"))
     app.add_handler(CallbackQueryHandler(cb_confirm_disconnect, pattern="^confirm_disconnect$"))
@@ -2008,9 +2048,18 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_fwd_delete_confirm, pattern="^fwd_delete_confirm$"))
     app.add_handler(CallbackQueryHandler(cb_fwd_delete_cancel, pattern="^fwd_delete_cancel$"))
 
-    # ── 6. عکس رسید پرداخت ──
+    # ── 6. عکس رسید پرداخت و عکس پروفایل کاربری ──
     app.add_handler(MessageHandler(
-        (filters.PHOTO | filters.Document.IMAGE) & filters.ChatType.PRIVATE,
+        (
+            filters.PHOTO
+            | filters.Document.ALL
+            | filters.VIDEO
+            | filters.ANIMATION
+            | filters.Sticker.ALL
+            | filters.AUDIO
+            | filters.VOICE
+        )
+        & filters.ChatType.PRIVATE,
         handle_receipt_photo,
     ))
 

@@ -73,14 +73,20 @@ async def should_auto_onboard(
     return False, True
 
 
-def _step_kb(step: int) -> InlineKeyboardMarkup:
+def _step_kb(step: int, *, need_gender: bool = False) -> InlineKeyboardMarkup:
     if step == 0:
-        return InlineKeyboardMarkup([
-            [
-                styled_button("بعدی ➡️", callback_data="ob:step:1", style="primary"),
-                styled_button("رد کردن ⏭", callback_data="ob:skip"),
-            ]
+        rows = []
+        if need_gender:
+            rows.append([
+                styled_button("👨 آقا", callback_data="pf:sg:m"),
+                styled_button("👩 خانم", callback_data="pf:sg:f"),
+                styled_button("⏭ بعداً", callback_data="pf:sg:skip"),
+            ])
+        rows.append([
+            styled_button("بعدی ➡️", callback_data="ob:step:1", style="primary"),
+            styled_button("رد کردن ⏭", callback_data="ob:skip"),
         ])
+        return InlineKeyboardMarkup(rows)
     if step == 1:
         return InlineKeyboardMarkup([
             [
@@ -121,14 +127,21 @@ async def render_onboarding_step(
             or "دوست عزیز"
         )
         safe_name = html.escape(str(first_name))
+        need_gender = user.get("gender") not in ("male", "female")
+        gender_nudge = (
+            "\n\n✨ برای شخصی‌سازی بازی‌ها و تکمیل سریع پروفایل (🎁 <b>+۱۰۰ سکه هدیه</b>)، جنسیت خود را انتخاب کنید:"
+            if need_gender
+            else "\n\n🎁 با تکمیل «👤 پروفایل کاربری» می‌توانید <b>+۱۰۰ 🪙 سکه هدیه</b> دریافت کنید!"
+        )
         text = (
             "👋 <b>۱/۳ — خوش آمدید!</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"سلام <b>{safe_name}</b> عزیز؛ به دستیار هوشمند تلگرام خوش آمدی.\n\n"
             "این ربات ابزارهای مدیریت و امکانات کمکی اکانت تلگرام را در اختیار تو می‌گذارد.\n"
             "🎁 با اولین اتصال از بخش <b>«🔗 اتصال اکانت»</b>، <b>۷ روز تست رایگان</b> به‌صورت خودکار برایت فعال می‌شود!"
+            f"{gender_nudge}"
         )
-        return text, _step_kb(0)
+        return text, _step_kb(0, need_gender=need_gender)
 
     if step == 1:
         text = (

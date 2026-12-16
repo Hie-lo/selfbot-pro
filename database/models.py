@@ -103,6 +103,7 @@ class User(Base):
         Index("idx_users_phone", "phone_hash"),
         Index("idx_users_tier", "tier_slug"),
         Index("idx_users_ref", "referred_by_user_id"),
+        Index("ix_users_public_id", "public_id", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -134,6 +135,16 @@ class User(Base):
     trial_used: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     referred_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     referral_rewarded: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    public_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    nickname: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    gender: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    gender_changes_used: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    gender_changed_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    age: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    province: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    bio: Mapped[str | None] = mapped_column(String(140), nullable=True)
+    photo_file_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    profile_bonus_claimed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)

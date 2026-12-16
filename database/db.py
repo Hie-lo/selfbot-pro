@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -115,6 +116,16 @@ _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("trial_used", "BOOLEAN DEFAULT 0"),
     ("referred_by_user_id", "INTEGER"),
     ("referral_rewarded", "BOOLEAN DEFAULT 0"),
+    ("public_id", "VARCHAR(16)"),
+    ("nickname", "VARCHAR(32)"),
+    ("gender", "VARCHAR(10)"),
+    ("gender_changes_used", "INTEGER DEFAULT 0"),
+    ("gender_changed_at", "TEXT"),
+    ("age", "INTEGER"),
+    ("province", "VARCHAR(40)"),
+    ("bio", "VARCHAR(140)"),
+    ("photo_file_id", "VARCHAR(256)"),
+    ("profile_bonus_claimed", "BOOLEAN DEFAULT 0"),
 )
 
 _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -472,6 +483,46 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
+        # ۸) مهاجرت یک‌باره‌ی Phase 10 (ستون‌های پروفایل کاربری + backfill شناسه عمومی + ایندکس یکتا)
+        migrated_v10 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v10_user_profile"
+            )
+        )
+        if migrated_v10 != "1":
+            await s.execute(
+                sa_text("UPDATE users SET gender_changes_used = 0 WHERE gender_changes_used IS NULL")
+            )
+            await s.execute(
+                sa_text("UPDATE users SET profile_bonus_claimed = 0 WHERE profile_bonus_claimed IS NULL")
+            )
+            existing_pids_res = await s.execute(
+                select(User.public_id).where(User.public_id.is_not(None), User.public_id != "")
+            )
+            used_pids = {str(r[0]) for r in existing_pids_res.all() if r[0]}
+            missing_users = list(
+                (
+                    await s.execute(
+                        select(User).where(or_(User.public_id.is_(None), User.public_id == ""))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for mu in missing_users:
+                cand = _next_public_id_candidate(used_pids)
+                used_pids.add(cand)
+                mu.public_id = cand
+            await s.flush()
+            await s.execute(
+                sa_text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_public_id ON users(public_id)")
+            )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v10_user_profile", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
 
 async def close_db() -> None:
     """Dispose SQLAlchemy engine cleanly."""
@@ -511,6 +562,34 @@ async def _session():
 # ═══════ Users ═══════
 
 
+_PUBLIC_ID_RNG = secrets.SystemRandom()
+
+
+def _next_public_id_candidate(existing: set[str] | None = None) -> str:
+    taken = existing or set()
+    for _ in range(32):
+        cand = f"U{_PUBLIC_ID_RNG.randint(100000, 999999)}"
+        if cand not in taken:
+            return cand
+    while True:
+        cand = f"U{secrets.token_hex(4).upper()}"
+        if cand not in taken:
+            return cand
+
+
+async def _generate_unique_public_id(s: AsyncSession) -> str:
+    for _ in range(32):
+        cand = f"U{_PUBLIC_ID_RNG.randint(100000, 999999)}"
+        hit = await s.scalar(select(User.id).where(User.public_id == cand).limit(1))
+        if hit is None:
+            return cand
+    while True:
+        cand = f"U{secrets.token_hex(4).upper()}"
+        hit = await s.scalar(select(User.id).where(User.public_id == cand).limit(1))
+        if hit is None:
+            return cand
+
+
 def _user_to_dict(obj) -> dict | None:
     d = row_to_dict(obj)
     if d is None:
@@ -518,6 +597,8 @@ def _user_to_dict(obj) -> dict | None:
     d["has_seen_onboarding"] = bool(d.get("has_seen_onboarding", False))
     d["trial_used"] = bool(d.get("trial_used", False))
     d["referral_rewarded"] = bool(d.get("referral_rewarded", False))
+    d["profile_bonus_claimed"] = bool(d.get("profile_bonus_claimed", False))
+    d["gender_changes_used"] = int(d.get("gender_changes_used") or 0)
     return d
 
 
@@ -527,6 +608,7 @@ async def create_user(
     now = utcnow()
     default_ai = bool(ADMIN_TELEGRAM_ID and int(telegram_id) == int(ADMIN_TELEGRAM_ID))
     async with _session() as s:
+        pub_id = await _generate_unique_public_id(s)
         stmt = (
             sqlite_insert(User)
             .values(
@@ -535,6 +617,7 @@ async def create_user(
                 username=username,
                 has_ai_access=default_ai,
                 has_ai_prompt_access=default_ai,
+                public_id=pub_id,
                 created_at=now,
                 last_seen_at=now,
             )
@@ -549,7 +632,68 @@ async def create_user(
             .returning(User)
         )
         res = await s.execute(stmt)
-        return _user_to_dict(res.scalar_one())
+        user_obj = res.scalar_one()
+        if not user_obj.public_id:
+            user_obj.public_id = pub_id
+            await s.flush()
+        return _user_to_dict(user_obj)
+
+
+ALLOWED_PROFILE_FIELDS: frozenset[str] = frozenset(
+    {"nickname", "age", "province", "bio", "photo_file_id"}
+)
+
+
+async def update_user_profile(user_id: int, **fields) -> dict | None:
+    """به‌روزرسانی ایمن فیلدهای مجاز پروفایل کاربری با allowlist سخت‌گیرانه (بر اساس users.id)."""
+    if not fields:
+        return await get_user_by_db_id(int(user_id))
+    bad_keys = set(fields.keys()) - ALLOWED_PROFILE_FIELDS
+    if bad_keys:
+        raise ValueError(f"Disallowed profile fields: {sorted(bad_keys)}")
+    async with _session() as s:
+        res = await s.execute(
+            update(User)
+            .where(User.id == int(user_id))
+            .values(**fields)
+            .returning(User)
+        )
+        return _user_to_dict(res.scalar_one_or_none())
+
+
+async def get_user_by_public_id(public_id: str) -> dict | None:
+    norm = (public_id or "").strip().upper()
+    if not norm:
+        return None
+    async with _session() as s:
+        res = await s.execute(select(User).where(User.public_id == norm))
+        return _user_to_dict(res.scalar_one_or_none())
+
+
+async def get_user_gender(telegram_id: int) -> str | None:
+    async with _session() as s:
+        val = await s.scalar(
+            select(User.gender).where(User.telegram_id == int(telegram_id))
+        )
+        return val if val in ("male", "female") else None
+
+
+async def get_user_genders(
+    telegram_ids: list[int] | set[int] | tuple[int, ...],
+) -> dict[int, str | None]:
+    clean_ids = list({int(x) for x in telegram_ids if x is not None})
+    if not clean_ids:
+        return {}
+    async with _session() as s:
+        rows = (
+            await s.execute(
+                select(User.telegram_id, User.gender).where(User.telegram_id.in_(clean_ids))
+            )
+        ).all()
+    return {
+        int(tg): (g if g in ("male", "female") else None)
+        for tg, g in rows
+    }
 
 
 async def get_user(telegram_id: int) -> dict | None:

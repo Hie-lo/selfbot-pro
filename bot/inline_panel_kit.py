@@ -137,8 +137,18 @@ def sanitize_plain_name(raw_name: str | None, *, max_len: int = 14) -> str:
     return f"\u2068{name}\u2069"
 
 
-def sanitize_display_name(raw_name: str | None, *, max_len: int = 14) -> str:
+def sanitize_display_name(
+    raw_name: str | None,
+    *,
+    gender: str | None = None,
+    max_len: int = 14,
+) -> str:
     """نسخه HTML-ایمن و ایزوله‌شده‌ی نام بازیکن (`\\u2068...\\u2069`) برای کارت‌های پیام."""
     plain = sanitize_plain_name(raw_name, max_len=max_len)
     inner = plain[1:-1] if plain.startswith("\u2068") and plain.endswith("\u2069") else plain
-    return f"\u2068{html.escape(inner)}\u2069"
+    core = f"\u2068{html.escape(inner)}\u2069"
+    if gender == "male":
+        return f"👨 {core}"
+    if gender == "female":
+        return f"👩 {core}"
+    return core

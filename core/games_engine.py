@@ -157,6 +157,7 @@ def calc_mines_payout(bet_amount: int, mines_count: int, safe_opened: int) -> in
 class PlayerInfo:
     tg_id: int
     name: str
+    gender: str | None = None
 
 
 @dataclass
@@ -169,6 +170,7 @@ class BaseGameSession:
     host_name: str
     created_at: float
     last_activity_at: float
+    host_gender: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     settled: bool = False
     finished: bool = False
@@ -205,7 +207,7 @@ class SpyfallGame(BaseGameSession):
         self.touch()
         return True, f"تعداد جاسوس: {self.spy_count} نفر"
 
-    def add_player(self, tg_id: int, name: str) -> tuple[bool, str]:
+    def add_player(self, tg_id: int, name: str, *, gender: str | None = None) -> tuple[bool, str]:
         if self.phase != "lobby":
             return False, "این دست قبلاً شروع شده است."
         if int(tg_id) in self.kicked_tg_ids:
@@ -214,7 +216,7 @@ class SpyfallGame(BaseGameSession):
             return False, "شما قبلاً وارد لابی شده‌اید."
         if len(self.players) >= 8:
             return False, "ظرفیت لابی پر است (حداکثر ۸ نفر)."
-        self.players.append(PlayerInfo(tg_id=int(tg_id), name=name or "بازیکن"))
+        self.players.append(PlayerInfo(tg_id=int(tg_id), name=name or "بازیکن", gender=gender))
         self.touch()
         return True, "وارد لابی شدید!"
 
@@ -357,9 +359,10 @@ class SpyfallGame(BaseGameSession):
             host_db_id=self.host_db_id,
             host_tg_id=self.host_tg_id,
             host_name=self.host_name,
+            host_gender=self.host_gender,
             created_at=now_mono,
             last_activity_at=now_mono,
-            players=[PlayerInfo(tg_id=self.host_tg_id, name=self.host_name)],
+            players=[PlayerInfo(tg_id=self.host_tg_id, name=self.host_name, gender=self.host_gender)],
             spy_count=self.spy_count,
         )
 
@@ -402,7 +405,7 @@ class TodGame(BaseGameSession):
         self.touch()
         return True, f"حالت سوال: {labels[self.prompt_mode]}"
 
-    def add_player(self, tg_id: int, name: str) -> tuple[bool, str]:
+    def add_player(self, tg_id: int, name: str, *, gender: str | None = None) -> tuple[bool, str]:
         if self.phase != "lobby":
             return False, "این دست قبلاً شروع شده است."
         if int(tg_id) in self.kicked_tg_ids:
@@ -411,7 +414,7 @@ class TodGame(BaseGameSession):
             return False, "شما قبلاً وارد لابی شده‌اید."
         if len(self.players) >= 10:
             return False, "ظرفیت لابی پر است (حداکثر ۱۰ نفر)."
-        self.players.append(PlayerInfo(tg_id=int(tg_id), name=name or "بازیکن"))
+        self.players.append(PlayerInfo(tg_id=int(tg_id), name=name or "بازیکن", gender=gender))
         self.touch()
         return True, "وارد بازی شدید!"
 
@@ -584,9 +587,10 @@ class TodGame(BaseGameSession):
             host_db_id=self.host_db_id,
             host_tg_id=self.host_tg_id,
             host_name=self.host_name,
+            host_gender=self.host_gender,
             created_at=now_mono,
             last_activity_at=now_mono,
-            players=[PlayerInfo(tg_id=self.host_tg_id, name=self.host_name)],
+            players=[PlayerInfo(tg_id=self.host_tg_id, name=self.host_name, gender=self.host_gender)],
             prompt_mode=self.prompt_mode,
         )
 
@@ -595,6 +599,7 @@ class TodGame(BaseGameSession):
 class Connect4Game(BaseGameSession):
     opp_tg_id: int | None = None
     opp_name: str = ""
+    opp_gender: str | None = None
     phase: str = "lobby"  # "lobby" | "playing" | "finished"
     first_turn_mode: str = "host"  # "host" | "guest" | "random"
     board: list[list[int]] = field(default_factory=lambda: [[0] * 7 for _ in range(6)])
@@ -616,13 +621,14 @@ class Connect4Game(BaseGameSession):
         self.touch()
         return True, labels[self.first_turn_mode]
 
-    def join_opponent(self, tg_id: int, name: str) -> tuple[bool, str]:
+    def join_opponent(self, tg_id: int, name: str, *, gender: str | None = None) -> tuple[bool, str]:
         if self.phase != "lobby":
             return False, "این دوئل قبلاً پر شده یا تمام شده است."
         if int(tg_id) == self.host_tg_id:
             return False, "نمی‌توانید حریف خودتان شوید! منتظر بازیکن دوم بمانید."
         self.opp_tg_id = int(tg_id)
         self.opp_name = name or "حریف"
+        self.opp_gender = gender
         self.phase = "playing"
         if self.first_turn_mode == "guest":
             self.turn_slot = 2
@@ -708,6 +714,7 @@ class Connect4Game(BaseGameSession):
             host_db_id=self.host_db_id,
             host_tg_id=self.host_tg_id,
             host_name=self.host_name,
+            host_gender=self.host_gender,
             created_at=now_mono,
             last_activity_at=now_mono,
             first_turn_mode=self.first_turn_mode,
@@ -718,6 +725,7 @@ class Connect4Game(BaseGameSession):
 class RpsGame(BaseGameSession):
     opp_tg_id: int | None = None
     opp_name: str = ""
+    opp_gender: str | None = None
     phase: str = "lobby"  # "lobby" | "playing" | "finished"
     target_wins: int = 2  # 2 (Bo3), 3 (Bo5), 4 (Bo7), 1 (Bo1 free-play)
     round_num: int = 1
@@ -746,13 +754,14 @@ class RpsGame(BaseGameSession):
         self.touch()
         return True, f"فرمت دوئل: {labels[self.target_wins]}"
 
-    def join_opponent(self, tg_id: int, name: str) -> tuple[bool, str]:
+    def join_opponent(self, tg_id: int, name: str, *, gender: str | None = None) -> tuple[bool, str]:
         if self.phase != "lobby":
             return False, "این دوئل قبلاً شروع یا تمام شده است."
         if int(tg_id) == self.host_tg_id:
             return False, "نمی‌توانید حریف خودتان شوید!"
         self.opp_tg_id = int(tg_id)
         self.opp_name = name or "حریف"
+        self.opp_gender = gender
         self.phase = "playing"
         self.touch()
         return True, "دوئل آغاز شد! هر دو بازیکن حرکتشان را انتخاب کنند."
@@ -824,6 +833,7 @@ class RpsGame(BaseGameSession):
             host_db_id=self.host_db_id,
             host_tg_id=self.host_tg_id,
             host_name=self.host_name,
+            host_gender=self.host_gender,
             created_at=now_mono,
             last_activity_at=now_mono,
             target_wins=self.target_wins,
@@ -858,6 +868,7 @@ class MinesGame(BaseGameSession):
         mines_count: int,
         now_mono: float,
         allow_free_play: bool = True,
+        host_gender: str | None = None,
     ) -> "MinesGame":
         bet = int(bet_amount)
         mines_c = int(mines_count)
@@ -877,6 +888,7 @@ class MinesGame(BaseGameSession):
             host_db_id=host_db_id,
             host_tg_id=host_tg_id,
             host_name=host_name,
+            host_gender=host_gender,
             created_at=now_mono,
             last_activity_at=now_mono,
             bet_amount=bet,

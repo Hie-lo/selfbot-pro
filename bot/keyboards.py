@@ -52,6 +52,7 @@ def main_menu_kb(
         ])
     buttons.append([
         styled_button("👤 پروفایل من", callback_data="user_profile", style="primary"),
+        styled_button("👤 پروفایل کاربری", callback_data="pf:open", style="primary"),
     ])
     buttons.append([
         styled_button("💎 اشتراک", callback_data="subscription"),

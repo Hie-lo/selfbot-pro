@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text as sa_text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from config import ADMIN_TELEGRAM_ID
@@ -1658,3 +1659,208 @@ async def settle_mines_cashout(
                 )
 
     return {"user_id": db_uid, "payout_amount": pay, "balance": int(new_bal)}
+
+
+# ═══════ 7. Phase 10 User Profile Completion Bonus & Gender Lock ═══════
+
+PROFILE_COMPLETION_BONUS = 100
+GENDER_CHANGE_COST = 200
+GENDER_CHANGE_COOLDOWN_DAYS = 30
+
+IRAN_PROVINCES: tuple[str, ...] = (
+    "آذربایجان شرقی",
+    "آذربایجان غربی",
+    "اردبیل",
+    "اصفهان",
+    "البرز",
+    "ایلام",
+    "بوشهر",
+    "تهران",
+    "چهارمحال و بختیاری",
+    "خراسان جنوبی",
+    "خراسان رضوی",
+    "خراسان شمالی",
+    "خوزستان",
+    "زنجان",
+    "سمنان",
+    "سیستان و بلوچستان",
+    "فارس",
+    "قزوین",
+    "قم",
+    "کردستان",
+    "کرمان",
+    "کرمانشاه",
+    "کهگیلویه و بویراحمد",
+    "گلستان",
+    "گیلان",
+    "لرستان",
+    "مازندران",
+    "مرکزی",
+    "هرمزگان",
+    "همدان",
+    "یزد",
+)
+_IRAN_PROVINCES_SET: frozenset[str] = frozenset(IRAN_PROVINCES)
+
+
+def profile_completion_progress(user: dict | User) -> tuple[int, list[str]]:
+    """محاسبه پیشرفت تکمیل ۵ فیلد اجباری پروفایل (بیوگرافی اختیاری است)."""
+    if isinstance(user, dict):
+        nick = user.get("nickname")
+        gen = user.get("gender")
+        age = user.get("age")
+        prov = user.get("province")
+        photo = user.get("photo_file_id")
+    else:
+        nick = user.nickname
+        gen = user.gender
+        age = user.age
+        prov = user.province
+        photo = user.photo_file_id
+
+    missing: list[str] = []
+    if not (nick and str(nick).strip()):
+        missing.append("nickname")
+    if gen not in ("male", "female"):
+        missing.append("gender")
+    if age is None or not (13 <= int(age) <= 70):
+        missing.append("age")
+    if not (prov and str(prov) in _IRAN_PROVINCES_SET):
+        missing.append("province")
+    if not (photo and str(photo).strip()):
+        missing.append("photo_file_id")
+    return 5 - len(missing), missing
+
+
+async def claim_profile_completion_bonus(db_user_id: int) -> dict:
+    """اعطای اتمیک و یک‌باره‌ی ۱۰۰ سکه پس از تکمیل هر ۵ فیلد اجباری پروفایل."""
+    uid = int(db_user_id)
+    async with _get_user_lock(uid):
+        async with _tx() as s:
+            user = await s.get(User, uid)
+            if user is None:
+                raise ValueError(f"User {uid} not found")
+            if bool(user.is_banned):
+                raise ValueError("حساب کاربر مسدود است.")
+
+            done_cnt, missing = profile_completion_progress(user)
+            if done_cnt < 5:
+                return {"awarded": 0, "reason": "incomplete", "missing": missing}
+
+            res = await s.execute(
+                sa_text(
+                    "UPDATE users SET profile_bonus_claimed = 1, "
+                    "loyalty_points = COALESCE(loyalty_points, 0) + :bonus, "
+                    "activity_points_total = COALESCE(activity_points_total, 0) + :bonus "
+                    "WHERE id = :uid AND COALESCE(profile_bonus_claimed, 0) = 0 "
+                    "RETURNING loyalty_points"
+                ),
+                {"uid": uid, "bonus": PROFILE_COMPLETION_BONUS},
+            )
+            row = res.first()
+            if row is None:
+                return {"awarded": 0, "reason": "already_claimed"}
+            return {
+                "awarded": PROFILE_COMPLETION_BONUS,
+                "new_balance": int(row[0]),
+                "reason": "claimed",
+            }
+
+
+async def change_user_gender(
+    db_user_id: int,
+    new_gender: str,
+    *,
+    confirm_paid: bool = False,
+    now_utc: datetime | None = None,
+) -> dict:
+    """تغییر جنسیت با قفل اتمیک: اولین بار رایگان، اصلاح اول رایگان، سپس هر ۳۰ روز و ۲۰۰ سکه."""
+    if new_gender not in ("male", "female"):
+        raise ValueError("جنسیت نامعتبر است.")
+
+    uid = int(db_user_id)
+    now_dt = datetime.now(timezone.utc) if now_utc is None else now_utc
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
+
+    async with _get_user_lock(uid):
+        async with _tx() as s:
+            user = await s.get(User, uid)
+            if user is None:
+                raise ValueError(f"User {uid} not found")
+            if bool(user.is_banned):
+                raise ValueError("حساب کاربر مسدود است.")
+
+            cur_g = user.gender
+            if cur_g == new_gender:
+                return {"status": "unchanged", "gender": cur_g, "cost": 0}
+
+            if cur_g is None:
+                await s.execute(
+                    update(User)
+                    .where(User.id == uid)
+                    .values(gender=new_gender)
+                )
+                return {"status": "set_initial", "gender": new_gender, "cost": 0}
+
+            used = int(user.gender_changes_used or 0)
+            if used == 0:
+                await s.execute(
+                    update(User)
+                    .where(User.id == uid)
+                    .values(
+                        gender=new_gender,
+                        gender_changes_used=1,
+                        gender_changed_at=now_dt,
+                    )
+                )
+                return {"status": "changed_free", "gender": new_gender, "cost": 0}
+
+            if user.gender_changed_at is not None:
+                last_dt = user.gender_changed_at
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                else:
+                    last_dt = last_dt.astimezone(timezone.utc)
+                elapsed = (now_dt - last_dt).total_seconds()
+                cooldown_secs = GENDER_CHANGE_COOLDOWN_DAYS * 86400
+                if elapsed < cooldown_secs:
+                    days_left = max(1, math.ceil((cooldown_secs - elapsed) / 86400))
+                    return {
+                        "status": "cooldown",
+                        "days_left": days_left,
+                        "cost": GENDER_CHANGE_COST,
+                    }
+
+            if not confirm_paid:
+                return {
+                    "status": "confirm_required",
+                    "cost": GENDER_CHANGE_COST,
+                    "target_gender": new_gender,
+                }
+
+            res = await s.execute(
+                update(User)
+                .where(User.id == uid, User.loyalty_points >= GENDER_CHANGE_COST)
+                .values(
+                    loyalty_points=User.loyalty_points - GENDER_CHANGE_COST,
+                    gender=new_gender,
+                    gender_changes_used=func.coalesce(User.gender_changes_used, 0) + 1,
+                    gender_changed_at=now_dt,
+                )
+                .returning(User.loyalty_points)
+            )
+            row = res.first()
+            if row is None:
+                return {
+                    "status": "insufficient_coins",
+                    "cost": GENDER_CHANGE_COST,
+                }
+            return {
+                "status": "changed_paid",
+                "gender": new_gender,
+                "cost": GENDER_CHANGE_COST,
+                "new_balance": int(row[0]),
+            }

@@ -106,16 +106,28 @@ _RPS_NOTE_WIN_RE = re.compile(r"^(دست \d+:\s*)برد (.+?) \((.+?) > (.+?)\)$
 _RPS_NOTE_DRAW_RE = re.compile(r"^(دست \d+:\s*)مساوی \((.+?) در برابر (.+?)\)$")
 
 
-def _format_rps_round_note(note: str) -> str:
+def _format_rps_round_note(
+    note: str,
+    *,
+    host_name: str = "",
+    host_gender: str | None = None,
+    opp_name: str = "",
+    opp_gender: str | None = None,
+) -> str:
     raw = (note or "").strip()
     if not raw:
         return ""
     mw = _RPS_NOTE_WIN_RE.match(raw)
     if mw:
         prefix, winner_raw, c_win, c_lose = mw.groups()
+        w_gender: str | None = None
+        if host_name and winner_raw == host_name:
+            w_gender = host_gender
+        elif opp_name and winner_raw == opp_name:
+            w_gender = opp_gender
         return (
             f"{html.escape(prefix)}{html.escape(c_win)} در برابر {html.escape(c_lose)}"
-            f" ← برد {sanitize_display_name(winner_raw)}"
+            f" ← برد {sanitize_display_name(winner_raw, gender=w_gender)}"
         )
     md = _RPS_NOTE_DRAW_RE.match(raw)
     if md:
@@ -137,10 +149,11 @@ def _format_reward_entry(
     *,
     requested_pts: int,
     reason_tag: str,
+    gender: str | None = None,
 ) -> str | None:
     if requested_pts <= 0:
         return None
-    sname = sanitize_display_name(raw_name)
+    sname = sanitize_display_name(raw_name, gender=gender)
     awarded = int(res.get("awarded") or 0)
     reason = str(res.get("reason") or "")
     if awarded > 0:
@@ -199,15 +212,16 @@ def render_spyfall_lobby_card(
     host_name: str = "میزبان",
     *,
     host_tg_id: int | None = None,
+    host_gender: str | None = None,
     spy_count: int = 1,
     gid: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    plist = players or [PlayerInfo(tg_id=0, name=host_name)]
+    plist = players or [PlayerInfo(tg_id=0, name=host_name, gender=host_gender)]
     lines_p = []
     for i, p in enumerate(plist, 1):
         is_host = (host_tg_id is not None and p.tg_id == host_tg_id) or (host_tg_id is None and i == 1)
         crown = "👑 " if is_host else ""
-        lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
+        lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name, gender=p.gender)}")
     names_block = "\n".join(lines_p)
     sc = 2 if int(spy_count) == 2 else 1
     spy_hint = "۲ جاسوس (برای ۵+ نفر)" if sc == 2 else "۱ جاسوس"
@@ -236,6 +250,7 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
             g.players,
             g.host_name,
             host_tg_id=g.host_tg_id,
+            host_gender=g.host_gender,
             spy_count=g.spy_count,
             gid=g.game_id,
         )
@@ -245,7 +260,7 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
         lines_p = []
         for i, p in enumerate(g.players, 1):
             crown = "👑 " if p.tg_id == g.host_tg_id else ""
-            lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
+            lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name, gender=p.gender)}")
         names_block = "\n".join(lines_p)
         sp_cnt = len(g.spy_tg_ids) if g.spy_tg_ids else 1
         text = (
@@ -296,7 +311,7 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
         ]
         return "\n\n".join(parts), rematch_kb
 
-    spy_names = [sanitize_display_name(p.name) for p in g.players if p.tg_id in spies]
+    spy_names = [sanitize_display_name(p.name, gender=p.gender) for p in g.players if p.tg_id in spies]
     spy_display = "، ".join(spy_names) if spy_names else sanitize_display_name("جاسوس")
     if g.spy_caught:
         outcome = "🎉 <b>جاسوس لو رفت! شهروندان برنده شدند.</b>"
@@ -323,15 +338,16 @@ def render_tod_lobby_card(
     host_name: str = "میزبان",
     *,
     host_tg_id: int | None = None,
+    host_gender: str | None = None,
     prompt_mode: str = "mix",
     gid: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    plist = players or [PlayerInfo(tg_id=0, name=host_name)]
+    plist = players or [PlayerInfo(tg_id=0, name=host_name, gender=host_gender)]
     lines_p = []
     for i, p in enumerate(plist, 1):
         is_host = (host_tg_id is not None and p.tg_id == host_tg_id) or (host_tg_id is None and i == 1)
         crown = "👑 " if is_host else ""
-        lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name)}")
+        lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name, gender=p.gender)}")
     names_block = "\n".join(lines_p)
     mode_lbl = _TOD_MODE_LABELS.get(prompt_mode, "ترکیبی")
     text = (
@@ -359,6 +375,7 @@ def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[
             g.players,
             g.host_name,
             host_tg_id=g.host_tg_id,
+            host_gender=g.host_gender,
             prompt_mode=g.prompt_mode,
             gid=g.game_id,
         )
@@ -366,7 +383,7 @@ def render_tod_card(g: TodGame, reward_notes: list[str] | None = None) -> tuple[
     gid = g.game_id
     if g.phase == "playing":
         cur = g.current_player()
-        cur_name = sanitize_display_name(cur.name if cur else "بازیکن")
+        cur_name = sanitize_display_name(cur.name if cur else "بازیکن", gender=cur.gender if cur else None)
         turn_no = g.turns_completed + 1
         if g.awaiting_next:
             kind_hdr = "💬 <b>حقیقت:</b>" if g.current_choice == "truth" else "🔥 <b>جرأت:</b>"
@@ -433,8 +450,9 @@ def render_c4_lobby_card(
     host_name: str = "میزبان",
     *,
     first_turn_mode: str = "host",
+    host_gender: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    p1 = sanitize_display_name(host_name)
+    p1 = sanitize_display_name(host_name, gender=host_gender)
     turn_lbl = _C4_FIRST_TURN_LABELS.get(first_turn_mode, "شروع: میزبان 🔴")
     text = (
         "🔴 <b>چهار در یک ردیف</b> • ⏳ در انتظار حریف\n\n"
@@ -453,15 +471,20 @@ def render_c4_lobby_card(
 
 def render_c4_card(g: Connect4Game, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_c4_lobby_card(g.host_db_id, g.host_name, first_turn_mode=g.first_turn_mode)
+        return render_c4_lobby_card(
+            g.host_db_id,
+            g.host_name,
+            first_turn_mode=g.first_turn_mode,
+            host_gender=g.host_gender,
+        )
 
     cell_map = {0: "⚪", 1: "🔴", 2: "🟡"}
     board_rows = ["1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣7️⃣"]
     board_rows.extend("".join(cell_map[cell] for cell in row) for row in g.board)
     board_str = "\n".join(board_rows)
 
-    p1 = sanitize_display_name(g.host_name)
-    p2 = sanitize_display_name(g.opp_name or "حریف")
+    p1 = sanitize_display_name(g.host_name, gender=g.host_gender)
+    p2 = sanitize_display_name(g.opp_name or "حریف", gender=g.opp_gender)
 
     if g.phase == "playing":
         p1_mark = " ◀️ نوبت" if g.turn_slot == 1 else ""
@@ -512,8 +535,9 @@ def render_rps_lobby_card(
     host_name: str = "میزبان",
     *,
     target_wins: int = 2,
+    host_gender: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    p1 = sanitize_display_name(host_name)
+    p1 = sanitize_display_name(host_name, gender=host_gender)
     tw = target_wins if target_wins in (1, 2, 3, 4) else 2
     fmt_lbl = _RPS_FORMAT_LABELS[tw]
     reward_line = (
@@ -537,10 +561,15 @@ def render_rps_lobby_card(
 
 def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     if g.phase == "lobby":
-        return render_rps_lobby_card(g.host_db_id, g.host_name, target_wins=g.target_wins)
+        return render_rps_lobby_card(
+            g.host_db_id,
+            g.host_name,
+            target_wins=g.target_wins,
+            host_gender=g.host_gender,
+        )
 
-    p1 = sanitize_display_name(g.host_name)
-    p2 = sanitize_display_name(g.opp_name or "حریف")
+    p1 = sanitize_display_name(g.host_name, gender=g.host_gender)
+    p2 = sanitize_display_name(g.opp_name or "حریف", gender=g.opp_gender)
     tw = g.target_wins if g.target_wins in (1, 2, 3, 4) else 2
     max_rounds = {1: 1, 2: 3, 3: 5, 4: 7}[tw]
 
@@ -554,7 +583,14 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
         mode_tag = "🆓 بازی آزاد (بدون سکه)" if tw == 1 else f"🔥 دست {g.round_num} از {max_rounds}"
         parts = [f"✂️ <b>دوئل سنگ‌کاغذقیچی</b> • {mode_tag}", board]
         if g.last_round_note:
-            parts.append(f"<i>{_format_rps_round_note(g.last_round_note)}</i>")
+            note_html = _format_rps_round_note(
+                g.last_round_note,
+                host_name=g.host_name,
+                host_gender=g.host_gender,
+                opp_name=g.opp_name,
+                opp_gender=g.opp_gender,
+            )
+            parts.append(f"<i>{note_html}</i>")
         parts.append("👇 حرکت خود را مخفیانه انتخاب کنید:")
         kb = InlineKeyboardMarkup([
             [
@@ -577,7 +613,14 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
         board,
     ]
     if g.last_round_note:
-        parts.append(f"<i>{_format_rps_round_note(g.last_round_note)}</i>")
+        note_html = _format_rps_round_note(
+            g.last_round_note,
+            host_name=g.host_name,
+            host_gender=g.host_gender,
+            opp_name=g.opp_name,
+            opp_gender=g.opp_gender,
+        )
+        parts.append(f"<i>{note_html}</i>")
     if g.surrendered_by_tg_id is not None:
         sur_name = p1 if g.surrendered_by_tg_id == g.host_tg_id else p2
         if tw == 1:
@@ -601,8 +644,10 @@ def render_mines_config_card(
     bet: int = 50,
     mines: int = 5,
     balance: int | None = None,
+    *,
+    owner_gender: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    owner = sanitize_display_name(owner_name)
+    owner = sanitize_display_name(owner_name, gender=owner_gender)
     bal_seg = f"  |  🪙 موجودی: <code>{int(balance):,}</code>" if balance is not None else ""
     if int(bet) == 0:
         stat_line = f"🆓 حالت: <b>بازی آزاد (بدون سکه)</b>  |  💣 بمب: <code>{mines}</code>{bal_seg}"
@@ -644,7 +689,7 @@ def render_mines_config_card(
 
 def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     gid = g.game_id
-    owner = sanitize_display_name(g.host_name)
+    owner = sanitize_display_name(g.host_name, gender=g.host_gender)
     if not g.finished:
         mult = g.current_multiplier
         payout = g.current_payout
@@ -736,10 +781,17 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
 # ═══════════════════════════════════════════════════
 
 
-def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: int | None) -> list[tuple[str, InlineQueryResultArticle]]:
+def _game_articles_for_user(
+    db_uid: int,
+    tg_id: int,
+    first_name: str,
+    balance: int | None,
+    *,
+    host_gender: str | None = None,
+) -> list[tuple[str, InlineQueryResultArticle]]:
     items: list[tuple[str, InlineQueryResultArticle]] = []
 
-    t_sp, kb_sp = render_spyfall_lobby_card(db_uid, host_name=first_name)
+    t_sp, kb_sp = render_spyfall_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
     items.append((
         "جاسوس spyfall",
         InlineQueryResultArticle(
@@ -751,7 +803,7 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         ),
     ))
 
-    t_td, kb_td = render_tod_lobby_card(db_uid, host_name=first_name)
+    t_td, kb_td = render_tod_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
     items.append((
         "جرات جرأت حقیقت tod",
         InlineQueryResultArticle(
@@ -763,7 +815,7 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         ),
     ))
 
-    t_c4, kb_c4 = render_c4_lobby_card(db_uid, host_name=first_name)
+    t_c4, kb_c4 = render_c4_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
     items.append((
         "دوز چهار c4",
         InlineQueryResultArticle(
@@ -775,7 +827,7 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         ),
     ))
 
-    t_rp, kb_rp = render_rps_lobby_card(db_uid, host_name=first_name)
+    t_rp, kb_rp = render_rps_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
     items.append((
         "سنگ دوئل کاغذ قیچی rps",
         InlineQueryResultArticle(
@@ -787,7 +839,14 @@ def _game_articles_for_user(db_uid: int, tg_id: int, first_name: str, balance: i
         ),
     ))
 
-    t_mn, kb_mn = render_mines_config_card(db_uid, first_name, bet=50, mines=5, balance=balance)
+    t_mn, kb_mn = render_mines_config_card(
+        db_uid,
+        first_name,
+        bet=50,
+        mines=5,
+        balance=balance,
+        owner_gender=host_gender,
+    )
     items.append((
         "مین مینروب شرطی mines",
         InlineQueryResultArticle(
@@ -835,7 +894,13 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     first_name = _actor_name(iq.from_user) or str(actor.get("first_name") or "بازیکن")
     bal = int(actor.get("loyalty_points") or 0)
-    articles = _game_articles_for_user(db_uid, iq.from_user.id, first_name, bal)
+    articles = _game_articles_for_user(
+        db_uid,
+        iq.from_user.id,
+        first_name,
+        bal,
+        host_gender=actor.get("gender"),
+    )
     results = _match_game_articles(articles, iq.query or "")
     await iq.answer(results, cache_time=0, is_personal=True)
 
@@ -856,7 +921,16 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
 
     if await _is_inline_games_enabled(db_uid):
         bal = int(actor.get("loyalty_points") or 0)
-        results.extend(art for _, art in _game_articles_for_user(db_uid, iq.from_user.id, first_name, bal))
+        results.extend(
+            art
+            for _, art in _game_articles_for_user(
+                db_uid,
+                iq.from_user.id,
+                first_name,
+                bal,
+                host_gender=actor.get("gender"),
+            )
+        )
 
     from bot.help_panel import build_inline_help_article
     help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
@@ -926,7 +1000,7 @@ async def _settle_spyfall_rewards(g: SpyfallGame) -> list[str]:
             opponent_key=opp_key,
         )
         tag = "برد + میزبانی" if (won and is_host) else ("برد" if won else "میزبانی")
-        line = _format_reward_entry(p.name, res, requested_pts=pts, reason_tag=tag)
+        line = _format_reward_entry(p.name, res, requested_pts=pts, reason_tag=tag, gender=p.gender)
         if line:
             notes.append(line)
     return notes
@@ -954,7 +1028,7 @@ async def _settle_tod_rewards(g: TodGame) -> list[str]:
             opponent_key=opp_key,
         )
         tag = "میزبانی" if is_host else "مشارکت"
-        line = _format_reward_entry(p.name, res, requested_pts=pts, reason_tag=tag)
+        line = _format_reward_entry(p.name, res, requested_pts=pts, reason_tag=tag, gender=p.gender)
         if line:
             notes.append(line)
     return notes
@@ -966,10 +1040,10 @@ async def _settle_c4_rewards(g: Connect4Game) -> list[str]:
     g.settled = True
     notes: list[str] = []
     pairs = [
-        (g.host_tg_id, g.host_name, str(g.opp_tg_id), g.winner_slot == 1),
-        (int(g.opp_tg_id), g.opp_name, str(g.host_tg_id), g.winner_slot == 2),
+        (g.host_tg_id, g.host_name, g.host_gender, str(g.opp_tg_id), g.winner_slot == 1),
+        (int(g.opp_tg_id), g.opp_name, g.opp_gender, str(g.host_tg_id), g.winner_slot == 2),
     ]
-    for tg_id, name, opp_key, won in pairs:
+    for tg_id, name, p_gender, opp_key, won in pairs:
         is_host = (tg_id == g.host_tg_id)
         if g.winner_slot is not None:
             pts = ((loyalty.GAME_REWARD_COMPETITIVE_WIN if won else 0) + (loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0)) if g.total_moves >= 7 else 0
@@ -989,7 +1063,7 @@ async def _settle_c4_rewards(g: Connect4Game) -> list[str]:
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )
-        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag)
+        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag, gender=p_gender)
         if line:
             notes.append(line)
     return notes
@@ -1005,10 +1079,10 @@ async def _settle_rps_rewards(g: RpsGame) -> list[str]:
         return []
     notes: list[str] = []
     pairs = [
-        (g.host_tg_id, g.host_name, str(g.opp_tg_id), g.winner_tg_id == g.host_tg_id),
-        (int(g.opp_tg_id), g.opp_name, str(g.host_tg_id), g.winner_tg_id == int(g.opp_tg_id)),
+        (g.host_tg_id, g.host_name, g.host_gender, str(g.opp_tg_id), g.winner_tg_id == g.host_tg_id),
+        (int(g.opp_tg_id), g.opp_name, g.opp_gender, str(g.host_tg_id), g.winner_tg_id == int(g.opp_tg_id)),
     ]
-    for tg_id, name, opp_key, won in pairs:
+    for tg_id, name, p_gender, opp_key, won in pairs:
         is_host = (tg_id == g.host_tg_id)
         pts = (loyalty.GAME_REWARD_COMPETITIVE_WIN if won else 0) + (loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0)
         res = await loyalty.grant_game_reward(
@@ -1021,7 +1095,7 @@ async def _settle_rps_rewards(g: RpsGame) -> list[str]:
             opponent_key=opp_key,
         )
         tag = "برد + میزبانی" if (won and is_host) else ("برد" if won else "میزبانی")
-        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag)
+        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag, gender=p_gender)
         if line:
             notes.append(line)
     return notes
@@ -1047,6 +1121,7 @@ async def _get_or_create_lobby_unlocked(
         return None, "⛔ این قابلیت برای میزبان فعال نیست."
 
     host_tg = int(host_user["telegram_id"])
+    host_gender = host_user.get("gender")
     host_name = (host_user.get("first_name") or "").strip() or (
         f"@{host_user['username']}" if host_user.get("username") else "میزبان"
     )
@@ -1057,26 +1132,30 @@ async def _get_or_create_lobby_unlocked(
         g = SpyfallGame(
             game_id=gid, msg_key=msg_key, game_type="spyfall",
             host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            host_gender=host_gender,
             created_at=now, last_activity_at=now,
-            players=[PlayerInfo(tg_id=host_tg, name=host_name)],
+            players=[PlayerInfo(tg_id=host_tg, name=host_name, gender=host_gender)],
         )
     elif game_type == "td":
         g = TodGame(
             game_id=gid, msg_key=msg_key, game_type="tod",
             host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            host_gender=host_gender,
             created_at=now, last_activity_at=now,
-            players=[PlayerInfo(tg_id=host_tg, name=host_name)],
+            players=[PlayerInfo(tg_id=host_tg, name=host_name, gender=host_gender)],
         )
     elif game_type == "c4":
         g = Connect4Game(
             game_id=gid, msg_key=msg_key, game_type="c4",
             host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            host_gender=host_gender,
             created_at=now, last_activity_at=now,
         )
     elif game_type == "rp":
         g = RpsGame(
             game_id=gid, msg_key=msg_key, game_type="rps",
             host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            host_gender=host_gender,
             created_at=now, last_activity_at=now,
         )
     else:
@@ -1290,14 +1369,16 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await _safe_edit(query, err, None)
                 return
 
-            async with g.lock:
-                if act == "j":
-                    ok, msg = g.add_player(actor_tg, actor_name)
+            if act == "j":
+                p_gender = await db.get_user_gender(actor_tg)
+                async with g.lock:
+                    ok, msg = g.add_player(actor_tg, actor_name, gender=p_gender)
                     await query.answer(msg, show_alert=not ok)
                     if ok:
                         t_txt, t_kb = render_spyfall_card(g)
                         await _safe_edit(query, t_txt, t_kb)
-                else:  # act == "s"
+            else:  # act == "s"
+                async with g.lock:
                     if actor_tg != g.host_tg_id:
                         await query.answer("⛔ فقط میزبان می‌تواند بازی را شروع کند.", show_alert=True)
                         return
@@ -1423,14 +1504,16 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if err or not isinstance(g, TodGame):
                 await query.answer(err or "⏳ این بازی دیگر فعال نیست.", show_alert=True)
                 return
-            async with g.lock:
-                if act == "j":
-                    ok, msg = g.add_player(actor_tg, actor_name)
+            if act == "j":
+                p_gender = await db.get_user_gender(actor_tg)
+                async with g.lock:
+                    ok, msg = g.add_player(actor_tg, actor_name, gender=p_gender)
                     await query.answer(msg, show_alert=not ok)
                     if ok:
                         t_txt, t_kb = render_tod_card(g)
                         await _safe_edit(query, t_txt, t_kb)
-                else:
+            else:
+                async with g.lock:
                     if actor_tg != g.host_tg_id:
                         await query.answer("⛔ فقط میزبان می‌تواند بازی را شروع کند.", show_alert=True)
                         return
@@ -1548,8 +1631,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if err or not isinstance(g, Connect4Game):
                 await query.answer(err or "⏳ این دوئل دیگر فعال نیست.", show_alert=True)
                 return
+            opp_gender = await db.get_user_gender(actor_tg)
             async with g.lock:
-                ok, msg = g.join_opponent(actor_tg, actor_name)
+                ok, msg = g.join_opponent(actor_tg, actor_name, gender=opp_gender)
                 await query.answer(msg, show_alert=not ok)
                 if ok:
                     t_txt, t_kb = render_c4_card(g)
@@ -1626,8 +1710,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if err or not isinstance(g, RpsGame):
                 await query.answer(err or "⏳ این دوئل دیگر فعال نیست.", show_alert=True)
                 return
+            opp_gender = await db.get_user_gender(actor_tg)
             async with g.lock:
-                ok, msg = g.join_opponent(actor_tg, actor_name)
+                ok, msg = g.join_opponent(actor_tg, actor_name, gender=opp_gender)
                 await query.answer(msg, show_alert=not ok)
                 if ok:
                     t_txt, t_kb = render_rps_card(g)
@@ -1706,11 +1791,21 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     prev_mines = old.mines_count
                     owner_uid = old.host_db_id
                     owner_name = old.host_name
+                    owner_gender = old.host_gender
                     unregister_game(old)
             clicker = await db.get_user(actor_tg)
             bal = int((clicker or {}).get("loyalty_points") or 0)
+            if clicker and clicker.get("gender") is not None:
+                owner_gender = clicker.get("gender")
             await query.answer("🔁 آماده‌سازی دست جدید!")
-            t_txt, t_kb = render_mines_config_card(owner_uid, owner_name, bet=prev_bet, mines=prev_mines, balance=bal)
+            t_txt, t_kb = render_mines_config_card(
+                owner_uid,
+                owner_name,
+                bet=prev_bet,
+                mines=prev_mines,
+                balance=bal,
+                owner_gender=owner_gender,
+            )
             await _safe_edit(query, t_txt, t_kb)
             return
 
@@ -1738,7 +1833,14 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     return
                 await query.answer()
                 bal = int(clicker.get("loyalty_points") or 0)
-                t_txt, t_kb = render_mines_config_card(owner_uid, actor_name, bet=bet, mines=mines, balance=bal)
+                t_txt, t_kb = render_mines_config_card(
+                    owner_uid,
+                    actor_name,
+                    bet=bet,
+                    mines=mines,
+                    balance=bal,
+                    owner_gender=clicker.get("gender"),
+                )
                 await _safe_edit(query, t_txt, t_kb)
                 return
 
@@ -1775,6 +1877,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     mines_count=mines,
                     now_mono=now,
                     allow_free_play=True,
+                    host_gender=clicker.get("gender"),
                 )
                 register_game(g, now_mono=now)
 

@@ -238,6 +238,7 @@ def profile_kb(
                 style="primary",
             )
         ])
+    rows.append([styled_button("👤 پروفایل کاربری / ویرایش", callback_data="pf:open", style="primary")])
     rows.append([styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary")])
     rows.append([
         styled_button("🔄 بروزرسانی", callback_data="user_profile"),
