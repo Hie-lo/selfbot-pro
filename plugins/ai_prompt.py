@@ -20,7 +20,7 @@ from core.ai_providers import MediaNotSupportedByAIError
 from database import db
 from plugins.base import BasePlugin
 
-MAX_REPLY_TEXT_CHARS = 600
+MAX_REPLY_TEXT_CHARS = 3000
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
 MAX_VIDEO_BYTES = 10 * 1024 * 1024

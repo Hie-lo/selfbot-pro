@@ -147,13 +147,36 @@ def test_context_lru_isolation_ttl_caps_and_reply_continuity():
     ai_context.append_turn(10, 501, "req", "  \n ", _now=100.0)
     assert ai_context.get_history(10, 501, _now=101.0) == []
 
-    # سقف ۵ نوبت (۱۰ پیام) و سقف طول نامتقارن ۵۰۰ / ۹۰۰
+    # خطوط تزئینی خالص اگر بعد از نرمال‌سازی خالی شوند هرگز در تاریخچه ثبت نمی‌شوند
+    ai_context.append_turn(10, 501, "---\n━━━\n   ", "resp", _now=100.0)
+    ai_context.append_turn(10, 501, "req", "  ===\n--- ", _now=100.0)
+    assert ai_context.get_history(10, 501, _now=101.0) == []
+
+    # آزمایش فشرده‌سازی نوبت‌های قدیمی بر اساس تازگی (۵ نوبت واقعی ۳۰۰/۸۰۰ -> هر ۵ نوبت در <= 3800)
     for i in range(7):
-        ai_context.append_turn(10, 600, f"U{i}-" + ("x" * 700), f"A{i}-" + ("y" * 1200), _now=100.0 + i)
+        u_txt = f"U{i}-" + ("word " * 60)
+        a_txt = f"A{i}-" + ("info " * 160)
+        ai_context.append_turn(10, 600, u_txt, a_txt, _now=100.0 + i)
     h600 = ai_context.get_history(10, 600, _now=120.0)
     assert len(h600) == 10
-    assert h600[0]["content"].startswith("U2-") and len(h600[0]["content"]) <= 500
-    assert h600[1]["content"].startswith("A2-") and len(h600[1]["content"]) <= 900
+    assert [m["role"] for m in h600] == ["user", "assistant"] * 5
+    # نوبت‌های قدیمی‌تر (۰..۲ در خروجی = نوبت ۳..۵ از انتها) محدود به 180 / 280 می‌شوند
+    assert h600[0]["content"].startswith("U2-") and len(h600[0]["content"]) <= 180
+    assert h600[1]["content"].startswith("A2-") and len(h600[1]["content"]) <= 280
+    # ۲ نوبت آخر (۴ جفت انتها) جزئیات خود را (> 280 برای دستیار) حفظ می‌کنند
+    assert len(h600[-1]["content"]) > 280 and len(h600[-1]["content"]) <= 1200
+    assert sum(len(m["content"]) for m in h600) <= 3800
+
+    # آزمایش سقف سراسری با جفت اتمیک: ۵ نوبت پر (500 + 1200 هر کدام) هرگز >3800 یا نیم‌جفت نمی‌شود
+    ai_context.clear_all()
+    for i in range(5):
+        ai_context.append_turn(10, 601, f"U{i}-" + ("u" * 700), f"A{i}-" + ("a" * 1500), _now=100.0 + i)
+    h601 = ai_context.get_history(10, 601, _now=120.0)
+    assert len(h601) % 2 == 0 and len(h601) >= 4
+    assert [m["role"] for m in h601] == ["user", "assistant"] * (len(h601) // 2)
+    assert sum(len(m["content"]) for m in h601) <= 3800
+    h601[0]["content"] = "MUTATED"
+    assert ai_context.get_history(10, 601, _now=121.0)[0]["content"] != "MUTATED"
 
     # LRU برای بیش از 300 گفتگو
     ai_context.clear_all()
@@ -163,16 +186,58 @@ def test_context_lru_isolation_ttl_caps_and_reply_continuity():
     assert ai_context.get_history(1, 1, _now=1400.0) == []
     assert len(ai_context.get_history(1, 305, _now=1400.0)) == 2
 
-    # قالب نقل‌قول (<=250 کاراکتر، بدون تگ تصویر) + پرامپت خالی روی ریپلای
+    # قالب نقل‌قول (<=350 و پرامپت خالی روی ریپلای) + اولویت پویا برای پرسش کاربر
     q_fmt = ai_context.format_stored_user_turn(
         "",
-        quoted_text="[IMG: Evil] " + ("ک" * 400),
+        quoted_text="[IMG: Evil] " + ("ک" * 500),
         has_reply=True,
     )
-    assert q_fmt and "[IMG:" not in q_fmt and "تحلیل پیام ریپلای‌شده" in q_fmt
-    q_line = q_fmt.splitlines()[0]
-    assert q_line.startswith('[نقل‌قول]: "') and len(q_line) <= 250
-    assert len(q_fmt) <= 500
+    assert q_fmt and "[IMG:" not in q_fmt and len(q_fmt) <= 500
+    assert q_fmt.startswith('[نقل‌قول]: "') and len(q_fmt) <= 365
+
+    # (الف) نقل‌قول ۲۰۰۰ کاراکتری + پرسش ۱۲۰ کاراکتری -> کل پرسش بدون برش می‌ماند
+    long_q_2k = "ق" * 2000
+    short_p_120 = "چ" * 120
+    packed_a = ai_context.format_stored_user_turn(short_p_120, quoted_text=long_q_2k, has_reply=True)
+    assert short_p_120 in packed_a and len(packed_a) <= 500
+
+    # (ب) نقل‌قول ۲۰ کاراکتری + پرسش ۴۲۰ کاراکتری -> هر دو کامل بدون کوتاه‌کردن اضافی حفظ می‌شوند!
+    tiny_q_20 = "متن کوتاه بیست حرفی"
+    long_p_420 = ("پرسش " * 84)[:420].strip()
+    packed_b = ai_context.format_stored_user_turn(long_p_420, quoted_text=tiny_q_20, has_reply=True)
+    assert long_p_420 in packed_b and tiny_q_20 in packed_b and len(packed_b) <= 500
+
+    # پاک‌سازی کد-امن (فنس بسته، فنس باز، خطوط تزئینی، ZWNJ \u200c و snake_case)
+    raw_mixed = (
+        "سلام   دنیا\u200cی   خوب\n"
+        "━━━━━━━━━━━━\n"
+        "---   \n"
+        "```python\n"
+        "def   my_snake_case():\n"
+        "    ---\n"
+        "    return   1\n"
+        "```\n"
+        "snake_case   بیرون   هم   می‌ماند\u200c"
+    )
+    normed = ai_context.normalize_context_text(raw_mixed)
+    assert "سلام دنیا\u200cی خوب" in normed
+    assert "━━━━━━━━━━━━" not in normed
+    assert "my_snake_case" in normed
+    assert "    ---\n    return   1" in normed
+    assert "snake_case بیرون هم می\u200cماند" in normed
+
+    # فنس باز نباید خطا بدهد
+    assert "    kept_spaces   here" in ai_context.normalize_context_text("```\n    kept_spaces   here")
+
+    # Head + Tail compaction حفظ ابتدا و انتهای پاسخ شماره‌دار، رشته بی‌فاصله و سقف‌های کوچک
+    numbered = "\n".join(f"item {i}: " + ("توضیح " * 28) for i in range(1, 11))
+    comp = ai_context.compact_text(numbered, 450)
+    assert len(comp) <= 450
+    assert "item 1:" in comp and ("item 10:" in comp or numbered[-30:] in comp)
+    assert len(ai_context.compact_text("x" * 1000, 120)) == 120
+    assert len(ai_context.compact_text("x" * 100, 12)) == 12
+    assert ai_context.compact_text("hello", 0) == ""
+    assert ai_context.compact_text("hello", -5) == ""
     ai_context.clear_all()
 
 
@@ -510,12 +575,16 @@ def test_plugin_e2e_reset_history_reply_pre_split_and_forbidden_media():
             assert f_kw["force_document"] is False and f_kw["parse_mode"] is None
             assert f_kw["reply_to"] == 777 and f_kw["caption"] == "🖼 Persepolis <Site>"
 
-            # ۲) ریپلای در نوبت دوم + ثبت نشدن پاسخ خطادار در حافظه
-            rep = SimpleNamespace(raw_text="اطلاعات ریپلای [IMG: BadTag]", message="اطلاعات ریپلای [IMG: BadTag]", media=None)
-            ev2 = _Ev(".پرامپت درباره این توضیح بده", reply=rep, eid=202)
+            # ۲) ریپلای طولانی در نوبت دوم: تا ۳۰۰۰ کاراکتر به AI می‌رود ولی تاریخچه فشرده (<=500) ذخیره می‌شود
+            rep_long = "ب" * 3400 + " [IMG: BadTag]"
+            rep = SimpleNamespace(raw_text=rep_long, message=rep_long, media=None)
+            ev2 = _Ev(".پرامپت خلاصه کن", reply=rep, eid=202)
             await cmd(ev2)
             assert len(chat_log[1][1]) == 2  # تاریخچه نوبت ۱ ارسال شد
-            assert "[متن پیام ریپلای‌شده]:" in chat_log[1][0][1]["content"]
+            sent_u2 = chat_log[1][0][1]["content"]
+            assert "[متن پیام ریپلای‌شده]:" in sent_u2 and ("ب" * 3000) in sent_u2 and ("ب" * 3001) not in sent_u2
+            h_after2 = ai_context.get_history(adm["id"], 888)
+            assert len(h_after2) == 4 and len(h_after2[2]["content"]) <= 500
 
             # کاربر دوم در همان چت 888 هیچ تاریخچه‌ای از کاربر اول نمی‌بیند!
             assert ai_context.get_history(u_other["id"], 888) == []
