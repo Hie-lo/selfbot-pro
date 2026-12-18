@@ -664,6 +664,33 @@ class UserDailyGameStat(Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+
+
+class Reminder(Base):
+    __tablename__ = "reminders"
+    __table_args__ = (
+        Index("idx_reminders_status_next_fire", "status", "next_fire_at_utc"),
+        Index("idx_reminders_user_status", "user_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    task_text: Mapped[str] = mapped_column(String(350), nullable=False)
+    trigger_at_utc: Mapped[datetime] = mapped_column(TZDateTime, nullable=False)
+    pre_alert_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    pre_alert_sent: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    next_fire_at_utc: Mapped[datetime] = mapped_column(TZDateTime, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending", nullable=False
+    )
+    created_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
     points_earned: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     games_rewarded: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     host_bonuses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")

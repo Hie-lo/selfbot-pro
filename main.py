@@ -54,6 +54,8 @@ async def post_init(app: Application):
 
     await init_db()
     await startup()
+    from core import reminder_scheduler
+    reminder_scheduler.start()
 
     # منوی دستورات ربات: کاربران عادی فقط دستورات عمومی را می‌بینند (بدون هیچ دستور ادمین)
     try:
@@ -95,6 +97,8 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
+    from core import reminder_scheduler
+    await reminder_scheduler.stop()
     await shutdown()
     logger.info("Bot stopped cleanly")
 

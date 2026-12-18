@@ -115,6 +115,7 @@ from bot.inline_games import (
     inline_popup_launcher,
 )
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
+from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar, inline_reminder
 from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import cb_user_profile, cb_user_profile_actions
 from bot.profile_editor import (
@@ -1995,6 +1996,10 @@ def register_handlers(app: Application):
 
     # پنل ساعت کنار اسم inline (پشتوانه‌ی `.ساعت`)
     app.add_handler(InlineQueryHandler(inline_name_clock, pattern=INLINE_CLOCK_PATTERN))
+
+    # تقویم جلالی یادآور `.یادم بیار`
+    app.add_handler(CallbackQueryHandler(cb_reminder_calendar, pattern=r"^rem:"))
+    app.add_handler(InlineQueryHandler(inline_reminder, pattern=REMINDER_INLINE_PATTERN))
 
     # ترجمه هوشمند inline (پشتوانه‌ی `.ترجمه` و `.tr`)
     app.add_handler(CallbackQueryHandler(cb_translate_pick, pattern=r"^tr:"))

@@ -58,6 +58,7 @@ from database.models import (
     GlobalFeatureFlag,
     LoyaltyTier,
     LoyaltyUpgradeRequest,
+    Reminder,
     SavedMessage,
     StorageTarget,
     SubscriptionRequest,
@@ -549,6 +550,34 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v10_5_referral_dual", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۰) مهاجرت یک‌باره‌ی Phase 13 (جدول و ایندکس‌های یادآور هوشمند)
+        migrated_v13 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v13_reminders"
+            )
+        )
+        if migrated_v13 != "1":
+            await s.execute(
+                sa_text(
+                    "CREATE INDEX IF NOT EXISTS idx_reminders_status_next_fire "
+                    "ON reminders(status, next_fire_at_utc)"
+                )
+            )
+            await s.execute(
+                sa_text(
+                    "CREATE INDEX IF NOT EXISTS idx_reminders_user_status "
+                    "ON reminders(user_id, status)"
+                )
+            )
+            await s.execute(
+                sa_text("UPDATE reminders SET pre_alert_sent = 0 WHERE pre_alert_sent IS NULL")
+            )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v13_reminders", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -3284,3 +3313,261 @@ async def count_broadcast_recipients(
     async with _session() as s:
         res = await s.scalar(stmt)
         return int(res or 0)
+
+
+# ═══════ Phase 13: Smart Reminders ═══════
+
+REMINDER_FREE_LIMIT = 5
+REMINDER_SUB_LIMIT = 20
+REMINDER_FREE_HORIZON_DAYS = 30
+REMINDER_SUB_HORIZON_DAYS = 180
+REMINDER_PRE_ALERT_MIN_LEAD_HOURS = 4
+REMINDER_PRE_ALERT_OFFSET_MINUTES = 30
+
+
+def is_paid_subscriber(
+    user: dict | None,
+    *,
+    now_utc: datetime | None = None,
+) -> bool:
+    """آیا کاربر اشتراک پولی فعال (غیر از free و trial) دارد؟"""
+    if not user or bool(user.get("is_banned")):
+        return False
+    if ADMIN_TELEGRAM_ID and int(user.get("telegram_id") or 0) == int(ADMIN_TELEGRAM_ID):
+        return True
+    plan = str(user.get("plan") or "free").strip().lower()
+    if plan in ("", "free", "trial"):
+        return False
+    exp = user.get("plan_expires_at")
+    if not exp:
+        return False
+    if isinstance(exp, str):
+        try:
+            exp = datetime.fromisoformat(exp)
+        except ValueError:
+            return False
+    if getattr(exp, "tzinfo", None) is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    else:
+        exp = exp.astimezone(timezone.utc)
+    now = utcnow() if now_utc is None else now_utc
+    return exp > now
+
+
+def _reminder_to_dict(obj: Reminder | None) -> dict | None:
+    d = row_to_dict(obj)
+    if d is None:
+        return None
+    d["pre_alert_sent"] = bool(d.get("pre_alert_sent", False))
+    return d
+
+
+async def count_active_reminders(user_id: int) -> int:
+    uid = int(user_id)
+    async with _session() as s:
+        val = await s.scalar(
+            select(func.count(Reminder.id)).where(
+                Reminder.user_id == uid,
+                Reminder.status.in_(("pending", "sending")),
+            )
+        )
+        return int(val or 0)
+
+
+async def list_active_reminders(user_id: int) -> list[dict]:
+    uid = int(user_id)
+    async with _session() as s:
+        res = await s.execute(
+            select(Reminder)
+            .where(
+                Reminder.user_id == uid,
+                Reminder.status.in_(("pending", "sending")),
+            )
+            .order_by(Reminder.next_fire_at_utc.asc(), Reminder.id.asc())
+        )
+        return [_reminder_to_dict(r) for r in res.scalars().all()]
+
+
+async def create_reminder_atomic(
+    user_id: int,
+    telegram_id: int,
+    task_text: str,
+    trigger_at_utc: datetime,
+    *,
+    is_subscriber: bool,
+    now_utc: datetime | None = None,
+) -> dict:
+    """ایجاد اتمیک یادآور با بررسی سهمیه فعال، افق زمانی مجاز و پیش‌هشدار ۳۰ دقیقه‌ای برای مشترکین ویژه."""
+    uid = int(user_id)
+    tg_id = int(telegram_id)
+    now = utcnow() if now_utc is None else now_utc
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+
+    trig = trigger_at_utc
+    if trig.tzinfo is None:
+        trig = trig.replace(tzinfo=timezone.utc)
+    else:
+        trig = trig.astimezone(timezone.utc)
+
+    lead_secs = (trig - now).total_seconds()
+    if lead_secs < 60:
+        raise ValueError("PAST_OR_TOO_SOON")
+
+    max_days = REMINDER_SUB_HORIZON_DAYS if is_subscriber else REMINDER_FREE_HORIZON_DAYS
+    if (trig - now) > timedelta(days=max_days):
+        raise ValueError(f"HORIZON_EXCEEDED:{max_days}")
+
+    limit = REMINDER_SUB_LIMIT if is_subscriber else REMINDER_FREE_LIMIT
+    clean_task = " ".join((task_text or "").strip().split())[:300] or "یادآوری"
+
+    pre_alert_at: datetime | None = None
+    if is_subscriber and (trig - now) >= timedelta(hours=REMINDER_PRE_ALERT_MIN_LEAD_HOURS):
+        pre_alert_at = trig - timedelta(minutes=REMINDER_PRE_ALERT_OFFSET_MINUTES)
+    next_fire = pre_alert_at or trig
+
+    async with _session() as s:
+        active_cnt = int(
+            (
+                await s.scalar(
+                    select(func.count(Reminder.id)).where(
+                        Reminder.user_id == uid,
+                        Reminder.status.in_(("pending", "sending")),
+                    )
+                )
+            )
+            or 0
+        )
+        if active_cnt >= limit:
+            raise ValueError(f"QUOTA_EXCEEDED:{active_cnt}:{limit}")
+
+        rem = Reminder(
+            user_id=uid,
+            telegram_id=tg_id,
+            task_text=clean_task,
+            trigger_at_utc=trig,
+            pre_alert_at_utc=pre_alert_at,
+            pre_alert_sent=False,
+            next_fire_at_utc=next_fire,
+            status="pending",
+            created_at_utc=now,
+        )
+        s.add(rem)
+        await s.flush()
+        return _reminder_to_dict(rem)
+
+
+async def cancel_reminder(reminder_id: int, user_id: int) -> bool:
+    """لغو اتمیک یادآور فعال متعلق به کاربر (در وضعیت pending یا sending)."""
+    rid = int(reminder_id)
+    uid = int(user_id)
+    async with _session() as s:
+        res = await s.execute(
+            update(Reminder)
+            .where(
+                Reminder.id == rid,
+                Reminder.user_id == uid,
+                Reminder.status.in_(("pending", "sending")),
+            )
+            .values(status="cancelled")
+        )
+        return (res.rowcount or 0) == 1
+
+
+async def recover_sending_reminders() -> int:
+    """بازگردانی ردیف‌های نیمه‌تمام `sending` به `pending` هنگام راه‌اندازی مجدد."""
+    async with _session() as s:
+        res = await s.execute(
+            update(Reminder)
+            .where(Reminder.status == "sending")
+            .values(status="pending")
+        )
+        return int(res.rowcount or 0)
+
+
+async def claim_due_reminders(
+    now_utc: datetime | None = None,
+    *,
+    limit: int = 25,
+) -> list[dict]:
+    """انتخاب و قفل دسته‌ای یادآورهای سررسید شده (`LIMIT 25`) با کمترین سربار."""
+    now = utcnow() if now_utc is None else now_utc
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+    lim = max(1, min(int(limit), 100))
+
+    async with _session() as s:
+        res = await s.execute(
+            select(Reminder)
+            .where(
+                Reminder.status == "pending",
+                Reminder.next_fire_at_utc <= now,
+            )
+            .order_by(Reminder.next_fire_at_utc.asc(), Reminder.id.asc())
+            .limit(lim)
+        )
+        rows = list(res.scalars().all())
+        if not rows:
+            return []
+        ids = [int(r.id) for r in rows]
+        await s.execute(
+            update(Reminder)
+            .where(Reminder.id.in_(ids), Reminder.status == "pending")
+            .values(status="sending")
+        )
+        await s.flush()
+        out: list[dict] = []
+        for r in rows:
+            d = _reminder_to_dict(r)
+            if d is not None:
+                d["status"] = "sending"
+                out.append(d)
+        return out
+
+
+async def complete_reminder_delivery(reminder_id: int, *, outcome: str) -> None:
+    """ثبت وضعیت نهایی یا جابه‌جایی از پیش‌هشدار به هشدار اصلی بدون بازنویسی لغو هم‌زمان."""
+    rid = int(reminder_id)
+    async with _session() as s:
+        if outcome == "pre_alert_done":
+            rem = await s.get(Reminder, rid)
+            if rem is not None and rem.status != "cancelled":
+                rem.pre_alert_sent = True
+                rem.next_fire_at_utc = rem.trigger_at_utc
+                rem.status = "pending"
+                await s.flush()
+        elif outcome in ("sent", "failed"):
+            await s.execute(
+                update(Reminder)
+                .where(Reminder.id == rid, Reminder.status != "cancelled")
+                .values(status=outcome)
+            )
+        else:
+            raise ValueError(f"Unknown delivery outcome: {outcome!r}")
+
+
+async def purge_old_reminders(
+    older_than_days: int = 14,
+    *,
+    now_utc: datetime | None = None,
+) -> int:
+    """پاک‌سازی ردیف‌های پایانی (`sent`/`cancelled`/`failed`) قدیمی‌تر از ۱۴ روز."""
+    now = utcnow() if now_utc is None else now_utc
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+    cutoff = now - timedelta(days=max(1, int(older_than_days)))
+    async with _session() as s:
+        res = await s.execute(
+            delete(Reminder).where(
+                Reminder.status.in_(("sent", "cancelled", "failed")),
+                Reminder.trigger_at_utc < cutoff,
+                Reminder.created_at_utc < cutoff,
+            )
+        )
+        return int(res.rowcount or 0)
