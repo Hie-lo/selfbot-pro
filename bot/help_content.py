@@ -483,7 +483,7 @@ SECTIONS: dict[str, dict] = {
             "روی سرور: <code>python tools/ai_check.py</code>\n\n"
             "⚠️ مسئولیت پاسخ‌های ارسالی با خودت است؛ برای آدم‌های حساس، حالت «پیشنهاد» را نگه دار.\n\n"
             "✨ <b>پرامپت مستقیم</b>: <code>.ai ‹سوال›</code> یا <code>.پرامپت ‹سوال›</code> "
-            "(متن، ریپلای، عکس یا ویس؛ با مصرف توکن)"
+            "(متن، ریپلای، عکس یا ویس؛ با حافظه گفتگو، عکس مرجع ویکی‌پدیا و ریست با <code>.پرامپت جدید</code>)"
         ),
     },
     "user": {
@@ -1220,7 +1220,7 @@ def _render_ai_section(allowed_features: AbstractSet[str]) -> str:
     has_prompt = "ai_prompt" in allowed_features
     prompt_block = (
         "✨ <b>پرامپت مستقیم</b>: <code>.ai ‹سوال›</code> یا <code>.پرامپت ‹سوال›</code> "
-        "(متن، ریپلای، عکس یا ویس؛ با مصرف توکن پرامپت — پشتیبانی از بخش مخفی <code>[[...]]</code>)"
+        "(متن، ریپلای، عکس یا ویس؛ با حافظه گفتگو و تصویر مرجع ویکی‌پدیا، بخش مخفی <code>[[...]]</code> و ریست با <code>.پرامپت جدید</code>)"
     )
     if has_reply:
         base = SECTIONS["ai"]["text"]

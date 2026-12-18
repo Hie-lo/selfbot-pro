@@ -189,7 +189,7 @@ async def main():
             assert kw["max_tokens"] == 1000 and kw["attempts"] == 1
             assert len(msgs) == 2
             assert "<replied_message>" in msgs[0]["content"]
-            assert "<replied_message>\n" + ("A" * 3000) + "\n</replied_message>" in msgs[1]["content"]
+            assert "<replied_message>\n" + ("A" * 600) + "\n</replied_message>" in msgs[1]["content"]
             assert ev_txt.edits[-1] == "<blockquote>خلاصه کن:</blockquote>\nپاسخ تستی"
             assert ev_txt.edit_kwargs[-1].get("parse_mode") == "html"
 

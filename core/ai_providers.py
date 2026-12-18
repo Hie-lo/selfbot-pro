@@ -636,9 +636,48 @@ async def _try_once(providers: list[Provider], messages: list[dict], *,
     return None, None
 
 
-async def chat(messages: list[dict], *, providers: list[Provider] | None = None,
+def _compose_messages(
+    messages: list[dict] | str,
+    *,
+    system_prompt: str | None = None,
+    history: list[dict] | None = None,
+) -> list[dict]:
+    """ترکیب امن `system_prompt`، `history` و پیام جاری با حفظ سازگاری کامل با فرمت قبلی."""
+    if isinstance(messages, str):
+        base: list[dict] = [{"role": "user", "content": messages}]
+    else:
+        base = list(messages or [])
+
+    if system_prompt is None and not history:
+        return base
+
+    history_copies = [
+        {"role": str(m["role"]), "content": m["content"]}
+        for m in (history or [])
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+
+    if system_prompt is not None:
+        non_sys = [m for m in base if not (isinstance(m, dict) and m.get("role") == "system")]
+        return [{"role": "system", "content": system_prompt}, *history_copies, *non_sys]
+
+    sys_msgs: list[dict] = []
+    rest_msgs: list[dict] = []
+    seen_non_sys = False
+    for m in base:
+        if not seen_non_sys and isinstance(m, dict) and m.get("role") == "system":
+            sys_msgs.append(m)
+        else:
+            seen_non_sys = True
+            rest_msgs.append(m)
+    return [*sys_msgs, *history_copies, *rest_msgs]
+
+
+async def chat(messages: list[dict] | str, *, providers: list[Provider] | None = None,
                config: dict | None = None, max_tokens: int | None = None,
                temperature: float | None = None, model: str | None = None,
+               system_prompt: str | None = None,
+               history: list[dict] | None = None,
                attempts: int = RETRY_ATTEMPTS,
                delay: float = RETRY_DELAY) -> tuple[str | None, str | None]:
     """
@@ -652,6 +691,10 @@ async def chat(messages: list[dict], *, providers: list[Provider] | None = None,
     """
     if providers is None:
         providers = load_providers(config)
+
+    final_messages = _compose_messages(
+        messages, system_prompt=system_prompt, history=history
+    )
 
     rounds = max(1, int(attempts or 1))
     usable = [p for p in providers if not p.blocked]
@@ -675,7 +718,7 @@ async def chat(messages: list[dict], *, providers: list[Provider] | None = None,
         if not pool:
             continue
         text, name = await _try_once(
-            pool, messages, max_tokens=max_tokens,
+            pool, final_messages, max_tokens=max_tokens,
             temperature=temperature, model=model,
         )
         if text:
