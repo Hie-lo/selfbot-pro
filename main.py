@@ -54,8 +54,9 @@ async def post_init(app: Application):
 
     await init_db()
     await startup()
-    from core import reminder_scheduler
+    from core import content_pool_scheduler, reminder_scheduler
     reminder_scheduler.start()
+    content_pool_scheduler.start()
 
     # منوی دستورات ربات: کاربران عادی فقط دستورات عمومی را می‌بینند (بدون هیچ دستور ادمین)
     try:
@@ -97,7 +98,8 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    from core import reminder_scheduler
+    from core import content_pool_scheduler, reminder_scheduler
+    await content_pool_scheduler.stop()
     await reminder_scheduler.stop()
     await shutdown()
     logger.info("Bot stopped cleanly")

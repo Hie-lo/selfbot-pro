@@ -52,6 +52,8 @@ from database.models import (
     Banner,
     Base,
     ChannelMonitorRoute,
+    ContentPoolConfig,
+    ContentPoolItem,
     FeatureToggle,
     ForwardCache,
     ForwardJob,
@@ -578,6 +580,43 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v13_reminders", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۱) مهاجرت یک‌باره‌ی Phase 14A (صف ارسال خودکار ادمین و تنظیمات زمان‌بندی)
+        migrated_v14 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v14_content_pool"
+            )
+        )
+        if migrated_v14 != "1":
+            await s.execute(
+                sa_text(
+                    "CREATE INDEX IF NOT EXISTS idx_cp_items_status_id "
+                    "ON content_pool_items(status, id)"
+                )
+            )
+            await s.execute(
+                sqlite_insert(ContentPoolConfig)
+                .values(
+                    id=1,
+                    enabled=False,
+                    schedule_mode="fixed",
+                    interval_hours=24,
+                    random_min_hours=12,
+                    random_max_hours=36,
+                    quiet_start_hour=23,
+                    quiet_end_hour=9,
+                    daily_cap=1,
+                    default_segment="all",
+                    next_send_at_utc=None,
+                    updated_at_utc=utcnow(),
+                )
+                .on_conflict_do_nothing(index_elements=["id"])
+            )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v14_content_pool", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -3571,3 +3610,517 @@ async def purge_old_reminders(
             )
         )
         return int(res.rowcount or 0)
+
+
+# ═══════ Phase 14A: Admin Content Pool ═══════
+
+_CP_TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+_CP_RNG = secrets.SystemRandom()
+
+CP_MEDIA_TYPES: frozenset[str] = frozenset(
+    {"text", "photo", "video", "animation", "document", "audio", "voice"}
+)
+CP_STATUSES: frozenset[str] = frozenset(
+    {"ai_draft", "queued", "sending", "sent", "failed", "cancelled"}
+)
+CP_SEGMENTS: frozenset[str] = frozenset({"all", "subscribers", "free"})
+CP_MODES: frozenset[str] = frozenset({"fixed", "random"})
+
+
+def _cp_as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_in_quiet_hours(dt_utc: datetime, start_hour: int, end_hour: int) -> bool:
+    """بررسی قرار گرفتن زمان داده‌شده در بازه سکوت به وقت تهران."""
+    s = int(start_hour) % 24
+    e = int(end_hour) % 24
+    if s == e:
+        return False
+    h = _cp_as_utc(dt_utc).astimezone(_CP_TEHRAN_TZ).hour
+    if s < e:
+        return s <= h < e
+    return h >= s or h < e
+
+
+def shift_out_of_quiet_hours(dt_utc: datetime, cfg: dict | object) -> datetime:
+    """انتقال زمان داخل بازه سکوت به ابتدای اولین ساعت مجاز تهران و برگرداندن UTC."""
+    s_raw = cfg["quiet_start_hour"] if isinstance(cfg, dict) else cfg.quiet_start_hour
+    e_raw = cfg["quiet_end_hour"] if isinstance(cfg, dict) else cfg.quiet_end_hour
+    s = int(s_raw) % 24
+    e = int(e_raw) % 24
+    dt_u = _cp_as_utc(dt_utc)
+    if s == e or not is_in_quiet_hours(dt_u, s, e):
+        return dt_u
+    dt_t = dt_u.astimezone(_CP_TEHRAN_TZ)
+    target_date = dt_t.date()
+    if s > e and dt_t.hour >= s:
+        target_date = target_date + timedelta(days=1)
+    shifted_t = datetime(
+        target_date.year, target_date.month, target_date.day, e, 0, 0, tzinfo=_CP_TEHRAN_TZ
+    )
+    return shifted_t.astimezone(timezone.utc)
+
+
+def compute_next_send_at_utc(
+    cfg: dict | object, now_utc: datetime | None = None
+) -> datetime:
+    """محاسبه زمان ارسال بعدی بر اساس حالت ثابت یا رندوم با رعایت ساعت سکوت تهران."""
+    base = _cp_as_utc(utcnow() if now_utc is None else now_utc)
+    mode = str(cfg["schedule_mode"] if isinstance(cfg, dict) else cfg.schedule_mode or "fixed")
+    if mode == "random":
+        min_h = int(cfg["random_min_hours"] if isinstance(cfg, dict) else cfg.random_min_hours)
+        max_h = int(cfg["random_max_hours"] if isinstance(cfg, dict) else cfg.random_max_hours)
+        lo = max(1, min(168, min_h))
+        hi = max(lo, min(168, max_h))
+        mins = _CP_RNG.randint(lo * 60, hi * 60)
+        cand = base + timedelta(minutes=mins)
+    else:
+        iv_h = int(cfg["interval_hours"] if isinstance(cfg, dict) else cfg.interval_hours)
+        iv = max(1, min(168, iv_h))
+        cand = base + timedelta(hours=iv)
+    return shift_out_of_quiet_hours(cand, cfg)
+
+
+def _cp_config_to_dict(obj: ContentPoolConfig) -> dict:
+    d = row_to_dict(obj) or {}
+    d["enabled"] = bool(d.get("enabled", False))
+    return d
+
+
+def _cp_item_to_dict(obj: ContentPoolItem | None) -> dict | None:
+    return row_to_dict(obj)
+
+
+async def _ensure_cp_config_row(s: AsyncSession) -> ContentPoolConfig:
+    row = await s.get(ContentPoolConfig, 1)
+    if row is None:
+        await s.execute(
+            sqlite_insert(ContentPoolConfig)
+            .values(
+                id=1,
+                enabled=False,
+                schedule_mode="fixed",
+                interval_hours=24,
+                random_min_hours=12,
+                random_max_hours=36,
+                quiet_start_hour=23,
+                quiet_end_hour=9,
+                daily_cap=1,
+                default_segment="all",
+                next_send_at_utc=None,
+                updated_at_utc=utcnow(),
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+        row = await s.get(ContentPoolConfig, 1)
+    return row
+
+
+async def get_content_pool_config() -> dict:
+    async with _session() as s:
+        row = await _ensure_cp_config_row(s)
+        return _cp_config_to_dict(row)
+
+
+async def update_content_pool_config(
+    *, now_utc: datetime | None = None, **kwargs
+) -> dict:
+    """به‌روزرسانی تنظیمات صف محتوا با گاردهای بازه و جلوگیری از ارسال فوری هنگام فعال‌سازی."""
+    now = utcnow() if now_utc is None else _cp_as_utc(now_utc)
+    allowed = {
+        "enabled",
+        "schedule_mode",
+        "interval_hours",
+        "random_min_hours",
+        "random_max_hours",
+        "quiet_start_hour",
+        "quiet_end_hour",
+        "daily_cap",
+        "default_segment",
+        "next_send_at_utc",
+    }
+    bad = set(kwargs) - allowed
+    if bad:
+        raise ValueError(f"Unsupported ContentPoolConfig fields: {sorted(bad)}")
+
+    async with _session() as s:
+        row = await _ensure_cp_config_row(s)
+        was_enabled = bool(row.enabled)
+
+        if "enabled" in kwargs:
+            row.enabled = bool(kwargs["enabled"])
+        if "schedule_mode" in kwargs:
+            m = str(kwargs["schedule_mode"] or "fixed").strip()
+            row.schedule_mode = m if m in CP_MODES else "fixed"
+        if "interval_hours" in kwargs:
+            row.interval_hours = max(1, min(168, int(kwargs["interval_hours"])))
+        if "quiet_start_hour" in kwargs:
+            row.quiet_start_hour = max(0, min(23, int(kwargs["quiet_start_hour"])))
+        if "quiet_end_hour" in kwargs:
+            row.quiet_end_hour = max(0, min(23, int(kwargs["quiet_end_hour"])))
+        if "daily_cap" in kwargs:
+            row.daily_cap = max(1, min(3, int(kwargs["daily_cap"])))
+        if "default_segment" in kwargs:
+            seg = str(kwargs["default_segment"] or "all").strip()
+            row.default_segment = seg if seg in CP_SEGMENTS else "all"
+
+        min_passed = "random_min_hours" in kwargs
+        max_passed = "random_max_hours" in kwargs
+        new_min = (
+            max(1, min(168, int(kwargs["random_min_hours"])))
+            if min_passed
+            else int(row.random_min_hours)
+        )
+        new_max = (
+            max(1, min(168, int(kwargs["random_max_hours"])))
+            if max_passed
+            else int(row.random_max_hours)
+        )
+        if max_passed and not min_passed and new_max < new_min:
+            new_min = new_max
+        elif new_max < new_min:
+            new_max = new_min
+        row.random_min_hours = max(1, min(168, new_min))
+        row.random_max_hours = max(row.random_min_hours, min(168, new_max))
+
+        explicit_next = "next_send_at_utc" in kwargs and kwargs["next_send_at_utc"] is not None
+        if "next_send_at_utc" in kwargs:
+            nxt_val = kwargs["next_send_at_utc"]
+            row.next_send_at_utc = _cp_as_utc(nxt_val) if nxt_val is not None else None
+
+        if not was_enabled and bool(row.enabled) and not explicit_next:
+            cur_nxt = _cp_as_utc(row.next_send_at_utc) if row.next_send_at_utc is not None else None
+            if cur_nxt is None or cur_nxt <= now:
+                row.next_send_at_utc = compute_next_send_at_utc(row, now)
+
+        row.updated_at_utc = now
+        await s.flush()
+        return _cp_config_to_dict(row)
+
+
+async def create_content_pool_item(
+    media_type: str,
+    text_html: str | None,
+    file_id: str | None,
+    target_segment: str,
+    created_by: int,
+    status: str = "queued",
+    *,
+    now_utc: datetime | None = None,
+) -> dict:
+    mtype = str(media_type or "").strip()
+    if mtype not in CP_MEDIA_TYPES:
+        raise ValueError(f"Invalid media_type: {media_type!r}")
+    st = str(status or "queued").strip()
+    if st not in ("queued", "ai_draft"):
+        raise ValueError(f"Initial status must be 'queued' or 'ai_draft', got {status!r}")
+    seg = str(target_segment or "all").strip()
+    if seg not in CP_SEGMENTS:
+        raise ValueError(f"Invalid target_segment: {target_segment!r}")
+
+    clean_fid = str(file_id).strip() if file_id is not None else None
+    if clean_fid == "":
+        clean_fid = None
+    clean_txt = str(text_html) if text_html is not None else None
+    if clean_txt is not None and not clean_txt.strip():
+        clean_txt = None
+
+    if mtype == "text":
+        if not clean_txt:
+            raise ValueError("text item requires non-empty text_html")
+        if clean_fid is not None:
+            raise ValueError("text item must not set file_id")
+    else:
+        if not clean_fid:
+            raise ValueError(f"{mtype} item requires non-empty file_id")
+
+    now = utcnow() if now_utc is None else _cp_as_utc(now_utc)
+    queued_at = now if st == "queued" else None
+
+    async with _session() as s:
+        item = ContentPoolItem(
+            media_type=mtype,
+            file_id=clean_fid,
+            text_html=clean_txt,
+            status=st,
+            target_segment=seg,
+            created_by=int(created_by),
+            created_at_utc=now,
+            queued_at_utc=queued_at,
+        )
+        s.add(item)
+        await s.flush()
+        return _cp_item_to_dict(item)
+
+
+async def get_content_pool_item(item_id: int) -> dict | None:
+    async with _session() as s:
+        item = await s.get(ContentPoolItem, int(item_id))
+        return _cp_item_to_dict(item)
+
+
+def _normalize_cp_statuses(statuses: str | tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    if isinstance(statuses, str):
+        return (statuses,)
+    return tuple(str(x) for x in statuses)
+
+
+async def list_content_pool_items(
+    statuses: str | tuple[str, ...] | list[str],
+    limit: int = 5,
+    offset: int = 0,
+) -> list[dict]:
+    st_tuple = _normalize_cp_statuses(statuses)
+    if not st_tuple:
+        return []
+    lim = max(1, min(100, int(limit)))
+    off = max(0, int(offset))
+    async with _session() as s:
+        res = await s.execute(
+            select(ContentPoolItem)
+            .where(ContentPoolItem.status.in_(st_tuple))
+            .order_by(ContentPoolItem.id.asc())
+            .limit(lim)
+            .offset(off)
+        )
+        return [_cp_item_to_dict(r) for r in res.scalars().all()]
+
+
+async def count_content_pool_items(
+    statuses: str | tuple[str, ...] | list[str],
+) -> int:
+    st_tuple = _normalize_cp_statuses(statuses)
+    if not st_tuple:
+        return 0
+    async with _session() as s:
+        val = await s.scalar(
+            select(func.count(ContentPoolItem.id)).where(
+                ContentPoolItem.status.in_(st_tuple)
+            )
+        )
+        return int(val or 0)
+
+
+async def update_content_pool_item_text(item_id: int, text_html: str | None) -> bool:
+    iid = int(item_id)
+    clean_txt = str(text_html) if text_html is not None else None
+    if clean_txt is not None and not clean_txt.strip():
+        clean_txt = None
+    async with _session() as s:
+        row = await s.get(ContentPoolItem, iid)
+        if row is None or row.status not in ("queued", "ai_draft"):
+            return False
+        if row.media_type == "text" and not clean_txt:
+            raise ValueError("text item requires non-empty text_html")
+        res = await s.execute(
+            update(ContentPoolItem)
+            .where(
+                ContentPoolItem.id == iid,
+                ContentPoolItem.status.in_(("queued", "ai_draft")),
+            )
+            .values(text_html=clean_txt)
+        )
+        return (res.rowcount or 0) == 1
+
+
+async def approve_content_pool_draft(
+    item_id: int, *, now_utc: datetime | None = None
+) -> bool:
+    now = utcnow() if now_utc is None else _cp_as_utc(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            update(ContentPoolItem)
+            .where(
+                ContentPoolItem.id == int(item_id),
+                ContentPoolItem.status == "ai_draft",
+            )
+            .values(status="queued", queued_at_utc=now)
+        )
+        return (res.rowcount or 0) == 1
+
+
+async def cancel_content_pool_item(item_id: int) -> bool:
+    async with _session() as s:
+        res = await s.execute(
+            update(ContentPoolItem)
+            .where(
+                ContentPoolItem.id == int(item_id),
+                ContentPoolItem.status.in_(("queued", "ai_draft")),
+            )
+            .values(status="cancelled")
+        )
+        return (res.rowcount or 0) == 1
+
+
+async def has_any_queued_content_item() -> bool:
+    async with _session() as s:
+        val = await s.scalar(
+            select(ContentPoolItem.id)
+            .where(ContentPoolItem.status == "queued")
+            .limit(1)
+        )
+        return val is not None
+
+
+async def claim_next_queued_content_item(
+    min_age_seconds: int = 300,
+    *,
+    now_utc: datetime | None = None,
+) -> dict | None:
+    """انتخاب و قفل اتمیک قدیمی‌ترین آیتم `queued` که بازه ۵ دقیقه‌ای بازبینی را گذرانده است."""
+    now = utcnow() if now_utc is None else _cp_as_utc(now_utc)
+    cutoff = now - timedelta(seconds=max(0, int(min_age_seconds)))
+    async with _session() as s:
+        cand = await s.scalar(
+            select(ContentPoolItem)
+            .where(
+                ContentPoolItem.status == "queued",
+                ContentPoolItem.queued_at_utc.is_not(None),
+                ContentPoolItem.queued_at_utc <= cutoff,
+            )
+            .order_by(ContentPoolItem.queued_at_utc.asc(), ContentPoolItem.id.asc())
+            .limit(1)
+        )
+        if cand is None:
+            return None
+        res = await s.execute(
+            update(ContentPoolItem)
+            .where(
+                ContentPoolItem.id == cand.id,
+                ContentPoolItem.status == "queued",
+            )
+            .values(status="sending")
+        )
+        if (res.rowcount or 0) != 1:
+            return None
+        d = _cp_item_to_dict(cand)
+        if d is not None:
+            d["status"] = "sending"
+        return d
+
+
+async def claim_specific_content_item(item_id: int) -> dict | None:
+    """قفل اتمیک یک آیتم مشخص `queued` برای ارسال فوری (بدون انتظار ۵ دقیقه‌ای)."""
+    iid = int(item_id)
+    async with _session() as s:
+        res = await s.execute(
+            update(ContentPoolItem)
+            .where(
+                ContentPoolItem.id == iid,
+                ContentPoolItem.status == "queued",
+            )
+            .values(status="sending")
+        )
+        if (res.rowcount or 0) != 1:
+            return None
+        row = await s.get(ContentPoolItem, iid)
+        return _cp_item_to_dict(row)
+
+
+async def finalize_content_pool_item(
+    item_id: int,
+    status: str,
+    sent_count: int,
+    failed_count: int,
+    sent_at_utc: datetime | None = None,
+    last_error: str | None = None,
+) -> None:
+    st = str(status or "").strip()
+    if st not in ("sent", "failed"):
+        raise ValueError(f"Final status must be 'sent' or 'failed', got {status!r}")
+    err = str(last_error)[:255] if last_error else None
+    sent_ts = (
+        _cp_as_utc(sent_at_utc)
+        if sent_at_utc is not None
+        else (utcnow() if st == "sent" else None)
+    )
+    async with _session() as s:
+        await s.execute(
+            update(ContentPoolItem)
+            .where(ContentPoolItem.id == int(item_id))
+            .values(
+                status=st,
+                sent_count=max(0, int(sent_count)),
+                failed_count=max(0, int(failed_count)),
+                sent_at_utc=sent_ts,
+                last_error=err,
+            )
+        )
+
+
+async def count_content_pool_sent_between(
+    start_utc: datetime, end_utc: datetime
+) -> int:
+    s_u = _cp_as_utc(start_utc)
+    e_u = _cp_as_utc(end_utc)
+    async with _session() as s:
+        val = await s.scalar(
+            select(func.count(ContentPoolItem.id)).where(
+                ContentPoolItem.status == "sent",
+                ContentPoolItem.sent_at_utc.is_not(None),
+                ContentPoolItem.sent_at_utc >= s_u,
+                ContentPoolItem.sent_at_utc < e_u,
+            )
+        )
+        return int(val or 0)
+
+
+async def recover_interrupted_content_pool_items() -> int:
+    """در استارت‌آپ، آیتم‌های نیمه‌تمام `sending` را `failed` می‌کند تا ارسال تکراری رخ ندهد."""
+    async with _session() as s:
+        res = await s.execute(
+            update(ContentPoolItem)
+            .where(ContentPoolItem.status == "sending")
+            .values(status="failed", last_error="interrupted_by_restart")
+        )
+        return int(res.rowcount or 0)
+
+
+async def get_content_pool_recipients(
+    segment: str, *, now_utc: datetime | None = None
+) -> list[int]:
+    """فهرست ساده `telegram_id`های غیرمسدود بر اساس سگمنت (all | subscribers | free)."""
+    seg = str(segment or "all").strip()
+    if seg not in CP_SEGMENTS:
+        raise ValueError(f"Invalid segment: {segment!r}")
+    now = utcnow() if now_utc is None else _cp_as_utc(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(
+                User.telegram_id,
+                User.is_banned,
+                User.plan,
+                User.plan_expires_at,
+            )
+            .where(User.is_banned.is_(False), User.telegram_id.is_not(None))
+            .order_by(User.telegram_id.asc())
+        )
+        rows = res.all()
+
+    seen: set[int] = set()
+    out: list[int] = []
+    for tg_id, is_banned, plan, plan_exp in rows:
+        if tg_id is None:
+            continue
+        tid = int(tg_id)
+        if tid in seen:
+            continue
+        seen.add(tid)
+        if seg == "all":
+            out.append(tid)
+            continue
+        sub = is_paid_subscriber(
+            {
+                "telegram_id": tid,
+                "is_banned": bool(is_banned),
+                "plan": plan,
+                "plan_expires_at": plan_exp,
+            },
+            now_utc=now,
+        )
+        if (seg == "subscribers" and sub) or (seg == "free" and not sub):
+            out.append(tid)
+    return out

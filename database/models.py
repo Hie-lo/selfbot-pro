@@ -694,3 +694,71 @@ class Reminder(Base):
     created_at_utc: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
+
+
+class ContentPoolItem(Base):
+    __tablename__ = "content_pool_items"
+    __table_args__ = (
+        Index("idx_cp_items_status_id", "status", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    media_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    file_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    text_html: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="queued", server_default="queued", nullable=False, index=True
+    )
+    target_segment: Mapped[str] = mapped_column(
+        String(24), default="all", server_default="all", nullable=False
+    )
+    created_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
+    queued_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    sent_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    sent_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    failed_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ContentPoolConfig(Base):
+    __tablename__ = "content_pool_config"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    schedule_mode: Mapped[str] = mapped_column(
+        String(16), default="fixed", server_default="fixed", nullable=False
+    )
+    interval_hours: Mapped[int] = mapped_column(
+        Integer, default=24, server_default="24", nullable=False
+    )
+    random_min_hours: Mapped[int] = mapped_column(
+        Integer, default=12, server_default="12", nullable=False
+    )
+    random_max_hours: Mapped[int] = mapped_column(
+        Integer, default=36, server_default="36", nullable=False
+    )
+    quiet_start_hour: Mapped[int] = mapped_column(
+        Integer, default=23, server_default="23", nullable=False
+    )
+    quiet_end_hour: Mapped[int] = mapped_column(
+        Integer, default=9, server_default="9", nullable=False
+    )
+    daily_cap: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    default_segment: Mapped[str] = mapped_column(
+        String(24), default="all", server_default="all", nullable=False
+    )
+    next_send_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    updated_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
