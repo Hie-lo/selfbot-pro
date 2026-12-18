@@ -97,6 +97,10 @@ from bot.admin_broadcast import (
     cb_admin_broadcast,
     handle_bc_message_input,
 )
+from bot.admin_content_pool import (
+    cb_admin_content_pool,
+    handle_cp_message_input,
+)
 from bot.admin_backup import (
     cb_admin_backup,
     cmd_admin_backup,
@@ -1066,7 +1070,12 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     Router واحد برای همه پیام‌های متنی PV
     بر اساس state در user_data تصمیم می‌گیره
     """
-    # اولویت ۰: ادمین در حال نوشتن علت رد درخواست
+    # اولویت ۰: ادمین در حال وارد کردن محتوای صف خودکار
+    if context.user_data.get("cp_input"):
+        if await handle_cp_message_input(update, context):
+            return
+
+    # اولویت ۰.۲: ادمین در حال نوشتن علت رد درخواست
     if context.user_data.get("awaiting_reject_req"):
         if is_admin_id(update.effective_user.id):
             await handle_reject_reason(update, context)
@@ -1141,7 +1150,10 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def handle_private_media_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """مسیریاب رسانه خصوصی: رسید پرداخت در اولویت است، سپس ورودی عکس پروفایل کاربری."""
+    """مسیریاب رسانه خصوصی: ورودی صف محتوای ادمین و رسید پرداخت در اولویت، سپس عکس پروفایل."""
+    if context.user_data.get("cp_input"):
+        if await handle_cp_message_input(update, context):
+            return
     if context.user_data.get("awaiting_receipt"):
         await handle_receipt_photo(update, context)
         return
@@ -1796,6 +1808,9 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if context.user_data.get("profile_input"):
             if (cb and not (cb.data or "").startswith("pf:")) or is_slash:
                 context.user_data.pop("profile_input", None)
+        if context.user_data.get("cp_input"):
+            if (cb and not (cb.data or "").startswith("cp:")) or is_slash:
+                context.user_data.pop("cp_input", None)
 
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):
@@ -2030,6 +2045,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_entitlements, pattern=r"^ae:"))
     app.add_handler(CallbackQueryHandler(cb_admin_broadcast, pattern=r"^bc:"))
+    app.add_handler(CallbackQueryHandler(cb_admin_content_pool, pattern=r"^cp:"))
     app.add_handler(CallbackQueryHandler(cb_admin_backup, pattern=r"^bk:"))
 
     # ── 5. فوروارد محتوا ──

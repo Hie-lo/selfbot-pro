@@ -410,6 +410,7 @@ def admin_menu_kb(
         [styled_button("👥 مدیریت مشتریان", callback_data="admin_users_0", style="primary")],
         [styled_button(upg_text, callback_data="ae:home", style="primary")],
         [styled_button("📢 ارسال پیام همگانی", callback_data="bc:home", style="primary")],
+        [styled_button("🗓 صف ارسال خودکار", callback_data="cp:menu", style="primary")],
         [styled_button(
             f"🔄 موتور ترجمه: {engine_label}",
             callback_data="admin_toggle_trans_engine",

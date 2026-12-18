@@ -195,8 +195,13 @@ async def cb_send_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """دریافت عکس رسید (یا واگذاری به ورودی عکس پروفایل وقتی رسید فعال نیست)."""
+    """دریافت عکس رسید (یا واگذاری به صف محتوای ادمین و عکس پروفایل وقتی رسید فعال نیست)."""
     from bot.handlers import get_or_create_user, main_kb_for_user
+
+    if context and getattr(context, "user_data", None) is not None and context.user_data.get("cp_input"):
+        from bot.admin_content_pool import handle_cp_message_input
+        if await handle_cp_message_input(update, context):
+            return
 
     plan_key = context.user_data.get("awaiting_receipt") if context and getattr(context, "user_data", None) is not None else None
     if not plan_key:

@@ -32,6 +32,7 @@ def _clear_ae_input(context: ContextTypes.DEFAULT_TYPE | None) -> None:
     if context and getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
+        context.user_data.pop("cp_input", None)
 
 
 def _guard(update: Update) -> bool:
