@@ -664,6 +664,9 @@ class UserDailyGameStat(Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    points_earned: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    games_rewarded: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    host_bonuses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class Reminder(Base):
@@ -691,6 +694,3 @@ class Reminder(Base):
     created_at_utc: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
-    points_earned: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    games_rewarded: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
-    host_bonuses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")

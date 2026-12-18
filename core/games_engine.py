@@ -194,6 +194,7 @@ class SpyfallGame(BaseGameSession):
     spy_caught: bool | None = None
     kicked_tg_ids: set[int] = field(default_factory=set)
     cancel_reason_notice: str = ""
+    spy_fallback_notice: bool = False
 
     def player_ids(self) -> set[int]:
         return {p.tg_id for p in self.players}
@@ -205,6 +206,8 @@ class SpyfallGame(BaseGameSession):
             return False, "این بازی قبلاً شروع شده است."
         self.spy_count = 2 if self.spy_count == 1 else 1
         self.touch()
+        if self.spy_count == 2 and len(self.players) < 5:
+            return True, "تعداد جاسوس: ۲ نفر (حداقل ۵ بازیکن لازم است)"
         return True, f"تعداد جاسوس: {self.spy_count} نفر"
 
     def add_player(self, tg_id: int, name: str, *, gender: str | None = None) -> tuple[bool, str]:
@@ -239,7 +242,11 @@ class SpyfallGame(BaseGameSession):
             p.tg_id: roles[idx % len(roles)] for idx, p in enumerate(others)
         }
         self.phase = "playing"
+        self.votes.clear()
+        self.accused_tg_id = None
+        self.spy_caught = None
         self.cancel_reason_notice = ""
+        self.spy_fallback_notice = fallback_2_to_1
         self.touch()
         if fallback_2_to_1:
             return True, "تعداد نفرات کمتر از ۵ نفر است؛ بازی با ۱ جاسوس شروع شد."
@@ -250,6 +257,8 @@ class SpyfallGame(BaseGameSession):
             return False, "شما در این دست حضور ندارید."
         if self.phase == "lobby":
             return False, "بازی هنوز شروع نشده است."
+        if self.phase not in ("playing", "voting"):
+            return False, "این دست به پایان رسیده است."
         spies = self.spy_tg_ids or ({self.spy_tg_id} if self.spy_tg_id is not None else set())
         if tg_id in spies:
             if len(spies) >= 2:
@@ -258,7 +267,7 @@ class SpyfallGame(BaseGameSession):
                 txt = "🕵️ شما جاسوس هستید!\nمکان را از صحبت بقیه حدس بزنید."
         else:
             role = self.roles_by_tg_id.get(tg_id, "شهروند")
-            txt = f"📍 مکان: {self.location}\n🎭 نقش شما: {role}"
+            txt = f"📍 مکان مشترک: {self.location}\n🎭 نقش اختصاصی شما: {role}\n(همه شهروندان همین مکان را دارند)"
         return True, txt[:190]
 
     def open_voting(self) -> tuple[bool, str]:

@@ -224,11 +224,16 @@ def render_spyfall_lobby_card(
         lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name, gender=p.gender)}")
     names_block = "\n".join(lines_p)
     sc = 2 if int(spy_count) == 2 else 1
-    spy_hint = "۲ جاسوس (برای ۵+ نفر)" if sc == 2 else "۱ جاسوس"
+    if sc == 2 and len(plist) < 5:
+        spy_line = "▫️ تنظیمات: <b>۲ جاسوس</b> • ⚠️ با کمتر از ۵ نفر، بازی با <b>۱ جاسوس</b> شروع می‌شود."
+    elif sc == 2:
+        spy_line = "▫️ تنظیمات: <b>۲ جاسوس (۵+ نفر)</b> • ۲ نفر مکان را نمی‌دانند."
+    else:
+        spy_line = "▫️ تنظیمات: <b>۱ جاسوس</b> • همه شهروندان یک مکان مشترک دارند."
     text = (
         f"🕵️ <b>جاسوس کیه؟</b> • ⏳ در انتظار بازیکن ({len(plist)}/8 نفر • حداقل ۳ نفر)\n\n"
         f"<blockquote>{names_block}</blockquote>\n\n"
-        f"▫️ تنظیمات: <b>{spy_hint}</b> • یک یا دو نفر مکان را نمی‌دانند.\n"
+        f"{spy_line}\n"
         "🏆 برد: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
     rows = [
@@ -263,11 +268,16 @@ def render_spyfall_card(g: SpyfallGame, reward_notes: list[str] | None = None) -
             lines_p.append(f"{i}. {crown}{sanitize_display_name(p.name, gender=p.gender)}")
         names_block = "\n".join(lines_p)
         sp_cnt = len(g.spy_tg_ids) if g.spy_tg_ids else 1
+        fb_line = (
+            "\n⚠️ به‌دلیل کمتر از ۵ بازیکن، بازی به‌جای ۲ جاسوس با <b>۱ جاسوس</b> شروع شد."
+            if getattr(g, "spy_fallback_notice", False)
+            else ""
+        )
         text = (
             f"🕵️ <b>جاسوس کیه؟</b> • 🔥 در حال گفتگو ({len(g.players)} نفر • {sp_cnt} جاسوس)\n\n"
             f"<blockquote>{names_block}</blockquote>\n\n"
-            "▫️ نقش خود را مخفیانه ببینید و با پرس‌وجو جاسوس را پیدا کنید.\n"
-            "▫️ وقتی آماده بودید، دکمه‌ی رای‌گیری را بزنید."
+            "▫️ مکان مشترک برای همه شهروندان یکی است (نقش اختصاصی هر کس فرق دارد).\n"
+            f"▫️ نقش خود را مخفیانه ببینید و با پرس‌وجو جاسوس را پیدا کنید.{fb_line}"
         )
         ctrl_row = [styled_button("🗳 شروع رای‌گیری", callback_data=f"gm:sp:vo:{gid}", style="success")]
         if len(g.players) > 1:
@@ -1383,7 +1393,10 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await query.answer("⛔ فقط میزبان می‌تواند بازی را شروع کند.", show_alert=True)
                         return
                     ok, msg = g.start_game()
-                    await query.answer(msg, show_alert=not ok)
+                    await query.answer(
+                        msg,
+                        show_alert=(not ok or getattr(g, "spy_fallback_notice", False)),
+                    )
                     if ok:
                         t_txt, t_kb = render_spyfall_card(g)
                         await _safe_edit(query, t_txt, t_kb)
@@ -1394,7 +1407,8 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             g = get_game(gid)
             if not isinstance(g, SpyfallGame):
                 await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
-                await _safe_edit(query, "⏳ مهلت این بازی به پایان رسیده است.", None)
+                if get_game_by_msg_key(msg_key) is None:
+                    await _safe_edit(query, "⏳ مهلت این بازی به پایان رسیده است.", None)
                 return
             async with g.lock:
                 if act == "r":
