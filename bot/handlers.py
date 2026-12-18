@@ -229,7 +229,7 @@ async def render_main_menu_for_user(tg_user, user: dict):
 
 register_main_menu_renderer(render_main_menu_for_user)
 
-_REF_START_RE = re.compile(r"^ref_([1-9]\d{0,9})$")
+_REF_START_RE = re.compile(r"^ref_([Uu]\d{6}|[1-9]\d{0,9})$")
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -243,9 +243,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         m = _REF_START_RE.match(str(args[0] or "").strip())
         if m:
             try:
-                bound = await db.bind_user_referrer(int(user["id"]), int(m.group(1)))
-                if bound:
-                    user = await db.get_user(update.effective_user.id) or user
+                ref_uid = await db.resolve_referrer_id_from_arg(m.group(1))
+                if ref_uid is not None:
+                    bound = await db.bind_user_referrer(int(user["id"]), ref_uid)
+                    if bound:
+                        user = await db.get_user(update.effective_user.id) or user
             except Exception as exc:
                 logger.debug(f"bind_user_referrer skipped: {exc}")
     try:

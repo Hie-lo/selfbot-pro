@@ -25,7 +25,7 @@ from database import db
 logger = logging.getLogger("bot.onboarding")
 
 _ADMIN_ONLY_FEATURES: frozenset[str] = frozenset({"emoji_id"})
-_REF_ARG_RE = re.compile(r"^ref_([1-9]\d{0,9})$")
+_REF_ARG_RE = re.compile(r"^ref_([Uu]\d{6}|[1-9]\d{0,9})$")
 _MAX_LISTED_FEATURES = 5
 _MAIN_MENU_RENDERER: Callable | None = None
 
@@ -59,7 +59,7 @@ async def should_auto_onboard(
     تشخیص نمایش خودکار تور شروع در /start:
     خروجی: (show_onboarding, mark_seen_silently)
     """
-    non_ref_args = [a for a in (args or []) if not _REF_ARG_RE.match(str(a or ""))]
+    non_ref_args = [a for a in (args or []) if not _REF_ARG_RE.match(str(a or "").strip())]
     if is_admin(tg_id) or bool(user.get("has_seen_onboarding", False)) or bool(non_ref_args):
         return False, False
 

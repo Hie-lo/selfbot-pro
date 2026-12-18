@@ -317,7 +317,8 @@ async def test_user_profile_upgrade_shop_and_referral():
     await user_profile.cb_user_profile_actions(_cb_upd(q_ref), _Ctx(bot=bot_ok))
     ref_txt, ref_kb, _ = q_ref.edits[-1]
     _validate_markup(ref_kb, max_up_bytes)
-    assert f"https://t.me/SelfBotProHelperBot?start=ref_{uid}" in ref_txt
+    pub_id = (await db.get_user_by_id(uid))["public_id"]
+    assert f"https://t.me/SelfBotProHelperBot?start=ref_{pub_id}" in ref_txt
     assert f"ref_{777001}" not in ref_txt
     assert "25 سکه" in ref_txt
     share_btns = [b for row in ref_kb.inline_keyboard for b in row if b.url]

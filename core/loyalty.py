@@ -1664,6 +1664,9 @@ async def settle_mines_cashout(
 # ═══════ 7. Phase 10 User Profile Completion Bonus & Gender Lock ═══════
 
 PROFILE_COMPLETION_BONUS = 100
+REFERRAL_PROFILE_INVITEE_BONUS = 50
+REFERRAL_PROFILE_REFERRER_BONUS = 50
+REFERRAL_PROFILE_MONTHLY_CAP = 5
 GENDER_CHANGE_COST = 200
 GENDER_CHANGE_COOLDOWN_DAYS = 30
 
@@ -1732,9 +1735,18 @@ def profile_completion_progress(user: dict | User) -> tuple[int, list[str]]:
     return 5 - len(missing), missing
 
 
-async def claim_profile_completion_bonus(db_user_id: int) -> dict:
-    """اعطای اتمیک و یک‌باره‌ی ۱۰۰ سکه پس از تکمیل هر ۵ فیلد اجباری پروفایل."""
+async def claim_profile_completion_bonus(
+    db_user_id: int,
+    *,
+    now_utc: datetime | None = None,
+) -> dict:
+    """اعطای اتمیک ۱۰۰ سکه تکمیل پروفایل + ۵۰ سکه دعوت دوطرفه (سقف ۵/ماه برای معرف بدون بن‌بست قفل)."""
     uid = int(db_user_id)
+    new_balance = 0
+    invitee_referral_bonus = 0
+    referrer_id: int | None = None
+
+    # گام ۱: فقط قفل دعوت‌شونده را می‌گیریم تا هرگز دو قفل هم‌زمان و بن‌بست A/B رخ ندهد
     async with _get_user_lock(uid):
         async with _tx() as s:
             user = await s.get(User, uid)
@@ -1747,24 +1759,116 @@ async def claim_profile_completion_bonus(db_user_id: int) -> dict:
             if done_cnt < 5:
                 return {"awarded": 0, "reason": "incomplete", "missing": missing}
 
+            eligible_ref_flip = (
+                user.referred_by_user_id is not None
+                and not bool(user.referral_profile_rewarded)
+            )
             res = await s.execute(
                 sa_text(
                     "UPDATE users SET profile_bonus_claimed = 1, "
-                    "loyalty_points = COALESCE(loyalty_points, 0) + :bonus, "
-                    "activity_points_total = COALESCE(activity_points_total, 0) + :bonus "
+                    "loyalty_points = COALESCE(loyalty_points, 0) + CASE "
+                    "WHEN referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
+                    "THEN :total_ref ELSE :base END, "
+                    "activity_points_total = COALESCE(activity_points_total, 0) + CASE "
+                    "WHEN referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
+                    "THEN :total_ref ELSE :base END, "
+                    "referral_profile_rewarded = CASE "
+                    "WHEN referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
+                    "THEN 1 ELSE COALESCE(referral_profile_rewarded, 0) END "
                     "WHERE id = :uid AND COALESCE(profile_bonus_claimed, 0) = 0 "
-                    "RETURNING loyalty_points"
+                    "RETURNING loyalty_points, referred_by_user_id, referral_profile_rewarded"
                 ),
-                {"uid": uid, "bonus": PROFILE_COMPLETION_BONUS},
+                {
+                    "uid": uid,
+                    "base": PROFILE_COMPLETION_BONUS,
+                    "total_ref": PROFILE_COMPLETION_BONUS + REFERRAL_PROFILE_INVITEE_BONUS,
+                },
             )
             row = res.first()
             if row is None:
                 return {"awarded": 0, "reason": "already_claimed"}
-            return {
-                "awarded": PROFILE_COMPLETION_BONUS,
-                "new_balance": int(row[0]),
-                "reason": "claimed",
-            }
+
+            new_balance = int(row[0])
+            raw_ref_id = row[1]
+            ref_rewarded_now = bool(row[2])
+            if eligible_ref_flip and raw_ref_id is not None and ref_rewarded_now:
+                ref_cand = int(raw_ref_id)
+                if ref_cand > 0 and ref_cand != uid:
+                    invitee_referral_bonus = REFERRAL_PROFILE_INVITEE_BONUS
+                    referrer_id = ref_cand
+
+    # گام ۲: پس از آزادسازی کامل قفل دعوت‌شونده، قفل معرف را برای پرداخت +۵۰ با سقف ۵/ماه می‌گیریم
+    referrer_awarded = 0
+    referrer_reason = "none"
+    referrer_telegram_id: int | None = None
+    referrer_month_used = 0
+    referrer_new_balance: int | None = None
+
+    if referrer_id is not None:
+        dt_now = datetime.now(timezone.utc) if now_utc is None else now_utc
+        if dt_now.tzinfo is None:
+            dt_now = dt_now.replace(tzinfo=timezone.utc)
+        else:
+            dt_now = dt_now.astimezone(timezone.utc)
+        month_key = dt_now.strftime("%Y-%m")
+
+        async with _get_user_lock(referrer_id):
+            async with _tx() as s:
+                ref_u = await s.get(User, referrer_id)
+                if ref_u is None or bool(ref_u.is_banned):
+                    referrer_reason = "banned_or_missing"
+                else:
+                    used = (
+                        int(ref_u.referral_profile_month_count or 0)
+                        if ref_u.referral_profile_month == month_key
+                        else 0
+                    )
+                    if used >= REFERRAL_PROFILE_MONTHLY_CAP:
+                        referrer_reason = "monthly_cap_reached"
+                        referrer_month_used = used
+                    else:
+                        new_cnt = used + 1
+                        rres = await s.execute(
+                            sa_text(
+                                "UPDATE users SET "
+                                "loyalty_points = COALESCE(loyalty_points, 0) + :bonus, "
+                                "activity_points_total = COALESCE(activity_points_total, 0) + :bonus, "
+                                "referral_profile_month = :ym, "
+                                "referral_profile_month_count = :cnt "
+                                "WHERE id = :rid AND COALESCE(is_banned, 0) = 0 "
+                                "RETURNING loyalty_points, telegram_id"
+                            ),
+                            {
+                                "bonus": REFERRAL_PROFILE_REFERRER_BONUS,
+                                "ym": month_key,
+                                "cnt": new_cnt,
+                                "rid": referrer_id,
+                            },
+                        )
+                        rrow = rres.first()
+                        if rrow is None:
+                            referrer_reason = "banned_or_missing"
+                        else:
+                            referrer_awarded = REFERRAL_PROFILE_REFERRER_BONUS
+                            referrer_reason = "awarded"
+                            referrer_new_balance = int(rrow[0])
+                            referrer_telegram_id = int(rrow[1])
+                            referrer_month_used = new_cnt
+
+    awarded_total = PROFILE_COMPLETION_BONUS + invitee_referral_bonus
+    return {
+        "awarded": awarded_total,
+        "profile_bonus": PROFILE_COMPLETION_BONUS,
+        "invitee_referral_bonus": invitee_referral_bonus,
+        "new_balance": new_balance,
+        "reason": "claimed",
+        "referrer_awarded": referrer_awarded,
+        "referrer_reason": referrer_reason,
+        "referrer_telegram_id": referrer_telegram_id,
+        "referrer_new_balance": referrer_new_balance,
+        "referrer_month_used": referrer_month_used,
+        "referrer_month_cap": REFERRAL_PROFILE_MONTHLY_CAP,
+    }
 
 
 async def change_user_gender(

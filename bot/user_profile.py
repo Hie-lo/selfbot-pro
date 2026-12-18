@@ -352,6 +352,9 @@ async def cb_user_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user is None:
         await query.answer("ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
         return
+    if bool(user.get("is_banned")):
+        await query.answer("⛔ حساب شما مسدود است.", show_alert=True)
+        return
 
     text, markup = await render_user_profile_for_user(tg_user, user)
     await _safe_edit(query, text, markup)
@@ -371,6 +374,9 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
     user = await db.get_user(tg_user.id) if tg_user else None
     if user is None:
         await query.answer("ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+        return
+    if bool(user.get("is_banned")):
+        await query.answer("⛔ حساب شما مسدود است.", show_alert=True)
         return
 
     db_user_id = int(user["id"])
@@ -543,17 +549,31 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
     # ── دعوت دوستان ──
     if action == "ref":
         u_fresh = await db.get_user_by_id(db_user_id) or user
-        ref_cnt = int(u_fresh.get("referral_count") or 0)
+        month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+        stats = await db.get_referral_stats(db_user_id, month_key)
         rules = await loyalty.get_loyalty_rules()
         ref_pts = int(rules.get("referral_points") or 0)
+        pub_id = str(u_fresh.get("public_id") or "").strip()
+        ref_token = pub_id if pub_id else str(db_user_id)
         bot_username = await _resolve_bot_username(context)
+
+        summary_card = (
+            "<blockquote>"
+            f"🎁 تکمیل پروفایل دوستت: <b>+{loyalty.REFERRAL_PROFILE_REFERRER_BONUS} سکه</b> برای تو و "
+            f"<b>+{loyalty.REFERRAL_PROFILE_INVITEE_BONUS} سکه</b> برای دوستت "
+            f"(سهمیه این ماه: <b>{stats['monthly_profile_used']}/{loyalty.REFERRAL_PROFILE_MONTHLY_CAP}</b>)\n"
+            f"💎 اولین خرید اشتراک دوستت: <b>+{ref_pts:,} سکه</b> (نامحدود)\n"
+            f"👥 دعوت‌شده: <b>{stats['total_invited']:,}</b> | "
+            f"✅ پروفایل کامل: <b>{stats['profile_completed_count']:,}</b> | "
+            f"💎 خریدار: <b>{stats['paid_converted_count']:,}</b>"
+            "</blockquote>"
+        )
 
         if not bot_username:
             text = (
-                "🤝 <b>دعوت از دوستان</b>\n"
+                "🤝 <b>دعوت دوستان و کسب سکه</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                f"🪙 پاداش هر دعوت موفق (اولین اشتراک خریداری‌شده): <b>{ref_pts:,} سکه</b>\n"
-                f"👥 دعوت‌های موفق شما تاکنون: <b>{ref_cnt:,}</b>\n\n"
+                f"{summary_card}\n\n"
                 "⚠️ در حال حاضر یوزرنیم ربات در دسترس نیست؛ لطفاً کمی بعد دوباره تلاش کنید."
             )
             kb = InlineKeyboardMarkup([
@@ -563,15 +583,17 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
             await _safe_edit(query, text, kb)
             return
 
-        invite_link = f"https://t.me/{bot_username}?start=ref_{db_user_id}"
-        share_msg = "با لینک زیر وارد ربات شو و پس از اتصال، ۷ روز تست رایگان بگیر!"
+        invite_link = f"https://t.me/{bot_username}?start=ref_{ref_token}"
+        share_msg = (
+            f"با لینک زیر وارد ربات شو، پروفایلت رو تکمیل کن و "
+            f"{loyalty.REFERRAL_PROFILE_INVITEE_BONUS} سکه هدیه دعوت (+۱۰۰ سکه تکمیل پروفایل) و ۷ روز تست رایگان بگیر!"
+        )
         share_url = f"https://t.me/share/url?url={quote(invite_link, safe='')}&text={quote(share_msg, safe='')}"
         text = (
             "🤝 <b>دعوت دوستان و کسب سکه</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"🔗 لینک اختصاصی دعوت شما (برای کپی لمس کنید):\n<code>{html.escape(invite_link)}</code>\n\n"
-            f"• با عضویت هر دوست جدید از طریق این لینک و خرید اولین اشتراک، <b>🪙 {ref_pts:,} سکه</b> قابل خرج دریافت می‌کنید.\n"
-            f"👥 تعداد دعوت‌های موفق شما: <b>{ref_cnt:,}</b>"
+            f"{summary_card}"
         )
         kb = InlineKeyboardMarkup([
             [styled_button("📤 اشتراک‌گذاری لینک دعوت", url=share_url, style="success")],

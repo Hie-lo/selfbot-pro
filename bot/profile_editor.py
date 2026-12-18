@@ -373,7 +373,7 @@ async def _safe_edit(query, text: str, reply_markup: InlineKeyboardMarkup | None
             raise
 
 
-async def _maybe_claim_bonus_banner(db_uid: int) -> tuple[str | None, dict]:
+async def _maybe_claim_bonus_banner(db_uid: int, *, bot=None) -> tuple[str | None, dict]:
     try:
         res = await loyalty.claim_profile_completion_bonus(db_uid)
     except Exception as exc:
@@ -381,10 +381,44 @@ async def _maybe_claim_bonus_banner(db_uid: int) -> tuple[str | None, dict]:
         res = {"awarded": 0}
     u_fresh = await db.get_user_by_id(db_uid)
     if res.get("awarded", 0) > 0:
-        banner = (
-            f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
-            f"<b>🪙 +{int(res['awarded'])} سکه</b> جایزه به حساب شما اضافه شد!"
-        )
+        inv_bonus = int(res.get("invitee_referral_bonus") or 0)
+        if inv_bonus > 0:
+            base_bonus = int(res.get("profile_bonus") or PROFILE_COMPLETION_BONUS)
+            banner = (
+                f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
+                f"<b>🪙 +{int(res['awarded'])} سکه</b> جایزه به حساب شما اضافه شد "
+                f"({base_bonus} تکمیل پروفایل + {inv_bonus} هدیه دعوت)!"
+            )
+        else:
+            banner = (
+                f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
+                f"<b>🪙 +{int(res['awarded'])} سکه</b> جایزه به حساب شما اضافه شد!"
+            )
+
+        if int(res.get("referrer_awarded") or 0) > 0 and res.get("referrer_telegram_id") and bot is not None:
+            raw_nick = str((u_fresh or {}).get("nickname") or "").strip()
+            safe_nick = html.escape(raw_nick) if raw_nick else "یک کاربر جدید"
+            used_m = int(res.get("referrer_month_used") or 0)
+            cap_m = int(res.get("referrer_month_cap") or loyalty.REFERRAL_PROFILE_MONTHLY_CAP)
+            bal_seg = (
+                f"\n🪙 موجودی فعلی سکه شما: <b>{int(res['referrer_new_balance']):,}</b>"
+                if res.get("referrer_new_balance") is not None
+                else ""
+            )
+            try:
+                await bot.send_message(
+                    chat_id=int(res["referrer_telegram_id"]),
+                    text=(
+                        "🤝 <b>پاداش تکمیل پروفایل دعوت!</b>\n\n"
+                        f"کاربر «<b>{safe_nick}</b>» که با لینک دعوت شما عضو شده بود، پروفایلش را کامل کرد و "
+                        f"<b>+{int(res['referrer_awarded']):,} سکه</b> دریافت کردید.\n"
+                        f"📊 سهمیه این ماه شما: <b>{used_m}/{cap_m}</b>{bal_seg}"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                logger.warning(f"Referrer profile bonus DM failed: {exc}")
+
         return banner, u_fresh or {}
     return None, u_fresh or {}
 
@@ -431,7 +465,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if context and getattr(context, "user_data", None) is not None:
             context.user_data.pop("profile_input", None)
         user = await ensure_seeded_nickname(from_user, user)
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await query.answer()
         await _safe_edit(query, txt, kb)
@@ -518,7 +552,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             "✅ جنسیت با اصلاح رایگان تغییر کرد!" if st == "changed_free"
             else f"✅ جنسیت تغییر کرد (-{GENDER_CHANGE_COST} سکه)"
         )
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await query.answer(toast, show_alert=(st == "changed_paid"))
         await _safe_edit(query, txt, kb)
@@ -555,7 +589,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.answer("❌ سن باید بین ۱۳ تا ۷۰ باشد.", show_alert=True)
             return
         await db.update_user_profile(uid, age=age_v)
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await query.answer(f"✅ سن روی {age_v} سال تنظیم شد.")
         await _safe_edit(query, txt, kb)
@@ -588,7 +622,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         prov_name = IRAN_PROVINCES[p_idx]
         await db.update_user_profile(uid, province=prov_name)
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await query.answer(f"✅ استان: {prov_name}")
         await _safe_edit(query, txt, kb)
@@ -621,7 +655,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.answer("❌ شناسه عکس دریافتی معتبر نبود.", show_alert=True)
             return
         await db.update_user_profile(uid, photo_file_id=fid)
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await query.answer("✅ عکس پروفایل تلگرام ذخیره شد!")
         await _safe_edit(query, txt, kb)
@@ -775,7 +809,7 @@ async def handle_profile_input(update: Update, context: ContextTypes.DEFAULT_TYP
         # پاک‌سازی هم‌زمان قبل از DB write برای مقابله با race آلبوم‌های چندعکسی
         user_data.pop("profile_input", None)
         await db.update_user_profile(uid, photo_file_id=fid)
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await msg.reply_text(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
         return True
@@ -805,7 +839,7 @@ async def handle_profile_input(update: Update, context: ContextTypes.DEFAULT_TYP
 
         user_data.pop("profile_input", None)
         await db.update_user_profile(uid, **{field: clean_val})
-        banner, u_fresh = await _maybe_claim_bonus_banner(uid)
+        banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await msg.reply_text(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
         return True

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -126,6 +127,9 @@ _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("bio", "VARCHAR(140)"),
     ("photo_file_id", "VARCHAR(256)"),
     ("profile_bonus_claimed", "BOOLEAN DEFAULT 0"),
+    ("referral_profile_rewarded", "BOOLEAN DEFAULT 0"),
+    ("referral_profile_month", "VARCHAR(7)"),
+    ("referral_profile_month_count", "INTEGER DEFAULT 0"),
 )
 
 _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -523,6 +527,31 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
+        # ۹) مهاجرت یک‌باره‌ی Phase 10.5 (دعوت دوطرفه تکمیل پروفایل و سقف ماهانه)
+        migrated_v10_5 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v10_5_referral_dual"
+            )
+        )
+        if migrated_v10_5 != "1":
+            await s.execute(
+                sa_text(
+                    "UPDATE users SET referral_profile_rewarded = 0 "
+                    "WHERE referral_profile_rewarded IS NULL"
+                )
+            )
+            await s.execute(
+                sa_text(
+                    "UPDATE users SET referral_profile_month_count = 0 "
+                    "WHERE referral_profile_month_count IS NULL"
+                )
+            )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v10_5_referral_dual", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
 
 async def close_db() -> None:
     """Dispose SQLAlchemy engine cleanly."""
@@ -597,6 +626,8 @@ def _user_to_dict(obj) -> dict | None:
     d["has_seen_onboarding"] = bool(d.get("has_seen_onboarding", False))
     d["trial_used"] = bool(d.get("trial_used", False))
     d["referral_rewarded"] = bool(d.get("referral_rewarded", False))
+    d["referral_profile_rewarded"] = bool(d.get("referral_profile_rewarded", False))
+    d["referral_profile_month_count"] = int(d.get("referral_profile_month_count") or 0)
     d["profile_bonus_claimed"] = bool(d.get("profile_bonus_claimed", False))
     d["gender_changes_used"] = int(d.get("gender_changes_used") or 0)
     return d
@@ -670,6 +701,62 @@ async def get_user_by_public_id(public_id: str) -> dict | None:
         return _user_to_dict(res.scalar_one_or_none())
 
 
+_REF_PUBLIC_TOKEN_RE = re.compile(r"^[Uu]\d{6}$")
+_REF_LEGACY_TOKEN_RE = re.compile(r"^[1-9]\d{0,9}$")
+
+
+async def resolve_referrer_id_from_arg(arg: str | None) -> int | None:
+    """تبدیل توکن لینک دعوت (`Uxxxxxx`/`uxxxxxx` یا شناسه عددی قدیمی) به `users.id`."""
+    raw = str(arg or "").strip()
+    if raw.startswith("ref_"):
+        raw = raw[4:]
+    if _REF_PUBLIC_TOKEN_RE.match(raw):
+        ref_user = await get_user_by_public_id(raw.upper())
+        return int(ref_user["id"]) if ref_user else None
+    if _REF_LEGACY_TOKEN_RE.match(raw):
+        return int(raw)
+    return None
+
+
+async def get_referral_stats(db_user_id: int, month_key: str) -> dict:
+    """آمار تجمیعی دعوت (کل، تکمیل‌پروفایل، خریدار و سهمیه ماهانه) با یک کوئری ایندکس‌شده."""
+    uid = int(db_user_id)
+    async with _session() as s:
+        row = (
+            await s.execute(
+                sa_text(
+                    "SELECT "
+                    "COALESCE(u.referral_count, 0), "
+                    "u.referral_profile_month, "
+                    "COALESCE(u.referral_profile_month_count, 0), "
+                    "COUNT(i.id), "
+                    "COALESCE(SUM(CASE WHEN COALESCE(i.referral_profile_rewarded, 0) = 1 THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(CASE WHEN COALESCE(i.referral_rewarded, 0) = 1 THEN 1 ELSE 0 END), 0) "
+                    "FROM users AS u "
+                    "LEFT JOIN users AS i ON i.referred_by_user_id = u.id "
+                    "WHERE u.id = :uid "
+                    "GROUP BY u.id"
+                ),
+                {"uid": uid},
+            )
+        ).first()
+    if row is None:
+        return {
+            "total_invited": 0,
+            "profile_completed_count": 0,
+            "paid_converted_count": 0,
+            "monthly_profile_used": 0,
+        }
+    paid_cnt = max(int(row[0] or 0), int(row[5] or 0))
+    monthly_used = int(row[2] or 0) if str(row[1] or "") == str(month_key) else 0
+    return {
+        "total_invited": int(row[3] or 0),
+        "profile_completed_count": int(row[4] or 0),
+        "paid_converted_count": paid_cnt,
+        "monthly_profile_used": monthly_used,
+    }
+
+
 async def get_user_gender(telegram_id: int) -> str | None:
     async with _session() as s:
         val = await s.scalar(
@@ -712,6 +799,8 @@ _USER_COLUMNS = {
     "ai_tokens", "activity_tokens_today", "activity_tokens_day",
     "highest_rewarded_tier_order", "has_seen_onboarding",
     "trial_used", "referred_by_user_id", "referral_rewarded",
+    "referral_profile_rewarded", "referral_profile_month",
+    "referral_profile_month_count", "profile_bonus_claimed",
 }
 
 _ENTITLEMENT_USER_FIELDS = {
@@ -977,6 +1066,8 @@ async def bind_user_referrer(invitee_user_id: int, referrer_user_id: int) -> boo
             User.has_seen_onboarding.is_(False),
             User.trial_used.is_(False),
             User.loyalty_points == 0,
+            sa_text("COALESCE(profile_bonus_claimed, 0) = 0"),
+            sa_text("COALESCE(referral_profile_rewarded, 0) = 0"),
             or_(User.plan.is_(None), User.plan == "", User.plan == "free"),
         ]
         if ADMIN_TELEGRAM_ID:
