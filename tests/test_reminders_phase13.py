@@ -662,3 +662,82 @@ def test_complex_compound_regex_bails_to_no_match_and_per_user_local_id():
         assert len(b_items) == 1 and b_items[0]["local_id"] == 2
 
     asyncio.run(run())
+
+
+def test_layer1_fail_closed_precision_matrix():
+    now_utc = datetime(2025, 3, 21, 6, 30, tzinfo=timezone.utc)  # 1404/01/01 10:00 Tehran
+
+    # 1) تمام موارد مبهم / مرکب / بازه‌ای / غیرپشتیبانی‌شده باید دقیقاً no_match بدهند
+    must_reject = (
+        "فردا قبل ناهار طرفای ساعت 13:44 دقیقه و 30 ثانیه کار دارم",
+        "سه ساعت بعد از دودقیقه ی مانده به بامداد بگم سلام",
+        "ساعت ۱۲:۳۲ دقیقه ظهر بگم یکی بود یکی نبود",
+        "پنجشنبه ساعت 10 کلاس دارم",
+        "15 بهمن ساعت 9 صبح امتحان دارم",
+        "هفته بعد ساعت 18 جلسه",
+        "هفته دیگه کلاس دارم",
+        "تا ساعت 5 تحویل پروژه",
+        "از ساعت 10 به بعد",
+        "فردا ساعت 10 یا 11 تماس",
+        "فردا ساعت 10 تا 12 جلسه",
+        "نیم ساعت قبل از کلاس",
+        "فردا بعد ناهار قرص بخورم",
+        "فردا حوالی عصر خرید",
+        "1 ساعت و 30 دقیقه دیگه چک کنم",
+        "دو روز دیگه ساعت ۱۸ ورزش",
+        "in 2h tomorrow check",
+        "امشب فیلم ببینم",
+        "اول مهر خرید کیف",
+    )
+    for txt in must_reject:
+        res = parse_reminder_regex(txt, now_utc=now_utc, horizon_days=180)
+        assert res.status == "no_match", f"Expected no_match for {txt!r}, got {res}"
+
+    # 2) تمام موارد استاندارد و ایمن باید بدون توکن و دقیق پارس شوند
+    r_gas = parse_reminder_regex("10 دقیقه دیگه زیر گاز رو خاموش کن", now_utc=now_utc, horizon_days=30)
+    assert r_gas.status == "ok" and r_gas.trigger_at_utc == now_utc + timedelta(minutes=10)
+    assert r_gas.task_text == "زیر گاز رو خاموش کن"
+
+    r_watch = parse_reminder_regex("10 دقیقه دیگه خرید ساعت", now_utc=now_utc, horizon_days=30)
+    assert r_watch.status == "ok" and r_watch.trigger_at_utc == now_utc + timedelta(minutes=10)
+    assert r_watch.task_text == "خرید ساعت"
+
+    r_1h30 = parse_reminder_regex("1 ساعت و نیم دیگه استراحت", now_utc=now_utc, horizon_days=30)
+    assert r_1h30.status == "ok" and r_1h30.trigger_at_utc == now_utc + timedelta(minutes=90)
+    assert r_1h30.task_text == "استراحت"
+
+    r_1w = parse_reminder_regex("1 هفته دیگه پیگیری پروژه", now_utc=now_utc, horizon_days=30)
+    assert r_1w.status == "ok" and r_1w.trigger_at_utc == now_utc + timedelta(days=7)
+
+    r_2w = parse_reminder_regex("2  هفته دیگه تست", now_utc=now_utc, horizon_days=30)
+    assert r_2w.status == "ok" and r_2w.trigger_at_utc == now_utc + timedelta(days=14)
+    assert r_2w.task_text == "تست"
+
+    r_cls = parse_reminder_regex("فردا ساعت 10 صبح کلاس دارم", now_utc=now_utc, horizon_days=30)
+    assert r_cls.status == "ok" and r_cls.trigger_at_utc.astimezone(TEHRAN_TZ).hour == 10
+    assert r_cls.task_text == "کلاس دارم"
+
+    r_mov = parse_reminder_regex("فردا ساعت 22:30 فیلم", now_utc=now_utc, horizon_days=30)
+    mov_t = r_mov.trigger_at_utc.astimezone(TEHRAN_TZ)
+    assert r_mov.status == "ok" and (mov_t.hour, mov_t.minute) == (22, 30) and r_mov.task_text == "فیلم"
+
+    r_pass = parse_reminder_regex("فردا ساعت 9 صبح قبل از سفر پاسپورت بردارم", now_utc=now_utc, horizon_days=30)
+    assert r_pass.status == "ok" and r_pass.trigger_at_utc.astimezone(TEHRAN_TZ).hour == 9
+    assert r_pass.task_text == "قبل از سفر پاسپورت بردارم"
+
+    r_j = parse_reminder_regex("1405/10/05 ساعت 14 جلسه", now_utc=now_utc, horizon_days=800)
+    j_t = r_j.trigger_at_utc.astimezone(TEHRAN_TZ)
+    assert r_j.status == "ok" and gregorian_to_jalali(j_t.year, j_t.month, j_t.day) == (1405, 10, 5) and j_t.hour == 14
+
+    for t_default, exp_task in (
+        ("فردا تولد علی", "تولد علی"),
+        ("فردا بررسی لینک https://example.com:8080/test", "بررسی لینک https://example.com:8080/test"),
+        ("فردا شبنم رو ببینم", "شبنم رو ببینم"),
+        ("فردا ماهی بخرم", "ماهی بخرم"),
+        ("فردا گرفتن مهر شرکت", "گرفتن مهر شرکت"),
+    ):
+        rd = parse_reminder_regex(t_default, now_utc=now_utc, horizon_days=30)
+        assert rd.status == "ok", f"Expected ok for {t_default!r}, got {rd}"
+        dt_t = rd.trigger_at_utc.astimezone(TEHRAN_TZ)
+        assert (dt_t.hour, dt_t.minute) == (9, 0)
+        assert rd.task_text == exp_task

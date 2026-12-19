@@ -23,7 +23,9 @@ MIN_LEAD_SECONDS = 60
 AI_PARSE_DAILY_CAP = 15
 _AI_DAILY_MAX_TRACKED = 1000
 
-_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩يك", "01234567890123456789یک")
+_FA_LB = r"(?<![\u0600-\u06FF\u200c])"
+_FA_RB = r"(?![\u0600-\u06FF\u200c])"
 
 JALALI_MONTH_NAMES: tuple[str, ...] = (
     "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
@@ -39,6 +41,12 @@ _AI_PARSE_DAILY: dict[tuple[int, str], int] = {}
 
 def normalize_digits(text: str | None) -> str:
     return (text or "").translate(_DIGIT_TRANS)
+
+
+def normalize_reminder_text(text: str | None) -> str:
+    """یکدست‌سازی ارقام فارسی/عربی، حروف `ي/ك` و فاصله‌های افقی پیش از ارزیابی رجکس."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    return normalize_digits(cleaned)
 
 
 # ═══════════════════════════════════════════════════
@@ -170,42 +178,129 @@ class ParseResult:
     error_message: str = ""
 
 
-_REL_HALF_HOUR_RE = re.compile(r"(?:^|\s)(نیم[\s\u200c]+ساعت(?:\s*(?:دیگه|دیگر|بعد))?)(?!\s+از(?=\s|$))(?=\s|$)")
-_REL_QUARTER_HOUR_RE = re.compile(r"(?:^|\s)(ربع[\s\u200c]+ساعت(?:\s*(?:دیگه|دیگر|بعد))?)(?!\s+از(?=\s|$))(?=\s|$)")
-_REL_ONE_AND_HALF_RE = re.compile(r"(?:^|\s)((\d+)\s*ساعت\s*و\s*نیم(?:\s*(?:دیگه|دیگر|بعد))?)(?!\s+از(?=\s|$))(?=\s|$)")
-_REL_ONE_HOUR_RE = re.compile(r"(?:^|\s)((?:یه|یک)\s+ساعت\s*(?:دیگه|دیگر|بعد))(?!\s+از(?=\s|$))(?=\s|$)")
+_REL_HALF_HOUR_RE = re.compile(
+    rf"(?:^|\s)(نیم[\s\u200c]+ساعت(?:\s*(?:دیگه|دیگر|بعد){_FA_RB})?)(?=\s|$)"
+)
+_REL_QUARTER_HOUR_RE = re.compile(
+    rf"(?:^|\s)(ربع[\s\u200c]+ساعت(?:\s*(?:دیگه|دیگر|بعد){_FA_RB})?)(?=\s|$)"
+)
+_REL_ONE_AND_HALF_RE = re.compile(
+    rf"(?:^|\s)((\d+)\s*ساعت\s*و\s*نیم(?:\s*(?:دیگه|دیگر|بعد){_FA_RB})?)(?=\s|$)"
+)
+_REL_ONE_HOUR_RE = re.compile(
+    rf"(?:^|\s)((?:یه|یک)\s+ساعت\s*(?:دیگه|دیگر|بعد){_FA_RB})(?=\s|$)"
+)
 _REL_FA_UNIT_RE = re.compile(
-    r"(?:^|\s)((\d+)\s*(دقیقه|ساعت|روز|هفته)\s*(?:دیگه|دیگر|بعد))(?!\s+از(?=\s|$))(?=\s|$)"
+    rf"(?:^|\s)((\d+)\s*(دقیقه|ساعت|روز|هفته)\s*(?:دیگه|دیگر|بعد){_FA_RB})(?=\s|$)"
 )
 _REL_EN_UNIT_RE = re.compile(
     r"(?i)(?:^|\s)(in\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks))\b"
 )
 
-_JALALI_DATE_RE = re.compile(r"(?:^|\s)((?:1[34]\d{2})[/\-])?(\d{1,2})[/\-](\d{1,2})(?=\s|$)")
-_DAY_KW_RE = re.compile(r"(?:^|\s)(امروز|فردا|پس[\s\u200c]?فردا)(?=\s|$)")
+_JALALI_DATE_RE = re.compile(r"(?:^|\s)(((?:1[34]\d{2})[/\-])?(\d{1,2})[/\-](\d{1,2}))(?=\s|$)")
+_DAY_KW_RE = re.compile(rf"(?:^|\s)(امروز|فردا|پس[\s\u200c]?فردا){_FA_RB}(?=\s|$)")
 
 _TIME_FULL_RE = re.compile(
-    r"(?:^|\s)("
-    r"(?:ساعت\s*)(\d{1,2})(?:[:.](\d{1,2}))?(?:\s*(صبح|ظهر|عصر|شب))?"
-    r"|(\d{1,2})[:.](\d{2})(?:\s*(صبح|ظهر|عصر|شب))?"
-    r"|(\d{1,2})\s*(صبح|ظهر|عصر|شب)"
-    r")(?!(?:\s*(?:و\s+\S+\s*)?دقیقه|\s*ثانیه|\s*و\s*(?:نیم|ربع))(?=\s|$))(?=\s|$)"
+    rf"(?:^|\s)("
+    rf"(?:ساعت\s*)(\d{{1,2}})(?:[:.](\d{{1,2}}))?(?:\s*(صبح|ظهر|عصر|شب){_FA_RB})?"
+    rf"|(\d{{1,2}})[:.](\d{{2}})(?:\s*(صبح|ظهر|عصر|شب){_FA_RB})?"
+    rf"|(\d{{1,2}})\s*(صبح|ظهر|عصر|شب){_FA_RB}"
+    rf")(?=\s|$)"
 )
 
-# عبارات مرکب/مبهم که لایه ۱ رجکس نباید بخش جزئی از آن‌ها را ببلعد
-_COMPOUND_AMBIGUOUS_RE = re.compile(
-    r"(?:^|[\s\u200c،,:;.!?؟])("
-    r"(?:بعد|پس|قبل|پیش)[\s\u200c]+از"
-    r"|(?:مانده|مونده)[\s\u200c]+به"
-    r"|بامداد"
-    r"|(?:کم[\s\u200c]*تر|بیش[\s\u200c]*تر)[\s\u200c]+از"
-    r"|(?:دو|سه|چهار|پنج|شش|شیش|هفت|هشت|نه|ده|یازده|دوازده|بیست|سی|چهل|پنجاه|چند)\s*(?:دقیقه|ساعت)(?:\s*(?:و\s*(?:نیم|ربع)|دیگه|دیگر|بعد|قبل|مانده|مونده|ی|ای|به))?"
-    r"|دقیقه[\s\u200c]*(?:ی|ای)?\s*(?:مانده|مونده|بعد|قبل|صبح|ظهر|عصر|شب|بامداد)"
-    r")(?=[\s\u200c،,:;.!?؟]|$)"
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+_WEEKDAY_RE = re.compile(
+    rf"{_FA_LB}(?:شنبه|یک[\s\u200c]*شنبه|دو[\s\u200c]*شنبه|سه[\s\u200c]*شنبه|چهار[\s\u200c]*شنبه|پنج[\s\u200c]*شنبه|جمعه){_FA_RB}"
 )
-_ORPHAN_TIME_PREFIX_RE = re.compile(
-    r"^(?:دقیقه|ساعت|ثانیه|روز|هفته|صبح|ظهر|عصر|شب|بامداد|از|به|مانده|مونده)(?:[\s\u200c،,:;.]|$)"
+_PERSIAN_ORDINALS = (
+    r"اول|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم|دهم|یازدهم|دوازدهم|سیزدهم|چهاردهم|"
+    r"پانزدهم|شانزدهم|هفدهم|هجدهم|نوزدهم|بیستم|بیست[\s\u200c]+و[\s\u200c]+"
+    r"(?:یکم|دوم|سوم|چهارم|پنجم|ششم|هفتم|هشتم|نهم)|سی[\s\u200c]*ام|آخر"
 )
+_NAMED_JALALI_DATE_RE = re.compile(
+    rf"(?:(?<!\d)(?:3[01]|[12]\d|[1-9])|{_FA_LB}(?:{_PERSIAN_ORDINALS}))\s+"
+    rf"(?:فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند){_FA_RB}"
+)
+_UNSUPPORTED_ANCHOR_RE = re.compile(
+    rf"(?:{_FA_LB}هفته\s+آینده{_FA_RB}"
+    rf"|(?<!\d )(?<!\d){_FA_LB}هفته\s+(?:بعد|دیگه|دیگر){_FA_RB}"
+    rf"|{_FA_LB}(?:ماه|سال)\s+(?:بعد|دیگه|دیگر|آینده){_FA_RB}"
+    rf"|{_FA_LB}(?:آخر\s+هفته|اول\s+ماه|سر\s+ماه|وسط\s+هفته|امشب){_FA_RB})"
+)
+_APPROX_MARKER_RE = re.compile(
+    rf"{_FA_LB}(?:طرفای|طرف[\s\u200c]*های|حوالی|حدود|نزدیکای|تقریبا|تقریباً|ثانیه|ربع|بامداد|نیمه[\s\u200c]*شب|سحر|بعد[\s\u200c]*از[\s\u200c]*ظهر){_FA_RB}"
+)
+_TIME_ANCHOR_CONN_RE = re.compile(
+    rf"(?:{_FA_LB}(?:دقیقه|ساعت|روز|هفته|ماه|نیم)\s+(?:قبل|بعد|پیش|پس)\s+(?:از|به){_FA_RB}"
+    rf"|{_FA_LB}(?:قبل|بعد|پیش|پس|مانده|مونده)\s+(?:از\s+|به\s+)?(?:(?:ناهار|شام|صبحانه|ظهر|صبح|عصر|شب|بامداد|خواب|ساعت){_FA_RB}|\d))"
+)
+_CLOCK_RANGE_RE = re.compile(
+    rf"(?:(?<![\d/:])(?:ساعت\s*)?\d{{1,2}}(?:[:.]\d{{2}})?\s+(?:تا|یا)\s+\d{{1,2}}(?![\d/:])|{_FA_LB}بین\s+ساعت{_FA_RB})"
+)
+
+_LEFT_MODIFIER_RE = re.compile(
+    rf"{_FA_LB}(?:تا|از|بین|مانده\s+به|مونده\s+به|قبل(?:\s+از)?|بعد(?:\s+از)?|پیش(?:\s+از)?|طرفای|طرف[\s\u200c]*های|حوالی|حدود|نزدیکای)\s*$"
+)
+_RIGHT_MODIFIER_RE = re.compile(
+    rf"^\s*(?:(?:دقیقه|ثانیه){_FA_RB}|و\s+\d+|و\s+نیم{_FA_RB}|تا\s+\d+|یا\s+\d+|به\s+(?:بعد|قبل){_FA_RB})"
+)
+
+_RESIDUAL_CLOCK_OR_DATE_RE = re.compile(
+    r"(?:\b\d{1,2}\s*:\s*\d{2}\b|(?<!\d)\d{1,4}\s*[/-]\s*\d{1,2}(?!\d)|\b(?:am|pm|tomorrow|today)\b)",
+    re.IGNORECASE,
+)
+_SPELLED_NUMS = r"یک|یه|دو|سه|چهار|پنج|شش|شیش|هفت|هشت|نه|ده|یازده|دوازده|سیزده|چهارده|پانزده|پونزده|شانزده|شونزده|هفده|هجده|نوزده|بیست|نیم"
+_RESIDUAL_SAAT_RE = re.compile(
+    rf"(?:{_FA_LB}ساعت\s*(?:\d{{1,2}}|(?:{_SPELLED_NUMS}){_FA_RB})"
+    rf"|(?:\d{{1,2}}|{_FA_LB}(?:{_SPELLED_NUMS}))\s*ساعت{_FA_RB}"
+    rf"|{_FA_LB}(?:طرفای|حوالی|حدود|سر|تا|از)\s+ساعت{_FA_RB})"
+)
+_RESIDUAL_UNIT_NUM_RE = re.compile(
+    rf"(?:\d+|{_FA_LB}(?:{_SPELLED_NUMS}))\s*(?:دقیقه|ثانیه|ساعت|روز|هفته|ماه){_FA_RB}"
+)
+_RESIDUAL_DAY_RE = re.compile(rf"{_FA_LB}(?:امروز|فردا|پس[\s\u200c]?فردا|امشب){_FA_RB}")
+_ORPHAN_LEADING_UNIT_RE = re.compile(
+    rf"^(?:دقیقه|ثانیه|ساعت|ظهر|عصر|صبح|شب|مانده|مونده){_FA_RB}"
+)
+_DEFAULT_TIME_LEFTOVER_RE = re.compile(
+    rf"{_FA_LB}(?:صبح|ظهر|عصر|شب|بامداد|ناهار|شام|صبحانه|دقیقه|ثانیه|ساعت){_FA_RB}"
+)
+
+
+def _has_unsupported_temporal_cue(norm_text: str) -> bool:
+    chk = _URL_RE.sub(" ", norm_text)
+    return bool(
+        _WEEKDAY_RE.search(chk)
+        or _NAMED_JALALI_DATE_RE.search(chk)
+        or _UNSUPPORTED_ANCHOR_RE.search(chk)
+        or _APPROX_MARKER_RE.search(chk)
+        or _TIME_ANCHOR_CONN_RE.search(chk)
+        or _CLOCK_RANGE_RE.search(chk)
+    )
+
+
+def _has_invalid_span_context(padded: str, start: int, end: int) -> bool:
+    left = padded[:start]
+    right = padded[end:]
+    return bool(_LEFT_MODIFIER_RE.search(left) or _RIGHT_MODIFIER_RE.search(right))
+
+
+def _has_residual_time_cue(remaining_task: str, used_default_time: bool) -> bool:
+    chk = _URL_RE.sub(" ", remaining_task).strip()
+    if not chk:
+        return False
+    if (
+        _RESIDUAL_CLOCK_OR_DATE_RE.search(chk)
+        or _RESIDUAL_SAAT_RE.search(chk)
+        or _RESIDUAL_UNIT_NUM_RE.search(chk)
+        or _RESIDUAL_DAY_RE.search(chk)
+        or _ORPHAN_LEADING_UNIT_RE.search(chk)
+    ):
+        return True
+    if used_default_time and _DEFAULT_TIME_LEFTOVER_RE.search(chk):
+        return True
+    return False
 
 
 def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
@@ -290,16 +385,16 @@ def parse_reminder_regex(
     now_utc: datetime | None = None,
     horizon_days: int = 180,
 ) -> ParseResult:
-    """لایه ۱ صفر-توکن: تشخیص زمان‌های نسبی و صریح بدون فراخوانی AI."""
-    norm = normalize_digits(" ".join((raw_text or "").strip().split()))
+    """لایه ۱ صفر-توکن با رویکرد Fail-Closed: هر ابهام یا عبارت مرکب بدون حدس رد (`no_match`) می‌شود."""
+    norm = normalize_reminder_text(raw_text)
     if not norm:
+        return ParseResult(status="no_match")
+
+    if _has_unsupported_temporal_cue(norm):
         return ParseResult(status="no_match")
 
     now_teh = tehran_now(now_utc)
     padded = f" {norm} "
-
-    if _COMPOUND_AMBIGUOUS_RE.search(padded):
-        return ParseResult(status="no_match")
 
     # 1) الگوهای نسبی مرکب و ساده
     rel_checks = (
@@ -311,6 +406,8 @@ def parse_reminder_regex(
     for rx, delta_fn in rel_checks:
         m = rx.search(padded)
         if m:
+            if _has_invalid_span_context(padded, *m.span(1)):
+                return ParseResult(status="no_match")
             delta = delta_fn(m)
             if delta.total_seconds() < MIN_LEAD_SECONDS:
                 return ParseResult(
@@ -319,23 +416,27 @@ def parse_reminder_regex(
                     error_message="❌ زمان یادآور باید حداقل ۱ دقیقه در آینده باشد.",
                 )
             task = _strip_spans(padded, [m.span(1)])
-            if _ORPHAN_TIME_PREFIX_RE.match(task):
+            if _has_residual_time_cue(task, used_default_time=False):
                 return ParseResult(status="no_match")
             return _finalize_target(now_teh + delta, now_teh, task, horizon_days=horizon_days)
 
     m_fa = _REL_FA_UNIT_RE.search(padded)
     if m_fa:
+        if _has_invalid_span_context(padded, *m_fa.span(1)):
+            return ParseResult(status="no_match")
         num = int(m_fa.group(2))
         unit = m_fa.group(3)
         mult = {"دقیقه": 60, "ساعت": 3600, "روز": 86400, "هفته": 7 * 86400}[unit]
         delta = timedelta(seconds=num * mult)
         task = _strip_spans(padded, [m_fa.span(1)])
-        if _ORPHAN_TIME_PREFIX_RE.match(task):
+        if _has_residual_time_cue(task, used_default_time=False):
             return ParseResult(status="no_match")
         return _finalize_target(now_teh + delta, now_teh, task, horizon_days=horizon_days)
 
     m_en = _REL_EN_UNIT_RE.search(padded)
     if m_en:
+        if _has_invalid_span_context(padded, *m_en.span(1)):
+            return ParseResult(status="no_match")
         num = int(m_en.group(2))
         u = m_en.group(3).lower()
         if u.startswith("m"):
@@ -347,7 +448,7 @@ def parse_reminder_regex(
         else:
             delta = timedelta(weeks=num)
         task = _strip_spans(padded, [m_en.span(1)])
-        if _ORPHAN_TIME_PREFIX_RE.match(task):
+        if _has_residual_time_cue(task, used_default_time=False):
             return ParseResult(status="no_match")
         return _finalize_target(now_teh + delta, now_teh, task, horizon_days=horizon_days)
 
@@ -358,11 +459,13 @@ def parse_reminder_regex(
 
     m_j = _JALALI_DATE_RE.search(padded)
     if m_j:
+        if _has_invalid_span_context(padded, *m_j.span(1)):
+            return ParseResult(status="no_match")
         cur_jy, cur_jm, cur_jd = gregorian_to_jalali(now_teh.year, now_teh.month, now_teh.day)
-        y_part = m_j.group(1)
+        y_part = m_j.group(2)
         jy = int(y_part[:-1]) if y_part else cur_jy
-        jm = int(m_j.group(2))
-        jd = int(m_j.group(3))
+        jm = int(m_j.group(3))
+        jd = int(m_j.group(4))
         if not is_valid_jalali_date(jy, jm, jd):
             return ParseResult(
                 status="error",
@@ -374,11 +477,12 @@ def parse_reminder_regex(
         gy, gm, gd = jalali_to_gregorian(jy, jm, jd)
         target_date = date(gy, gm, gd)
         explicit_day = True
-        j_start, j_end = m_j.span(0)
-        spans.append((j_start, j_end))
+        spans.append(m_j.span(1))
 
     m_day = _DAY_KW_RE.search(padded)
     if m_day and target_date is None:
+        if _has_invalid_span_context(padded, *m_day.span(1)):
+            return ParseResult(status="no_match")
         kw = re.sub(r"[\s\u200c]+", "", m_day.group(1))
         offset_d = {"امروز": 0, "فردا": 1, "پسفردا": 2}.get(kw, 0)
         target_date = (now_teh + timedelta(days=offset_d)).date()
@@ -395,6 +499,8 @@ def parse_reminder_regex(
     minute = 0
     day_shift = 0
     if m_time:
+        if _has_invalid_span_context(padded, *m_time.span(1)):
+            return ParseResult(status="no_match")
         if m_time.group(2) is not None:
             raw_h = int(m_time.group(2))
             raw_m = int(m_time.group(3) or 0)
@@ -428,6 +534,7 @@ def parse_reminder_regex(
     if target_date is None and hour is None:
         return ParseResult(status="no_match")
 
+    used_default_time = False
     if target_date is None:
         # ساعت بدون روز صریح -> امروز اگر >= 1 دقیقه در آینده، وگرنه فردا
         trig_teh = datetime(
@@ -438,6 +545,7 @@ def parse_reminder_regex(
     else:
         if hour is None:
             hour, minute = 9, 0
+            used_default_time = True
         trig_teh = datetime(
             target_date.year, target_date.month, target_date.day, hour, minute, 0, tzinfo=TEHRAN_TZ
         ) + timedelta(days=day_shift)
@@ -446,7 +554,7 @@ def parse_reminder_regex(
         trig_teh += timedelta(days=1)
 
     task = _strip_spans(padded, spans)
-    if _ORPHAN_TIME_PREFIX_RE.match(task):
+    if _has_residual_time_cue(task, used_default_time=used_default_time):
         return ParseResult(status="no_match")
     return _finalize_target(trig_teh, now_teh, task, horizon_days=horizon_days)
 
