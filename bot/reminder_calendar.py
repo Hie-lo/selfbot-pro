@@ -508,10 +508,11 @@ async def cb_reminder_calendar(update: Update, context: ContextTypes.DEFAULT_TYP
         # ارسال تایید کامل به پی‌وی ربات اصلی با دکمه لغو
         bot_obj = getattr(context, "bot", None)
         if bot_obj is not None:
+            disp_id = created.get("local_id") or created["id"]
             escaped_task = html.escape(str(created["task_text"]))
             pre_line = "\n⏳ پیش‌هشدار: ۳۰ دقیقه قبل از موعد" if created.get("pre_alert_at_utc") else ""
             pv_text = (
-                f"✅ <b>یادآور #{created['id']} ثبت شد</b>\n"
+                f"✅ <b>یادآور #{disp_id} ثبت شد</b>\n"
                 f"🗓 موعد: <b>{when_str}</b> (تهران){pre_line}\n"
                 f"<blockquote>{escaped_task}</blockquote>"
             )

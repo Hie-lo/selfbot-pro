@@ -637,3 +637,69 @@ def test_plugin_e2e_reset_history_reply_pre_split_and_forbidden_media():
             ai_context.clear_all()
 
     asyncio.run(run())
+
+
+def test_wikimedia_view_intent_ua_headers_dangling_prompt_and_warning_logs(caplog):
+    # 1) پرسش دیدن عکس واقعی نباید به عنوان تولید تصویر رد شود
+    assert ai_media.has_media_generation_intent("عکسی چیزی هم ازش هست که ببینم ؟") is False
+    assert "NEVER write dangling" in ai_media.CONVERSATIONAL_SYSTEM_PROMPT
+    assert "SelfbotPro/1.0 (" in ai_media.WIKI_USER_AGENT and "@" in ai_media.WIKI_USER_AGENT
+
+    # 2) هدر User-Agent استاندارد و لاگ warning روی خطاهای ویکی‌مدیا
+    seen_headers: list[dict] = []
+
+    class _Resp:
+        def __init__(self, status_code: int, *, json_data=None, headers=None, chunks=None):
+            self.status_code = status_code
+            self._json = json_data
+            self.headers = headers or {}
+            self._chunks = chunks or []
+
+        def json(self):
+            return self._json
+
+        async def aiter_bytes(self, chunk_size=32768):
+            del chunk_size
+            for ch in self._chunks:
+                yield ch
+
+    class _StreamCtx:
+        def __init__(self, resp):
+            self._r = resp
+
+        async def __aenter__(self):
+            return self._r
+
+        async def __aexit__(self, *_a):
+            return False
+
+    class _ClientFail403:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, url, **kw):
+            seen_headers.append(dict(kw.get("headers") or {}))
+            return _Resp(403)
+
+        def stream(self, method, url, **kw):
+            return _StreamCtx(_Resp(403))
+
+    class _HXFail:
+        AsyncClient = _ClientFail403
+
+    orig_http = ai_media._http
+    ai_media._http = lambda: _HXFail
+    try:
+        with caplog.at_level("WARNING", logger="core.ai_media"):
+            res = asyncio.run(ai_media.fetch_wikipedia_preview("Persepolis"))
+        assert res is None
+        assert seen_headers and seen_headers[0].get("User-Agent") == ai_media.WIKI_USER_AGENT
+        assert any("403" in rec.message for rec in caplog.records)
+    finally:
+        ai_media._http = orig_http

@@ -251,6 +251,19 @@ async def init_db() -> None:
             sa_text("CREATE INDEX IF NOT EXISTS idx_users_ref ON users(referred_by_user_id)")
         )
 
+        r_info = await conn.execute(sa_text("PRAGMA table_info(reminders)"))
+        existing_r_cols = {row[1] for row in r_info.fetchall()}
+        if "local_id" not in existing_r_cols:
+            await conn.execute(
+                sa_text("ALTER TABLE reminders ADD COLUMN local_id INTEGER")
+            )
+        await conn.execute(
+            sa_text(
+                "CREATE INDEX IF NOT EXISTS idx_reminders_user_local_id "
+                "ON reminders(user_id, local_id)"
+            )
+        )
+
     if ADMIN_TELEGRAM_ID:
         try:
             async with _engine.begin() as conn:
@@ -583,6 +596,37 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .values(key="migration_v13_reminders", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
+
+        # ۱۰.۵) backfill شناسه اختصاصی هر کاربر (`reminders.local_id`) برای ردیف‌های NULL قدیمی
+        null_rems = (
+            await s.execute(
+                select(Reminder.id, Reminder.user_id)
+                .where(Reminder.local_id.is_(None))
+                .order_by(Reminder.user_id.asc(), Reminder.id.asc())
+            )
+        ).all()
+        if null_rems:
+            affected_uids = sorted({int(uid) for _rid, uid in null_rems})
+            max_rows = (
+                await s.execute(
+                    select(
+                        Reminder.user_id,
+                        func.coalesce(func.max(Reminder.local_id), 0),
+                    )
+                    .where(Reminder.user_id.in_(affected_uids))
+                    .group_by(Reminder.user_id)
+                )
+            ).all()
+            next_map: dict[int, int] = {int(uid): int(mx or 0) for uid, mx in max_rows}
+            for rid, uid in null_rems:
+                u_key = int(uid)
+                val = next_map.get(u_key, 0) + 1
+                next_map[u_key] = val
+                await s.execute(
+                    update(Reminder)
+                    .where(Reminder.id == int(rid), Reminder.local_id.is_(None))
+                    .values(local_id=val)
+                )
 
         # ۱۱) مهاجرت یک‌باره‌ی Phase 14A (صف ارسال خودکار ادمین و تنظیمات زمان‌بندی)
         migrated_v14 = await s.scalar(
@@ -3511,8 +3555,23 @@ async def create_reminder_atomic(
         if active_cnt >= limit:
             raise ValueError(f"QUOTA_EXCEEDED:{active_cnt}:{limit}")
 
+        next_local = (
+            int(
+                (
+                    await s.scalar(
+                        select(func.coalesce(func.max(Reminder.local_id), 0)).where(
+                            Reminder.user_id == uid
+                        )
+                    )
+                )
+                or 0
+            )
+            + 1
+        )
+
         rem = Reminder(
             user_id=uid,
+            local_id=next_local,
             telegram_id=tg_id,
             task_text=clean_task,
             trigger_at_utc=trig,
@@ -3528,7 +3587,7 @@ async def create_reminder_atomic(
 
 
 async def cancel_reminder(reminder_id: int, user_id: int) -> bool:
-    """لغو اتمیک یادآور فعال متعلق به کاربر (در وضعیت pending یا sending)."""
+    """لغو اتمیک یادآور فعال متعلق به کاربر (بر اساس PK داخلی)."""
     rid = int(reminder_id)
     uid = int(user_id)
     async with _session() as s:
@@ -3536,6 +3595,23 @@ async def cancel_reminder(reminder_id: int, user_id: int) -> bool:
             update(Reminder)
             .where(
                 Reminder.id == rid,
+                Reminder.user_id == uid,
+                Reminder.status.in_(("pending", "sending")),
+            )
+            .values(status="cancelled")
+        )
+        return (res.rowcount or 0) == 1
+
+
+async def cancel_reminder_by_local_id(local_id: int, user_id: int) -> bool:
+    """لغو اتمیک یادآور فعال بر اساس شماره‌ی اختصاصی کاربر (`local_id`)."""
+    lid = int(local_id)
+    uid = int(user_id)
+    async with _session() as s:
+        res = await s.execute(
+            update(Reminder)
+            .where(
+                Reminder.local_id == lid,
                 Reminder.user_id == uid,
                 Reminder.status.in_(("pending", "sending")),
             )

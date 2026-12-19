@@ -469,7 +469,9 @@ class AIPromptPlugin(BasePlugin):
 
                     if image_query:
                         preview = await ai_media.fetch_wikipedia_preview(image_query)
-                        if preview is not None:
+                        if preview is None:
+                            self.logger.warning(f"ai_prompt preview unavailable query={image_query!r}")
+                        else:
                             img_bytes, filename, caption_title = preview
                             bio = BytesIO(img_bytes)
                             bio.name = filename

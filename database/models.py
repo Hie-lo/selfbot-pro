@@ -675,12 +675,14 @@ class Reminder(Base):
     __table_args__ = (
         Index("idx_reminders_status_next_fire", "status", "next_fire_at_utc"),
         Index("idx_reminders_user_status", "user_id", "status"),
+        Index("idx_reminders_user_local_id", "user_id", "local_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
+    local_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     telegram_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     task_text: Mapped[str] = mapped_column(String(350), nullable=False)
     trigger_at_utc: Mapped[datetime] = mapped_column(TZDateTime, nullable=False)

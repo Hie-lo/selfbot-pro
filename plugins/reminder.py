@@ -226,11 +226,12 @@ class ReminderPlugin(BasePlugin):
                     await _safe_edit(event, "❌ خطا در ثبت یادآور.")
                 return
 
+            disp_id = created.get("local_id") or created["id"]
             when_str = format_jalali_datetime(created["trigger_at_utc"])
             pre_line = "\n⏳ پیش‌هشدار: <b>۳۰ دقیقه قبل از موعد</b>" if created.get("pre_alert_at_utc") else ""
             await _safe_edit(
                 event,
-                f"✅ <b>یادآور #{created['id']} ثبت شد</b>\n"
+                f"✅ <b>یادآور #{disp_id} ثبت شد</b>\n"
                 f"🗓 موعد: <b>{when_str}</b> (تهران){pre_line}\n"
                 f"📝 موضوع: {html.escape(str(created['task_text']))}",
             )
@@ -262,24 +263,25 @@ class ReminderPlugin(BasePlugin):
 
         lines = [f"⏰ <b>یادآورهای فعال ({len(items)}/{limit})</b>\n"]
         for r in items:
+            disp_id = r.get("local_id") or r["id"]
             when_str = format_jalali_datetime(r["trigger_at_utc"])
             pre_tag = " ⏳" if (r.get("pre_alert_at_utc") and not r.get("pre_alert_sent")) else ""
             task_snip = html.escape(str(r["task_text"])[:80])
-            lines.append(f"• <b>#{r['id']}</b> — {when_str}{pre_tag}\n  {task_snip}")
+            lines.append(f"• <b>#{disp_id}</b> — {when_str}{pre_tag}\n  {task_snip}")
         lines.append("\nبرای لغو: <code>.حذف یادآور ‹شناسه›</code>")
         await _safe_edit(event, "\n".join(lines))
 
     async def _on_delete_reminder(self, event) -> None:
         raw_id = (event.pattern_match.group(1) or "").strip()
         if not raw_id.isdigit():
-            await _safe_edit(event, "❌ شناسه یادآور را وارد کن؛ مثال: <code>.حذف یادآور 12</code>")
+            await _safe_edit(event, "❌ شناسه یادآور را وارد کن؛ مثال: <code>.حذف یادآور 1</code>")
             return
-        rid = int(raw_id)
-        ok = await db.cancel_reminder(rid, self.user_id)
+        lid = int(raw_id)
+        ok = await db.cancel_reminder_by_local_id(lid, self.user_id)
         if ok:
-            await _safe_edit(event, f"🗑 یادآور <b>#{rid}</b> لغو و حذف شد.")
+            await _safe_edit(event, f"🗑 یادآور <b>#{lid}</b> لغو و حذف شد.")
         else:
             await _safe_edit(
                 event,
-                f"⚠️ یادآور فعالی با شناسه <b>#{rid}</b> پیدا نشد.",
+                f"⚠️ یادآور فعالی با شناسه <b>#{lid}</b> پیدا نشد.",
             )

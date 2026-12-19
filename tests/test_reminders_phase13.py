@@ -577,3 +577,88 @@ def test_scheduler_batch_recovery_saved_messages_fallback_and_purge():
             reminder_scheduler.SEND_PACING_SECONDS = orig_pacing
 
     asyncio.run(run())
+
+
+def test_complex_compound_regex_bails_to_no_match_and_per_user_local_id():
+    # ۱) عبارات مرکب/مبهم باید no_match شوند تا به تقویم جلالی یا AI اشتراکی بروند
+    now_utc = datetime(2025, 3, 21, 6, 30, tzinfo=timezone.utc)
+    ambiguous_inputs = (
+        "سه ساعت بعد از دودقیقه ی مانده به بامداد بگم سلام",
+        "فردا سه ساعت بعد از دودقیقه ی مانده به بامداد بگم سلام",
+        "ساعت ۱۲:۳۲ دقیقه ظهر بگم یکی بود یکی نبود",
+        "۱۲:۳۲ دقیقه ظهر بگم یکی بود یکی نبود",
+        "۱۰ دقیقه مانده به ظهر جلسه",
+        "نیم ساعت قبل از کلاس",
+        "ساعت ۹ دقیقه ظهر تماس",
+    )
+    for txt in ambiguous_inputs:
+        r = parse_reminder_regex(txt, now_utc=now_utc, horizon_days=30)
+        assert r.status == "no_match", f"Expected no_match for {txt!r}, got {r}"
+
+    # ۲) numbering اختصاصی هر کاربر (`local_id`)، حذف با شماره محلی و ایزوله‌بودن بین کاربران
+    async def run():
+        await _reset_db()
+        ua = await db.create_user(5001, "UserA", "ua")
+        ub = await db.create_user(5002, "UserB", "ub")
+        base = datetime.now(timezone.utc) + timedelta(hours=2)
+
+        ra1 = await db.create_reminder_atomic(ua["id"], ua["telegram_id"], "A1", base, is_subscriber=False)
+        ra2 = await db.create_reminder_atomic(ua["id"], ua["telegram_id"], "A2", base + timedelta(hours=1), is_subscriber=False)
+        rb1 = await db.create_reminder_atomic(ub["id"], ub["telegram_id"], "B1", base, is_subscriber=False)
+        assert ra1["local_id"] == 1 and ra2["local_id"] == 2
+        assert rb1["id"] == 3 and rb1["local_id"] == 1  # کاربر جدید از #1 شروع می‌کند نه #3!
+
+        # .یادآورها و .حذف یادآور 1 برای UserB فقط یادآور UserB را نشان و حذف می‌کند
+        edits_b: list[str] = []
+
+        class _ClientStub:
+            pass
+
+        pl_b = ReminderPlugin(_ClientStub(), ub["id"])
+
+        def _ev(arg=None):
+            class _E:
+                chat_id = ub["telegram_id"]
+                reply_to_msg_id = None
+                pattern_match = SimpleNamespace(group=lambda _i: arg)
+
+                async def edit(self, text, **_kw):
+                    edits_b.append(text)
+
+                async def respond(self, text, **_kw):
+                    edits_b.append(text)
+
+                async def delete(self):
+                    pass
+
+            return _E()
+
+        await pl_b._on_list_reminders(_ev(None))
+        assert "#1</b>" in edits_b[-1] and "B1" in edits_b[-1] and "#3" not in edits_b[-1]
+
+        await pl_b._on_delete_reminder(_ev("1"))
+        assert "#1</b> لغو و حذف شد" in edits_b[-1]
+        assert await db.count_active_reminders(ub["id"]) == 0
+        assert await db.count_active_reminders(ua["id"]) == 2  # یادآور #1 کاربر A دست‌نخورده!
+
+        # Backfill ردیف‌های قدیمی با local_id=NULL به صورت idempotent
+        async with db._session() as s:
+            s.add(
+                Reminder(
+                    user_id=ub["id"],
+                    local_id=None,
+                    telegram_id=ub["telegram_id"],
+                    task_text="legacy_null",
+                    trigger_at_utc=base + timedelta(hours=3),
+                    pre_alert_at_utc=None,
+                    pre_alert_sent=False,
+                    next_fire_at_utc=base + timedelta(hours=3),
+                    status="pending",
+                    created_at_utc=datetime.now(timezone.utc),
+                )
+            )
+        await db.init_db()
+        b_items = await db.list_active_reminders(ub["id"])
+        assert len(b_items) == 1 and b_items[0]["local_id"] == 2
+
+    asyncio.run(run())

@@ -24,17 +24,19 @@ CONVERSATIONAL_SYSTEM_PROMPT = (
     "if asked to generate or edit media, politely decline in Persian and NEVER output any [IMG: ...] tag. "
     "Topic priority: when the user message includes [متن پیام ریپلای‌شده] / <replied_message> on a new topic, "
     "give absolute priority to that replied message and ignore unrelated earlier turns. "
-    "ONLY when answering a factual question about a concrete physical/visual subject "
-    "(landmark, historical site, animal, plant, artwork, planet, flag, physical object) where a reference photo helps, "
-    "append AT MOST ONE tag on the last line: [IMG: Short Wikipedia Title] "
+    "CRITICAL OUTPUT RULE: Write a complete, standalone text answer. NEVER write dangling teaser phrases like "
+    "«اینجا می‌تونی ببینیش:», «در تصویر زیر», «عکس زیر», or promise that an image follows, because image attachment is best-effort and may be omitted. "
+    "ONLY when answering a factual question or explicit request to see a real photo of a concrete physical/visual subject "
+    "(landmark, historical site, animal, plant, artwork, planet, flag, physical object — resolving pronouns like 'ازش/اون' from conversation history), "
+    "append AT MOST ONE tag on the very last line: [IMG: Short Wikipedia Title] "
     "(English Wikipedia title preferred; Persian allowed for Iranian subjects). "
     "NEVER output [IMG: ...] for casual chat, coding, math, advice, personal talk, abstract concepts, and NEVER invent URLs."
 )
 
 EMPTY_IMAGE_FALLBACK = "🖼 تصویر مرتبط:"
-WIKI_USER_AGENT = "SelfbotPro-WikiPreview/1.0 (+https://telegram.org)"
+WIKI_USER_AGENT = "SelfbotPro/1.0 (https://t.me; contact@selfbot.local)"
 
-TOTAL_FETCH_TIMEOUT = 3.5
+TOTAL_FETCH_TIMEOUT = 5.0
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_REDIRECT_HOPS = 2
 
@@ -190,12 +192,14 @@ async def _safe_get_json(
 ) -> tuple[int, object | None]:
     current = _validate_allowed_url(url, allowed_hosts)
     if not current:
+        logger.warning(f"wiki preview blocked disallowed JSON url={url!r}")
         return 0, None
 
     headers = {"User-Agent": WIKI_USER_AGENT, "Accept": "application/json"}
     for hop in range(MAX_REDIRECT_HOPS + 1):
         rem = deadline - time.monotonic()
         if rem <= 0.15:
+            logger.warning(f"wiki preview JSON deadline exceeded url={current}")
             return 0, None
         try:
             resp = await client.get(
@@ -204,27 +208,34 @@ async def _safe_get_json(
                 follow_redirects=False,
                 timeout=min(rem, TOTAL_FETCH_TIMEOUT),
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"wiki preview JSON request error url={current}: {type(exc).__name__}: {exc}")
             return 0, None
 
         status = int(getattr(resp, "status_code", 0) or 0)
         if status in (301, 302, 303, 307, 308):
             if hop >= MAX_REDIRECT_HOPS:
+                logger.warning(f"wiki preview JSON too many redirects status={status} url={current}")
                 return status, None
             loc = resp.headers.get("location") or resp.headers.get("Location")
             if not loc:
+                logger.warning(f"wiki preview JSON redirect missing location url={current}")
                 return status, None
             next_url = _validate_allowed_url(urljoin(current, loc), allowed_hosts)
             if not next_url:
+                logger.warning(f"wiki preview JSON blocked redirect location={loc!r}")
                 return 0, None
             current = next_url
             continue
 
         if status != 200:
+            if status != 404:
+                logger.warning(f"wiki preview JSON non-200 status={status} url={current}")
             return status, None
         try:
             return 200, resp.json()
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"wiki preview JSON decode failed url={current}: {type(exc).__name__}: {exc}")
             return 200, None
 
     return 0, None
@@ -239,12 +250,14 @@ async def _safe_stream_image(
 ) -> tuple[bytes, str] | None:
     current = _validate_allowed_url(url, allowed_hosts)
     if not current:
+        logger.warning(f"wiki preview blocked disallowed image url={url!r}")
         return None
 
-    headers = {"User-Agent": WIKI_USER_AGENT}
+    headers = {"User-Agent": WIKI_USER_AGENT, "Accept": "image/jpeg,image/png,image/*;q=0.8"}
     for hop in range(MAX_REDIRECT_HOPS + 1):
         rem = deadline - time.monotonic()
         if rem <= 0.15:
+            logger.warning(f"wiki preview image deadline exceeded url={current}")
             return None
 
         try:
@@ -258,22 +271,27 @@ async def _safe_stream_image(
                 status = int(getattr(resp, "status_code", 0) or 0)
                 if status in (301, 302, 303, 307, 308):
                     if hop >= MAX_REDIRECT_HOPS:
+                        logger.warning(f"wiki preview image too many redirects status={status} url={current}")
                         return None
                     loc = resp.headers.get("location") or resp.headers.get("Location")
                     if not loc:
+                        logger.warning(f"wiki preview image redirect missing location url={current}")
                         return None
                     next_url = _validate_allowed_url(urljoin(current, loc), allowed_hosts)
                     if not next_url:
+                        logger.warning(f"wiki preview image blocked redirect location={loc!r}")
                         return None
                     current = next_url
                     continue
 
                 if status != 200:
+                    logger.warning(f"wiki preview image non-200 status={status} url={current}")
                     return None
 
                 ctype_raw = resp.headers.get("content-type") or resp.headers.get("Content-Type") or ""
                 mime = ctype_raw.split(";", 1)[0].strip().lower()
                 if mime not in _ALLOWED_MIMES:
+                    logger.warning(f"wiki preview image unsupported content-type={mime!r} url={current}")
                     return None
 
                 cl_raw = resp.headers.get("content-length") or resp.headers.get("Content-Length")
@@ -281,8 +299,10 @@ async def _safe_stream_image(
                     try:
                         cl_val = int(str(cl_raw).strip())
                     except (ValueError, TypeError):
+                        logger.warning(f"wiki preview image bad content-length={cl_raw!r} url={current}")
                         return None
                     if cl_val <= 0 or cl_val > MAX_IMAGE_BYTES:
+                        logger.warning(f"wiki preview image oversized/empty content-length={cl_val} url={current}")
                         return None
 
                 buf = bytearray()
@@ -290,24 +310,30 @@ async def _safe_stream_image(
                     if not chunk:
                         continue
                     if len(buf) + len(chunk) > MAX_IMAGE_BYTES:
+                        logger.warning(f"wiki preview image stream exceeded MAX_IMAGE_BYTES url={current}")
                         return None
                     buf.extend(chunk)
                     if time.monotonic() > deadline:
+                        logger.warning(f"wiki preview image stream timeout url={current}")
                         return None
 
                 data = bytes(buf)
                 if len(data) < 12:
+                    logger.warning(f"wiki preview image too short ({len(data)}B) url={current}")
                     return None
                 if mime in ("image/jpeg", "image/jpg"):
                     if not data.startswith(b"\xff\xd8\xff"):
+                        logger.warning(f"wiki preview invalid JPEG magic bytes url={current}")
                         return None
                     return data, "preview.jpg"
                 if mime == "image/png":
                     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                        logger.warning(f"wiki preview invalid PNG magic bytes url={current}")
                         return None
                     return data, "preview.png"
                 return None
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"wiki preview image stream error url={current}: {type(exc).__name__}: {exc}")
             return None
 
     return None
@@ -326,8 +352,8 @@ async def _fetch_lang_preview(
         client, summary_url, allowed_hosts=_WIKI_HOSTS, deadline=deadline
     )
 
-    # در صورت 404، تنها یک جستجوی سبک OpenSearch اگر > 1.5 ثانیه بودجه باقی مانده باشد
-    if status == 404 and (deadline - time.monotonic()) > 1.5:
+    # در صورت 404، تنها یک جستجوی سبک OpenSearch اگر > 1.0 ثانیه بودجه باقی مانده باشد
+    if status == 404 and (deadline - time.monotonic()) > 1.0:
         os_url = (
             f"https://{host}/w/api.php?action=opensearch"
             f"&search={quote(title, safe='')}&limit=1&namespace=0&format=json"
@@ -357,19 +383,28 @@ async def _fetch_lang_preview(
                 )
 
     if status != 200 or not isinstance(data, dict):
+        logger.warning(f"wiki preview no summary lang={lang} title={title!r} status={status}")
         return None
     if data.get("type") != "standard":
+        logger.warning(f"wiki preview skipped non-standard page type={data.get('type')!r} lang={lang} title={title!r}")
         return None
 
     thumb = data.get("thumbnail") if isinstance(data.get("thumbnail"), dict) else None
     orig = data.get("originalimage") if isinstance(data.get("originalimage"), dict) else None
-    img_url = (thumb or {}).get("source") or (orig or {}).get("source")
-    if not img_url or not _validate_allowed_url(img_url, _IMAGE_HOSTS):
+    thumb_url = (thumb or {}).get("source")
+    orig_url = (orig or {}).get("source")
+    candidates = [u for u in (thumb_url, orig_url) if u and _validate_allowed_url(u, _IMAGE_HOSTS)]
+    if not candidates:
+        logger.warning(f"wiki preview no valid thumbnail/originalimage url lang={lang} title={title!r}")
         return None
 
-    fetched = await _safe_stream_image(
-        client, img_url, allowed_hosts=_IMAGE_HOSTS, deadline=deadline
-    )
+    fetched = None
+    for cand_url in dict.fromkeys(candidates):
+        fetched = await _safe_stream_image(
+            client, cand_url, allowed_hosts=_IMAGE_HOSTS, deadline=deadline
+        )
+        if fetched is not None:
+            break
     if fetched is None:
         return None
     raw_bytes, filename = fetched
@@ -384,11 +419,13 @@ async def fetch_wikipedia_preview(title: str) -> tuple[bytes, str, str] | None:
     """
     clean_title = _validate_image_title(title)
     if not clean_title:
+        logger.warning(f"wiki preview rejected invalid title={title!r}")
         return None
 
     try:
         hx = _http()
-    except Exception:
+    except Exception as exc:
+        logger.warning(f"wiki preview http client unavailable: {type(exc).__name__}: {exc}")
         return None
 
     langs = ("fa", "en") if _PERSIAN_ARABIC_RE.search(clean_title) else ("en",)
@@ -397,10 +434,12 @@ async def fetch_wikipedia_preview(title: str) -> tuple[bytes, str, str] | None:
         deadline = time.monotonic() + TOTAL_FETCH_TIMEOUT
         async with _get_fetch_semaphore():
             if (deadline - time.monotonic()) <= 0.15:
+                logger.warning(f"wiki preview deadline too short before start title={clean_title!r}")
                 return None
             async with hx.AsyncClient(timeout=TOTAL_FETCH_TIMEOUT) as client:
                 for lang in langs:
                     if (deadline - time.monotonic()) <= 0.2:
+                        logger.warning(f"wiki preview time budget exhausted before lang={lang} title={clean_title!r}")
                         break
                     res = await _fetch_lang_preview(client, lang, clean_title, deadline)
                     if res is not None:
@@ -409,5 +448,9 @@ async def fetch_wikipedia_preview(title: str) -> tuple[bytes, str, str] | None:
 
     try:
         return await asyncio.wait_for(_run(), timeout=TOTAL_FETCH_TIMEOUT)
-    except Exception:
+    except asyncio.TimeoutError:
+        logger.warning(f"wiki preview timed out after {TOTAL_FETCH_TIMEOUT}s title={clean_title!r}")
+        return None
+    except Exception as exc:
+        logger.warning(f"wiki preview failed title={clean_title!r}: {type(exc).__name__}: {exc}")
         return None
