@@ -8,7 +8,7 @@ import re
 from typing import AbstractSet
 from bot.keyboards import monitor_menu_kb, mon_confirm_delete_kb
 from telegram import Update
-from telegram.error import NetworkError, TimedOut, RetryAfter
+from telegram.error import BadRequest, NetworkError, TimedOut, RetryAfter
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -133,6 +133,7 @@ from bot.onboarding import (
     render_onboarding_step,
     should_auto_onboard,
 )
+from bot.start_messages import render_registered_start_text
 from core.crypto import encrypt, decrypt
 from core import client_manager, access, entitlements
 
@@ -221,7 +222,12 @@ def extract_storage_feature(callback_data: str, suffix: str) -> str:
 # ═══════════════════════════════════
 
 
-async def render_main_menu_for_user(tg_user, user: dict):
+async def render_main_menu_for_user(
+    tg_user,
+    user: dict,
+    *,
+    is_registered: bool = True,
+):
     """رندر مشترک متن و کیبورد منوی اصلی برای /start، back_main و پایان تور شروع."""
     tg_id = getattr(tg_user, "id", None) or int(user["telegram_id"])
     name = (getattr(tg_user, "first_name", None) or user.get("first_name") or "کاربر")
@@ -229,7 +235,11 @@ async def render_main_menu_for_user(tg_user, user: dict):
     markup = await main_kb_for_user(
         tg_id, session is not None, db_user_id=int(user["id"])
     )
-    return t("welcome", name=name), markup
+    if is_registered or is_admin_id(tg_id):
+        text = await render_registered_start_text(tg_user, user)
+    else:
+        text = t("welcome", name=html.escape(str(name)))
+    return text, markup
 
 
 register_main_menu_renderer(render_main_menu_for_user)
@@ -242,9 +252,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
         context.user_data.pop("profile_input", None)
-    user = await get_or_create_user(update)
+    tg_user = update.effective_user
+    existing_user = await db.get_user(tg_user.id)
+    was_registered = existing_user is not None
+    if existing_user is not None:
+        user = existing_user
+    else:
+        user = await db.create_user(
+            telegram_id=tg_user.id,
+            first_name=tg_user.first_name or "",
+            username=tg_user.username or "",
+        )
+        await db.audit_log(user["id"], "register", "New user")
     args = getattr(context, "args", None)
-    if args and not is_admin_id(update.effective_user.id):
+    if args and not is_admin_id(tg_user.id):
         m = _REF_START_RE.match(str(args[0] or "").strip())
         if m:
             try:
@@ -252,18 +273,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if ref_uid is not None:
                     bound = await db.bind_user_referrer(int(user["id"]), ref_uid)
                     if bound:
-                        user = await db.get_user(update.effective_user.id) or user
+                        user = await db.get_user(tg_user.id) or user
             except Exception as exc:
                 logger.debug(f"bind_user_referrer skipped: {exc}")
     try:
-        user = await ensure_seeded_nickname(update.effective_user, user)
+        user = await ensure_seeded_nickname(tg_user, user)
     except Exception as exc:
         logger.debug(f"nickname seed skipped: {exc}")
     show_ob, mark_seen = await should_auto_onboard(
-        user, update.effective_user.id, args=args
+        user, tg_user.id, args=args
     )
     if show_ob:
-        text, markup = await render_onboarding_step(update.effective_user, user, 0)
+        text, markup = await render_onboarding_step(tg_user, user, 0)
         await update.message.reply_text(
             text,
             parse_mode="HTML",
@@ -273,14 +294,24 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if mark_seen:
         await db.set_user_onboarding_seen(int(user["id"]), True)
+        user = await db.get_user(tg_user.id) or user
 
-    text, markup = await render_main_menu_for_user(update.effective_user, user)
+    text, markup = await render_main_menu_for_user(
+        tg_user,
+        user,
+        is_registered=was_registered,
+    )
     if (
-        not is_admin_id(update.effective_user.id)
+        not is_admin_id(tg_user.id)
         and not bool(user.get("profile_bonus_claimed", False))
     ):
         text = f"{text}\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
-    await update.message.reply_text(text, reply_markup=markup)
+    await update.message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=markup,
+        disable_web_page_preview=True,
+    )
 
 
 # ═══════════════════════════════════
@@ -293,7 +324,16 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     user = await get_or_create_user(update)
     text, markup = await render_main_menu_for_user(update.effective_user, user)
-    await query.edit_message_text(text, reply_markup=markup)
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
 
 
 async def cb_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
