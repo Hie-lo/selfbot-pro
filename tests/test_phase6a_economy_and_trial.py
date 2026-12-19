@@ -503,11 +503,11 @@ async def test_spendable_points_escrow_and_races():
     usr = await db.create_user(10501, "EscrowUsr", "esu")
     uid = usr["id"]
 
-    # Race between request_tier_upgrade (cost 1200 for 'active') and purchase_locked_feature (cost 50)
-    # Give user 1210 pts and put 'translate' (Tier 1!) point-locked for 50 pts so BOTH are eligible on starter,
-    # only 1 can succeed with 1210 pts!
+    # Race between request_tier_upgrade (cost 7000 for 'active') and purchase_locked_feature (cost 50)
+    # Give user 7010 pts and put 'translate' (Tier 1!) point-locked for 50 pts so BOTH are eligible on starter,
+    # only 1 can succeed with 7010 pts!
     await db.set_global_feature_point_lock("translate", True, 50)
-    await loyalty.adjust_user_loyalty_points(uid, 1210)
+    await loyalty.adjust_user_loyalty_points(uid, 7010)
 
     race = await asyncio.gather(
         loyalty.request_tier_upgrade(uid),
@@ -522,44 +522,44 @@ async def test_spendable_points_escrow_and_races():
     # Clean escrow lifecycle on fresh user
     usr2 = await db.create_user(10502, "Escrow2", "esu2")
     uid2 = usr2["id"]
-    # Give 2500 pts -> starter CANNOT skip directly to 'loyal' (tier 3); must target 'active' (tier 2, cost 1200)
-    await loyalty.adjust_user_loyalty_points(uid2, 2500)
+    # Give 8500 pts -> starter CANNOT skip directly to 'loyal' (tier 3); must target 'active' (tier 2, cost 7000)
+    await loyalty.adjust_user_loyalty_points(uid2, 8500)
     req_res = await loyalty.request_tier_upgrade(uid2)
     assert req_res["status"] == "pending"
     assert req_res["request"]["to_tier"] == "active"
-    assert req_res["request"]["points_reserved"] == 1200
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 1300
+    assert req_res["request"]["points_reserved"] == 7000
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 1500
 
     # While pending, profile shows 100% progress & 0 needed
     prof_pend = await loyalty.get_user_profile_summary(uid2)
     assert prof_pend["pending_upgrade_to"] == "active"
     assert prof_pend["progress_percent"] == 100
     assert prof_pend["points_needed_for_next"] == 0
-    assert prof_pend["pending_points_reserved"] == 1200
+    assert prof_pend["pending_points_reserved"] == 7000
 
-    # Reject refunds exact 1200 reserved points, double reject fails cleanly
+    # Reject refunds exact 7000 reserved points, double reject fails cleanly
     rej = await loyalty.reject_upgrade_request(req_res["request"]["id"])
-    assert rej["points_refunded"] == 1200
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 2500
+    assert rej["points_refunded"] == 7000
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 8500
     try:
         await loyalty.reject_upgrade_request(req_res["request"]["id"])
         raise AssertionError("Double reject must fail")
     except ValueError:
         pass
 
-    # Re-request and approve -> NO double-deduct (balance stays 1300), transitions tier & awards 3 tokens!
+    # Re-request and approve -> NO double-deduct (balance stays 1500), transitions tier & awards 3 tokens!
     req_res2 = await loyalty.request_tier_upgrade(uid2)
     app_res = await loyalty.approve_upgrade_request(req_res2["request"]["id"])
     assert app_res["to_tier"] == "active" and app_res["tokens_awarded"] == 3
     u2_app = await db.get_user_by_id(uid2)
-    assert u2_app["tier_slug"] == "active" and u2_app["loyalty_points"] == 1300
+    assert u2_app["tier_slug"] == "active" and u2_app["loyalty_points"] == 1500
 
-    # Pending request for 'loyal' (cost 1800): give +1000 -> 2300 pts, request 'loyal' (leaves 500), then manual demote -> supersedes & refunds 1800 -> balance 2300!
-    await loyalty.adjust_user_loyalty_points(uid2, 1000)
+    # Pending request for 'loyal' (cost 2700): give +1700 -> 3200 pts, request 'loyal' (leaves 500), then manual demote -> supersedes & refunds 2700 -> balance 3200!
+    await loyalty.adjust_user_loyalty_points(uid2, 1700)
     req_loyal = await loyalty.request_tier_upgrade(uid2)
     assert (await db.get_user_by_id(uid2))["loyalty_points"] == 500
     await loyalty.set_user_tier_manual(uid2, "starter")
-    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 2300
+    assert (await db.get_user_by_id(uid2))["loyalty_points"] == 3200
     async with db.get_session_factory()() as s:
         row_l = await s.get(LoyaltyUpgradeRequest, req_loyal["request"]["id"])
         assert row_l.status == "superseded"
@@ -568,19 +568,20 @@ async def test_spendable_points_escrow_and_races():
     async with db.get_session_factory()() as s:
         legacy_req = LoyaltyUpgradeRequest(
             user_id=uid2, from_tier="starter", to_tier="active",
-            points_snapshot=2300, activity_points_snapshot=0, status="pending",
+            points_snapshot=3200, activity_points_snapshot=0, status="pending",
             points_reserved=0, created_at=1.0,
         )
         s.add(legacy_req)
         await s.commit()
         leg_id = legacy_req.id
     leg_rej = await loyalty.reject_upgrade_request(leg_id)
-    assert leg_rej["points_refunded"] == 0 and (await db.get_user_by_id(uid2))["loyalty_points"] == 2300
+    assert leg_rej["points_refunded"] == 0 and (await db.get_user_by_id(uid2))["loyalty_points"] == 3200
 
     # requires_admin_approval=False instant upgrade + accurate remaining_points even if cost == 0
+    await loyalty.adjust_user_loyalty_points(uid2, 5000)  # 8200 pts >= 7000
     await db.update_tier_config("active", requires_admin_approval=False)
     inst = await loyalty.request_tier_upgrade(uid2)
-    assert inst["status"] == "auto_approved" and inst["remaining_points"] == 1100
+    assert inst["status"] == "auto_approved" and inst["remaining_points"] == 1200
     print("  ✓ test_spendable_points_escrow_and_races")
 
 
@@ -789,8 +790,7 @@ async def test_pre_6a_sqlite_migration_clean():
     tiers = await db.list_tiers()
     assert tiers[0]["features"]["translate"] is True
     mps = [t["min_points"] for t in tiers]
-    assert mps[0] == 0 and mps[1] == 1200
-    assert all(mps[i] < mps[i + 1] for i in range(len(mps) - 1)), f"Non-monotonic: {mps}"
+    assert mps == [0, 7000, 2700, 3600, 4800, 6000]
 
     assert (await db.get_user(95001))["trial_used"] is True
     assert (await db.get_user(95002))["trial_used"] is False

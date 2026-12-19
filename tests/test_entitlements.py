@@ -74,11 +74,11 @@ async def test_tiers_seeding_and_validation():
     tiers = await db.list_tiers()
     assert [(t["slug"], t["sort_order"], t["min_points"], t["token_reward"]) for t in tiers] == [
         ("starter", 1, 0, 0),
-        ("active", 2, 1200, 3),
-        ("loyal", 3, 1800, 5),
-        ("regular", 4, 2500, 8),
-        ("pro", 5, 3300, 12),
-        ("vip", 6, 4200, 20),
+        ("active", 2, 7000, 3),
+        ("loyal", 3, 2700, 5),
+        ("regular", 4, 3600, 8),
+        ("pro", 5, 4800, 12),
+        ("vip", 6, 6000, 20),
     ]
 
     # AI features must start OFF on every single tier
@@ -112,9 +112,8 @@ async def test_tiers_seeding_and_validation():
             pass
 
     for kwargs in [
-        {"min_points": 0},          # active cannot be <= starter (0)
-        {"min_points": 1800},       # active cannot be >= loyal (1800)
-        {"min_points": 1950},       # active cannot be > loyal (1800)
+        {"min_points": 0},          # active cannot be <= 0
+        {"min_points": -10},        # active cannot be negative
         {"price_toman": -1000},     # negative price
         {"token_reward": -1},       # negative tokens
     ]:
@@ -124,16 +123,26 @@ async def test_tiers_seeding_and_validation():
         except ValueError:
             pass
 
-    # Valid update succeeds
+    for kwargs in [
+        {"min_points": 3600},       # loyal cannot be >= regular (3600)
+        {"min_points": 4000},       # loyal cannot be > regular (3600)
+    ]:
+        try:
+            await db.update_tier_config("loyal", **kwargs)
+            raise AssertionError(f"Expected ValueError for loyal {kwargs}")
+        except ValueError:
+            pass
+
+    # Valid update succeeds (L2 gate allowed to exceed L3)
     updated = await db.update_tier_config(
         "active",
         price_toman=120000,
-        min_points=1250,
+        min_points=7250,
         token_reward=4,
         requires_admin_approval=False,
     )
     assert updated["price_toman"] == 120000
-    assert updated["min_points"] == 1250
+    assert updated["min_points"] == 7250
     assert updated["token_reward"] == 4
     assert updated["requires_admin_approval"] is False
 

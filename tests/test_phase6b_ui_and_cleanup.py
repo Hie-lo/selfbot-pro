@@ -240,8 +240,8 @@ async def test_user_profile_upgrade_shop_and_referral():
     # Point-lock 1 Tier-1 feature ('translate', 40 pts) + 1 Tier-2 feature ('save_from_link', 30 pts)
     await db.set_global_feature_point_lock("translate", True, 40)
     await db.set_global_feature_point_lock("save_from_link", True, 30)
-    # Give user 1350 pts (eligible for 'active' upgrade at 1200 pts AND purchasable 'translate' at 40 pts)
-    await loyalty.adjust_user_loyalty_points(uid, 1350)
+    # Give user 7150 pts (eligible for 'active' upgrade at 7000 pts AND purchasable 'translate' at 40 pts)
+    await loyalty.adjust_user_loyalty_points(uid, 7150)
 
     u_cur = await db.get_user_by_id(uid)
     _, kb1 = await user_profile.render_user_profile_for_user(
@@ -259,45 +259,45 @@ async def test_user_profile_upgrade_shop_and_referral():
     _validate_markup(shop_kb, max_up_bytes)
     assert "up:buy:translate" in str(shop_kb)
     assert "up:buy:save_from_link" not in str(shop_kb) and "emoji_id" not in str(shop_kb)
-    assert "1,350" in shop_txt
+    assert "7,150" in shop_txt
 
     # Stale/ineligible up:buy:save_from_link rejected safely without crashing
     q_stale_buy = _FakeQuery("up:buy:save_from_link", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_stale_buy), _Ctx())
     assert q_stale_buy.answers[-1][1] is True
 
-    # Confirm & buy 'translate' -> deducts 40 pts (150 -> 110), unlocks translate immediately
+    # Confirm & buy 'translate' -> deducts 40 pts (7150 -> 7110), unlocks translate immediately
     q_buy = _FakeQuery("up:buy:translate", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_buy), _Ctx())
     assert "up:buyc:translate" in str(q_buy.edits[-1][1])
 
     q_buyc = _FakeQuery("up:buyc:translate", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_buyc), _Ctx())
-    assert "1,310" in q_buyc.edits[-1][0]
+    assert "7,110" in q_buyc.edits[-1][0]
     assert await entitlements.is_feature_allowed(uid, "translate") is True
-    assert (await db.get_user_by_id(uid))["loyalty_points"] == 1310
+    assert (await db.get_user_by_id(uid))["loyalty_points"] == 7110
 
-    # Upgrade flow: requires_admin_approval=True -> pending, reserves 1200 pts (1310 -> 110),
+    # Upgrade flow: requires_admin_approval=True -> pending, reserves 7000 pts (7110 -> 110),
     # notifies admin even if admin DM fails!
     bot_fail_admin = _FakeBot(fail_tg_ids={42})
     q_upg = _FakeQuery("up:upg", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_upg), _Ctx(bot=bot_fail_admin))
-    assert "1,200" in q_upg.edits[-1][0] and "up:upgc" in str(q_upg.edits[-1][1])
+    assert "7,000" in q_upg.edits[-1][0] and "up:upgc" in str(q_upg.edits[-1][1])
 
     q_upgc = _FakeQuery("up:upgc", 777001)
     await user_profile.cb_user_profile_actions(_cb_upd(q_upgc), _Ctx(bot=bot_fail_admin))
-    assert "رزرو" in q_upgc.edits[-1][0] and "1,200" in q_upgc.edits[-1][0]
+    assert "رزرو" in q_upgc.edits[-1][0] and "7,000" in q_upgc.edits[-1][0]
     assert (await db.get_user_by_id(uid))["loyalty_points"] == 110
 
     # Profile card now displays reserved points & hides up:upg
     prof_pend_txt, prof_pend_kb = await user_profile.render_user_profile_for_user(
         SimpleNamespace(id=777001, first_name="پروفایل <A>"), await db.get_user_by_id(uid)
     )
-    assert "1,200 سکه رزرو شده" in prof_pend_txt and "up:upg" not in str(prof_pend_kb)
+    assert "7,000 سکه رزرو شده" in prof_pend_txt and "up:upg" not in str(prof_pend_kb)
 
     # Admin DM succeeds on fresh user with requires_admin_approval=True
     usr2 = await db.create_user(777002, "Up2", "up2")
-    await loyalty.adjust_user_loyalty_points(usr2["id"], 1300)
+    await loyalty.adjust_user_loyalty_points(usr2["id"], 7100)
     bot_ok = _FakeBot()
     await user_profile.cb_user_profile_actions(_cb_upd(_FakeQuery("up:upgc", 777002)), _Ctx(bot=bot_ok))
     assert any(m["chat_id"] == 42 and "درخواست ارتقای سطح جدید" in m["text"] for m in bot_ok.sent)
@@ -305,7 +305,7 @@ async def test_user_profile_upgrade_shop_and_referral():
     # Instant self-upgrade when requires_admin_approval=False -> celebration with newly unlocked features
     await db.update_tier_config("active", requires_admin_approval=False)
     usr3 = await db.create_user(777003, "AutoUp", "aup")
-    await loyalty.adjust_user_loyalty_points(usr3["id"], 1300)
+    await loyalty.adjust_user_loyalty_points(usr3["id"], 7100)
     q_auto = _FakeQuery("up:upgc", 777003)
     await user_profile.cb_user_profile_actions(_cb_upd(q_auto), _Ctx(bot=bot_ok))
     auto_txt = q_auto.edits[-1][0]

@@ -11,7 +11,7 @@ from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, Up
 from telegram.ext import Application, ContextTypes
 
 from config import ADMIN_TELEGRAM_ID, BOT_TOKEN, LOGS_DIR
-from database.db import init_db
+from database.db import init_db, recover_interrupted_betting_sessions
 from core.engine import startup, shutdown
 from bot.handlers import register_handlers
 
@@ -53,6 +53,7 @@ async def post_init(app: Application):
         logger.warning(f"get_me failed: {e}")
 
     await init_db()
+    await recover_interrupted_betting_sessions()
     await startup()
     from core import content_pool_scheduler, reminder_scheduler
     reminder_scheduler.start()

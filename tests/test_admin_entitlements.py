@@ -273,14 +273,18 @@ async def test_global_tiers_and_economy_flows():
     td_txt, td_kb = await ae.build_tier_detail_view("active")
     assert "قیمت پلن" not in td_txt and "ویرایش قیمت" not in str(td_kb)
 
-    # 4) Monotonic min_points validation & update (active=1200, loyal=1800)
-    await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:minp", 42, message_id=78, chat_id=42)), ctx)
-    m_bad_minp = _FakeMessage("1800", 42)  # >= loyal (1800)
+    # 4) Monotonic min_points validation for L3..L6 (loyal=2700, regular=3600) & L2 update (active=7000)
+    await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:loyal:minp", 42, message_id=78, chat_id=42)), ctx)
+    m_bad_minp = _FakeMessage("3600", 42)  # >= regular (3600)
     await ae.handle_ae_text_input(_msg_upd(m_bad_minp), ctx)
     assert "ae_input" in ctx.user_data and "خطا" in m_bad_minp.replies[-1]["text"]
 
-    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("1250", 42)), ctx)
-    assert (await db.get_tier("active"))["min_points"] == 1250
+    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("2800", 42)), ctx)
+    assert (await db.get_tier("loyal"))["min_points"] == 2800
+
+    await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:minp", 42, message_id=78, chat_id=42)), ctx)
+    await ae.handle_ae_text_input(_msg_upd(_FakeMessage("7250", 42)), ctx)
+    assert (await db.get_tier("active"))["min_points"] == 7250
 
     # Toggle approval & tier feature
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:appr", 42)), ctx)
@@ -371,12 +375,12 @@ async def test_upgrades_list_push_and_subscription_hook():
     await _reset_fresh_db()
     await db.create_user(42, "Admin", "adm")
 
-    # Create 6 users reaching loyal threshold (1800 pts from active) -> 2 pages in ae:upg (per_page=5)
+    # Create 6 users reaching loyal threshold (2700 pts from active) -> 2 pages in ae:upg (per_page=5)
     users = []
     for i in range(6):
         u = await db.create_user(8000 + i, f"U{i}", f"u{i}")
         await loyalty.set_user_tier_manual(u["id"], "active")
-        await loyalty.adjust_user_loyalty_points(u["id"], 2000)
+        await loyalty.adjust_user_loyalty_points(u["id"], 2800)
         await loyalty.request_tier_upgrade(u["id"])
         users.append(u)
 

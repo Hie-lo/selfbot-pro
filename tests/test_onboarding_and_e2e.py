@@ -396,8 +396,8 @@ async def run_all():
         assert "hlp:save:" in str(help_panel.help_markup("main", e2e_tg, allowed_features=active_eff))
         assert "storage" in str(keyboards_mod.main_menu_kb(True, False, allowed_features=active_eff))
 
-        # Earn points toward Tier 3 (loyal=1800), request upgrade & admin approves -> DM sent + 5 tokens granted
-        await loyalty.adjust_user_loyalty_points(e2e_id, 1800)
+        # Earn points toward Tier 3 (loyal=2700), request upgrade & admin approves -> DM sent + 5 tokens granted
+        await loyalty.adjust_user_loyalty_points(e2e_id, 2700)
         req_res = await loyalty.request_tier_upgrade(e2e_id)
         req_id = req_res["request"]["id"]
         q_app = _FakeQuery(f"ae:upga:{req_id}:n", 42)

@@ -397,16 +397,15 @@ async def _check_and_create_upgrade_request_unlocked(
             .all()
         )
         current_tier = _resolve_tier(tiers, user.tier_slug)
+        cur_idx = next(i for i, t in enumerate(tiers) if t.slug == current_tier.slug)
+        if cur_idx + 1 >= len(tiers):
+            return None
+        next_tier = tiers[cur_idx + 1]
         points = int(user.loyalty_points or 0)
         act_points = int(user.activity_points_total or 0)
-        eligible = [
-            t
-            for t in tiers
-            if int(t.min_points) <= points and int(t.sort_order) > int(current_tier.sort_order)
-        ]
-        if not eligible:
+        if points < int(next_tier.min_points):
             return None
-        target_tier = eligible[-1]
+        target_tier = next_tier
 
     if bool(target_tier.requires_admin_approval):
         created_req: dict | None = None

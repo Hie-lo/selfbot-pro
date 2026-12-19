@@ -157,7 +157,7 @@ async def _reset_fresh_db():
 async def test_economy_rebalance_and_migration_v9():
     await _reset_fresh_db()
     tiers = await db.list_tiers()
-    assert [t["min_points"] for t in tiers] == [0, 1200, 1800, 2500, 3300, 4200]
+    assert [t["min_points"] for t in tiers] == [0, 7000, 2700, 3600, 4800, 6000]
     assert "inline_games" in FEATURES
     assert get_feature("inline_games").min_default_tier_order == 1
     assert tiers[0]["features"]["inline_games"] is True
@@ -243,7 +243,7 @@ async def test_economy_rebalance_and_migration_v9():
     await db.init_db()  # second run MUST be clean and idempotent
 
     t2 = await db.list_tiers()
-    assert [t["min_points"] for t in t2] == [0, 1200, 1800, 2500, 3300, 4200]
+    assert [t["min_points"] for t in t2] == [0, 7000, 2700, 3600, 4800, 6000]
     assert all(t["features"].get("inline_games") is True for t in t2)
     r2 = await loyalty.get_loyalty_rules()
     assert r2["points_per_month"] == 150

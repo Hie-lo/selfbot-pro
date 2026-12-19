@@ -155,7 +155,7 @@ def test_all_7_segments_strict_precedence_and_copy():
     seg, meta = sm.classify_user_segment(u_starter, now_utc=now)
     assert seg == "registered_starter"
     assert meta["rank_title"] == "ساده"
-    assert "1,050 تا فعال" in meta["rank_hint"]
+    assert "6,850 تا فعال" in meta["rank_hint"]
 
     # Verify every segment renders valid Xp text within line & char limits
     for sample_u, expected_seg in (

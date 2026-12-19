@@ -29,6 +29,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -51,6 +52,8 @@ from database.models import (
     AutoResponseRule,
     Banner,
     Base,
+    BettingEntry,
+    BettingSession,
     ChannelMonitorRoute,
     ContentPoolConfig,
     ContentPoolItem,
@@ -67,6 +70,7 @@ from database.models import (
     SystemSetting,
     User,
     UserDailyGameStat,
+    UserDailyBetStat,
     UserDirectory,
     UserFeatureOverride,
     UserGameStat,
@@ -167,12 +171,21 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
 
 DEFAULT_LOYALTY_TIERS: tuple[tuple[str, str, int, int, int], ...] = (
     ("starter", "ساده", 1, 0, 0),
-    ("active", "فعال", 2, 1200, 3),
-    ("loyal", "وفادار", 3, 1800, 5),
-    ("regular", "مشتری ثابت", 4, 2500, 8),
-    ("pro", "حرفه‌ای", 5, 3300, 12),
-    ("vip", "ویژه", 6, 4200, 20),
+    ("active", "فعال", 2, 7000, 3),
+    ("loyal", "وفادار", 3, 2700, 5),
+    ("regular", "مشتری ثابت", 4, 3600, 8),
+    ("pro", "حرفه‌ای", 5, 4800, 12),
+    ("vip", "ویژه", 6, 6000, 20),
 )
+
+_V9_TIERS_BY_ORDER: dict[int, int] = {
+    1: 0,
+    2: 1200,
+    3: 1800,
+    4: 2500,
+    5: 3300,
+    6: 4200,
+}
 
 
 def _configure_sqlite_connection(dbapi_conn, connection_record) -> None:
@@ -363,9 +376,7 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .scalars()
                 .all()
             )
-            defaults_by_order = {
-                so: mp for _, _, so, mp, _ in DEFAULT_LOYALTY_TIERS
-            }
+            v6a_by_order = {1: 0, 2: 100, 3: 180, 4: 300, 5: 450, 6: 650}
             for tr in tiers_all:
                 if tr.slug == "starter":
                     feats = _parse_tier_features(tr.features_json)
@@ -376,13 +387,13 @@ async def _seed_defaults_and_migrate_legacy() -> None:
 
             if len(tiers_all) >= 2 and int(tiers_all[1].min_points) <= 30:
                 tiers_all[1].min_points = 100
-            for idx in range(2, len(tiers_all)):
-                prev_mp = int(tiers_all[idx - 1].min_points)
-                if int(tiers_all[idx].min_points) <= prev_mp:
-                    def_mp = defaults_by_order.get(
-                        int(tiers_all[idx].sort_order), prev_mp + 80
-                    )
-                    tiers_all[idx].min_points = max(def_mp, prev_mp + 80)
+                for idx in range(2, len(tiers_all)):
+                    prev_mp = int(tiers_all[idx - 1].min_points)
+                    if int(tiers_all[idx].min_points) <= prev_mp:
+                        def_mp = v6a_by_order.get(
+                            int(tiers_all[idx].sort_order), prev_mp + 80
+                        )
+                        tiers_all[idx].min_points = max(def_mp, prev_mp + 80)
 
             await s.execute(
                 update(User)
@@ -450,7 +461,7 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .scalars()
                 .all()
             )
-            rebalance_by_order = {so: mp for _, _, so, mp, _ in DEFAULT_LOYALTY_TIERS}
+            rebalance_by_order = _V9_TIERS_BY_ORDER
             should_scale_tiers = len(tiers_v9) >= 2 and int(tiers_v9[1].min_points) <= 200
 
             for idx, tr in enumerate(tiers_v9):
@@ -662,6 +673,48 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v14_content_pool", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۲) مهاجرت یک‌باره‌ی Phase 16A (ایندکس‌های جزئی شرط‌بندی و بازتنظیم هزینه سطوح)
+        migrated_v16 = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v16_betting_escrow"
+            )
+        )
+        if migrated_v16 != "1":
+            await s.execute(
+                sa_text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_pve_per_user "
+                    "ON betting_sessions(host_user_id) "
+                    "WHERE mode = 'pve' AND status = 'active'"
+                )
+            )
+            await s.execute(
+                sa_text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_open_pvp_lobby_per_host "
+                    "ON betting_sessions(host_user_id) "
+                    "WHERE mode = 'pvp' AND status = 'lobby'"
+                )
+            )
+            v16_by_order = {so: mp for _, _, so, mp, _ in DEFAULT_LOYALTY_TIERS}
+            tiers_v16 = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            for tr in tiers_v16:
+                so = int(tr.sort_order)
+                target_mp = v16_by_order.get(so)
+                if target_mp is None:
+                    continue
+                if so == 1:
+                    tr.min_points = 0
+                else:
+                    tr.min_points = max(int(tr.min_points or 0), target_mp)
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v16_betting_escrow", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -3208,14 +3261,17 @@ async def update_tier_config(
                 raise ValueError("min_points cannot be negative")
             if target.sort_order == 1 and pts != 0:
                 raise ValueError("Tier with sort_order == 1 must keep min_points == 0")
-            if idx > 0 and pts <= tiers[idx - 1].min_points:
-                raise ValueError(
-                    f"min_points ({pts}) must be strictly greater than previous tier ({tiers[idx - 1].min_points})"
-                )
-            if idx < len(tiers) - 1 and pts >= tiers[idx + 1].min_points:
-                raise ValueError(
-                    f"min_points ({pts}) must be strictly less than next tier ({tiers[idx + 1].min_points})"
-                )
+            if target.sort_order >= 2 and pts <= 0:
+                raise ValueError("min_points must be strictly positive for tiers >= 2")
+            if target.sort_order >= 3:
+                if idx > 0 and int(tiers[idx - 1].sort_order) >= 3 and pts <= tiers[idx - 1].min_points:
+                    raise ValueError(
+                        f"min_points ({pts}) must be strictly greater than previous tier ({tiers[idx - 1].min_points})"
+                    )
+                if idx < len(tiers) - 1 and pts >= tiers[idx + 1].min_points:
+                    raise ValueError(
+                        f"min_points ({pts}) must be strictly less than next tier ({tiers[idx + 1].min_points})"
+                    )
             target.min_points = pts
 
         if price_toman is not None:
@@ -4229,3 +4285,1051 @@ async def get_content_pool_recipients(
         if (seg == "subscribers" and sub) or (seg == "free" and not sub):
             out.append(tid)
     return out
+
+
+# ═══════════════════════════════════════════════════
+# Phase 16A: Atomic Betting Escrow & Daily Stats
+# ═══════════════════════════════════════════════════
+
+_BET_GLOBAL_MIN_STAKE = 5
+_BET_MAX_CONCURRENT_PVP = 2
+_TEHRAN_FIXED_TZ = timezone(timedelta(hours=3, minutes=30))
+
+
+def _ensure_utc_dt(dt: datetime | None) -> datetime:
+    if dt is None:
+        return utcnow()
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _policy_val(policy, attr: str, default: int = 0) -> int:
+    if isinstance(policy, dict):
+        return int(policy.get(attr, default))
+    return int(getattr(policy, attr, default))
+
+
+@asynccontextmanager
+async def _begin_immediate_session():
+    """اجرای تراکنش SQLite با قفل فوری `BEGIN IMMEDIATE` بدون تداخل با autobegin."""
+    engine = get_engine()
+    async with engine.connect() as conn:
+        ac = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await ac.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            async with AsyncSession(bind=ac, expire_on_commit=False) as s:
+                yield s
+                await s.flush()
+            await ac.exec_driver_sql("COMMIT")
+        except Exception:
+            try:
+                await ac.exec_driver_sql("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+
+async def _upsert_daily_bet_stat_in_tx(
+    s: AsyncSession,
+    user_id: int,
+    day_key: str,
+    *,
+    games_delta: int = 0,
+    wagered_delta: int = 0,
+    payout_delta: int = 0,
+    net_profit_delta: int = 0,
+    rake_delta: int = 0,
+) -> None:
+    stmt = (
+        sqlite_insert(UserDailyBetStat)
+        .values(
+            user_id=int(user_id),
+            day_key=str(day_key),
+            games_played=int(games_delta),
+            total_wagered=int(wagered_delta),
+            total_payout=int(payout_delta),
+            net_profit=int(net_profit_delta),
+            rake_paid=int(rake_delta),
+        )
+        .on_conflict_do_update(
+            index_elements=["user_id", "day_key"],
+            set_={
+                "games_played": UserDailyBetStat.games_played + int(games_delta),
+                "total_wagered": UserDailyBetStat.total_wagered + int(wagered_delta),
+                "total_payout": UserDailyBetStat.total_payout + int(payout_delta),
+                "net_profit": UserDailyBetStat.net_profit + int(net_profit_delta),
+                "rake_paid": UserDailyBetStat.rake_paid + int(rake_delta),
+            },
+        )
+    )
+    await s.execute(stmt)
+
+
+async def _refund_session_entries_in_tx(
+    s: AsyncSession,
+    sess: BettingSession,
+    *,
+    status: str,
+    now_utc: datetime,
+) -> tuple[int, int]:
+    entries = list(
+        (
+            await s.execute(
+                select(BettingEntry).where(
+                    BettingEntry.session_id == sess.id,
+                    BettingEntry.status == "locked",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    total_ref = 0
+    for ent in entries:
+        amt = int(ent.stake_amount or 0)
+        if amt > 0:
+            await s.execute(
+                update(User)
+                .where(User.telegram_id == int(ent.user_id))
+                .values(loyalty_points=User.loyalty_points + amt)
+            )
+            total_ref += amt
+        ent.status = "refunded"
+        ent.payout_amount = amt
+        ent.settled_at_utc = now_utc
+
+    sess.status = status
+    sess.payout_total = total_ref
+    sess.updated_at_utc = now_utc
+    sess.settled_at_utc = now_utc
+    return len(entries), total_ref
+
+
+async def _forfeit_pve_session_in_tx(
+    s: AsyncSession,
+    sess: BettingSession,
+    *,
+    day_key: str,
+    now_utc: datetime,
+) -> None:
+    entries = list(
+        (
+            await s.execute(
+                select(BettingEntry).where(
+                    BettingEntry.session_id == sess.id,
+                    BettingEntry.status == "locked",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for ent in entries:
+        stake = int(ent.stake_amount or 0)
+        ent.status = "settled"
+        ent.payout_amount = 0
+        ent.settled_at_utc = now_utc
+        await _upsert_daily_bet_stat_in_tx(
+            s,
+            int(ent.user_id),
+            day_key,
+            games_delta=1,
+            wagered_delta=stake,
+            payout_delta=0,
+            net_profit_delta=-stake,
+            rake_delta=0,
+        )
+    sess.status = "settled"
+    sess.winner_user_id = None
+    sess.payout_total = 0
+    sess.updated_at_utc = now_utc
+    sess.settled_at_utc = now_utc
+
+
+async def get_user_daily_bet_stat(user_id: int, day_key: str) -> dict:
+    """دریافت آمار شرط‌بندی روزانه کاربر (بر اساس `telegram_id` و `day_key`)."""
+    uid = int(user_id)
+    dk = str(day_key)
+    async with _session() as s:
+        row = (
+            await s.execute(
+                select(UserDailyBetStat).where(
+                    UserDailyBetStat.user_id == uid,
+                    UserDailyBetStat.day_key == dk,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is not None:
+            return row_to_dict(row) or {}
+    return {
+        "user_id": uid,
+        "day_key": dk,
+        "games_played": 0,
+        "total_wagered": 0,
+        "total_payout": 0,
+        "net_profit": 0,
+        "rake_paid": 0,
+    }
+
+
+async def start_pve_betting_session(
+    session_key: str,
+    game_type: str,
+    user_id: int,
+    amount: int,
+    tier_policy,
+    day_key: str,
+    inline_message_id: str | None = None,
+    stale_pve_seconds: int = 600,
+) -> dict:
+    """شروع اتمیک جلسه PvE با کسر شرط و جریمه خودکار جلسه رهاشده >= ۱۰ دقیقه."""
+    if isinstance(amount, bool) or int(amount) <= 0:
+        return {"ok": False, "error": "invalid_amount"}
+    amt = int(amount)
+    uid = int(user_id)
+    skey = str(session_key or "").strip()
+    gtype = str(game_type or "").strip()
+    if not skey or not gtype:
+        return {"ok": False, "error": "invalid_session"}
+
+    min_bet = max(_BET_GLOBAL_MIN_STAKE, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
+    max_bet = _policy_val(tier_policy, "max_bet", 25)
+    daily_cap = _policy_val(tier_policy, "daily_net_profit_cap", 120)
+    if amt < min_bet or amt > max_bet:
+        return {"ok": False, "error": "stake_out_of_range"}
+
+    now_utc = utcnow()
+    try:
+        async with _begin_immediate_session() as s:
+            user = (
+                await s.execute(select(User).where(User.telegram_id == uid))
+            ).scalar_one_or_none()
+            if user is None:
+                return {"ok": False, "error": "user_not_found"}
+            if bool(user.is_banned):
+                return {"ok": False, "error": "user_banned"}
+
+            stat = (
+                await s.execute(
+                    select(UserDailyBetStat).where(
+                        UserDailyBetStat.user_id == uid,
+                        UserDailyBetStat.day_key == str(day_key),
+                    )
+                )
+            ).scalar_one_or_none()
+            if stat is not None and int(stat.net_profit or 0) >= daily_cap:
+                return {"ok": False, "error": "daily_cap_reached"}
+
+            dup = await s.scalar(
+                select(BettingSession.id).where(BettingSession.session_key == skey).limit(1)
+            )
+            if dup is not None:
+                return {"ok": False, "error": "duplicate_session"}
+
+            if int(user.loyalty_points or 0) < amt:
+                return {"ok": False, "error": "insufficient_balance"}
+
+            existing = (
+                await s.execute(
+                    select(BettingSession).where(
+                        BettingSession.host_user_id == uid,
+                        BettingSession.mode == "pve",
+                        BettingSession.status == "active",
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                age = (now_utc - _ensure_utc_dt(existing.updated_at_utc)).total_seconds()
+                if age < stale_pve_seconds:
+                    return {
+                        "ok": False,
+                        "error": "active_pve_exists",
+                        "existing_session_id": existing.id,
+                    }
+                await _forfeit_pve_session_in_tx(
+                    s, existing, day_key=str(day_key), now_utc=now_utc
+                )
+                await s.flush()
+
+            res_deb = await s.execute(
+                update(User)
+                .where(User.telegram_id == uid, User.loyalty_points >= amt)
+                .values(loyalty_points=User.loyalty_points - amt)
+                .returning(User.loyalty_points)
+            )
+            new_bal = res_deb.scalar_one_or_none()
+            if new_bal is None:
+                return {"ok": False, "error": "insufficient_balance"}
+
+            sess = BettingSession(
+                session_key=skey,
+                game_type=gtype,
+                mode="pve",
+                host_user_id=uid,
+                inline_message_id=inline_message_id,
+                status="active",
+                max_players=1,
+                base_stake=amt,
+                total_pot=amt,
+                rake_percent=0,
+                rake_burned=0,
+                payout_total=0,
+                created_at_utc=now_utc,
+                updated_at_utc=now_utc,
+            )
+            s.add(sess)
+            await s.flush()
+
+            entry = BettingEntry(
+                session_id=sess.id,
+                user_id=uid,
+                stake_amount=amt,
+                payout_amount=0,
+                status="locked",
+                created_at_utc=now_utc,
+            )
+            s.add(entry)
+            await s.flush()
+            return {
+                "ok": True,
+                "session": row_to_dict(sess),
+                "entry": row_to_dict(entry),
+                "balance": int(new_bal),
+            }
+    except IntegrityError:
+        return {"ok": False, "error": "duplicate_session"}
+
+
+async def create_pvp_betting_lobby(
+    session_key: str,
+    game_type: str,
+    host_user_id: int,
+    base_stake: int,
+    rake_percent: int,
+    tier_policy,
+    day_key: str,
+    max_players: int = 2,
+    inline_message_id: str | None = None,
+    stale_lobby_seconds: int = 300,
+) -> dict:
+    """ایجاد لابی PvP با قفل مبلغ شرط میزبان و بازپرداخت خودکار لابی منقضی میزبان."""
+    if isinstance(base_stake, bool) or int(base_stake) <= 0:
+        return {"ok": False, "error": "invalid_amount"}
+    if isinstance(max_players, bool) or int(max_players) < 2:
+        return {"ok": False, "error": "invalid_max_players"}
+    if isinstance(rake_percent, bool) or not (0 <= int(rake_percent) <= 50):
+        return {"ok": False, "error": "invalid_rake"}
+
+    amt = int(base_stake)
+    uid = int(host_user_id)
+    mplayers = int(max_players)
+    rake_pct = int(rake_percent)
+    skey = str(session_key or "").strip()
+    gtype = str(game_type or "").strip()
+    if not skey or not gtype:
+        return {"ok": False, "error": "invalid_session"}
+
+    min_bet = max(_BET_GLOBAL_MIN_STAKE, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
+    max_bet = _policy_val(tier_policy, "max_bet", 25)
+    daily_cap = _policy_val(tier_policy, "daily_net_profit_cap", 120)
+    if amt < min_bet or amt > max_bet:
+        return {"ok": False, "error": "stake_out_of_range"}
+
+    now_utc = utcnow()
+    try:
+        async with _begin_immediate_session() as s:
+            user = (
+                await s.execute(select(User).where(User.telegram_id == uid))
+            ).scalar_one_or_none()
+            if user is None:
+                return {"ok": False, "error": "user_not_found"}
+            if bool(user.is_banned):
+                return {"ok": False, "error": "user_banned"}
+
+            stat = (
+                await s.execute(
+                    select(UserDailyBetStat).where(
+                        UserDailyBetStat.user_id == uid,
+                        UserDailyBetStat.day_key == str(day_key),
+                    )
+                )
+            ).scalar_one_or_none()
+            if stat is not None and int(stat.net_profit or 0) >= daily_cap:
+                return {"ok": False, "error": "daily_cap_reached"}
+
+            dup = await s.scalar(
+                select(BettingSession.id).where(BettingSession.session_key == skey).limit(1)
+            )
+            if dup is not None:
+                return {"ok": False, "error": "duplicate_session"}
+
+            open_lobby = (
+                await s.execute(
+                    select(BettingSession).where(
+                        BettingSession.host_user_id == uid,
+                        BettingSession.mode == "pvp",
+                        BettingSession.status == "lobby",
+                    )
+                )
+            ).scalar_one_or_none()
+            if open_lobby is not None:
+                age = (now_utc - _ensure_utc_dt(open_lobby.updated_at_utc)).total_seconds()
+                if age < stale_lobby_seconds:
+                    return {
+                        "ok": False,
+                        "error": "active_lobby_exists",
+                        "existing_session_id": open_lobby.id,
+                    }
+                await _refund_session_entries_in_tx(
+                    s, open_lobby, status="refunded", now_utc=now_utc
+                )
+                await s.flush()
+
+            pvp_count = await s.scalar(
+                select(func.count(BettingEntry.id))
+                .join(BettingSession, BettingEntry.session_id == BettingSession.id)
+                .where(
+                    BettingEntry.user_id == uid,
+                    BettingEntry.status == "locked",
+                    BettingSession.mode == "pvp",
+                    BettingSession.status.in_(["lobby", "active"]),
+                )
+            )
+            if int(pvp_count or 0) >= _BET_MAX_CONCURRENT_PVP:
+                return {"ok": False, "error": "max_pvp_reached"}
+
+            res_deb = await s.execute(
+                update(User)
+                .where(User.telegram_id == uid, User.loyalty_points >= amt)
+                .values(loyalty_points=User.loyalty_points - amt)
+                .returning(User.loyalty_points)
+            )
+            new_bal = res_deb.scalar_one_or_none()
+            if new_bal is None:
+                return {"ok": False, "error": "insufficient_balance"}
+
+            sess = BettingSession(
+                session_key=skey,
+                game_type=gtype,
+                mode="pvp",
+                host_user_id=uid,
+                inline_message_id=inline_message_id,
+                status="lobby",
+                max_players=mplayers,
+                base_stake=amt,
+                total_pot=amt,
+                rake_percent=rake_pct,
+                rake_burned=0,
+                payout_total=0,
+                created_at_utc=now_utc,
+                updated_at_utc=now_utc,
+            )
+            s.add(sess)
+            await s.flush()
+
+            entry = BettingEntry(
+                session_id=sess.id,
+                user_id=uid,
+                stake_amount=amt,
+                payout_amount=0,
+                status="locked",
+                created_at_utc=now_utc,
+            )
+            s.add(entry)
+            await s.flush()
+            return {
+                "ok": True,
+                "session": row_to_dict(sess),
+                "entry": row_to_dict(entry),
+                "balance": int(new_bal),
+            }
+    except IntegrityError:
+        return {"ok": False, "error": "duplicate_session"}
+
+
+async def join_pvp_betting_lobby(
+    session_id: int,
+    user_id: int,
+    tier_policy,
+    day_key: str,
+    stale_lobby_seconds: int = 300,
+) -> dict:
+    """ورود بازیکن به لابی PvP با گارد منقضی‌شدن لابی، سقف ظرفیت و کسر اتمیک."""
+    sid = int(session_id)
+    uid = int(user_id)
+    min_bet = max(_BET_GLOBAL_MIN_STAKE, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
+    max_bet = _policy_val(tier_policy, "max_bet", 25)
+    daily_cap = _policy_val(tier_policy, "daily_net_profit_cap", 120)
+    now_utc = utcnow()
+
+    try:
+        async with _begin_immediate_session() as s:
+            sess = await s.get(BettingSession, sid)
+            if sess is None or sess.mode != "pvp" or sess.status != "lobby":
+                return {"ok": False, "error": "lobby_not_open"}
+
+            age = (now_utc - _ensure_utc_dt(sess.updated_at_utc)).total_seconds()
+            if age >= stale_lobby_seconds:
+                await _refund_session_entries_in_tx(
+                    s, sess, status="refunded", now_utc=now_utc
+                )
+                return {"ok": False, "error": "lobby_expired"}
+
+            stake = int(sess.base_stake)
+            if stake < min_bet or stake > max_bet:
+                return {"ok": False, "error": "stake_out_of_range"}
+
+            user = (
+                await s.execute(select(User).where(User.telegram_id == uid))
+            ).scalar_one_or_none()
+            if user is None:
+                return {"ok": False, "error": "user_not_found"}
+            if bool(user.is_banned):
+                return {"ok": False, "error": "user_banned"}
+
+            stat = (
+                await s.execute(
+                    select(UserDailyBetStat).where(
+                        UserDailyBetStat.user_id == uid,
+                        UserDailyBetStat.day_key == str(day_key),
+                    )
+                )
+            ).scalar_one_or_none()
+            if stat is not None and int(stat.net_profit or 0) >= daily_cap:
+                return {"ok": False, "error": "daily_cap_reached"}
+
+            existing_ent = await s.scalar(
+                select(BettingEntry.id)
+                .where(
+                    BettingEntry.session_id == sid,
+                    BettingEntry.user_id == uid,
+                )
+                .limit(1)
+            )
+            if existing_ent is not None:
+                return {"ok": False, "error": "already_joined"}
+
+            locked_count = int(
+                (
+                    await s.scalar(
+                        select(func.count(BettingEntry.id)).where(
+                            BettingEntry.session_id == sid,
+                            BettingEntry.status == "locked",
+                        )
+                    )
+                )
+                or 0
+            )
+            if locked_count >= int(sess.max_players):
+                return {"ok": False, "error": "lobby_full"}
+
+            pvp_count = int(
+                (
+                    await s.scalar(
+                        select(func.count(BettingEntry.id))
+                        .join(BettingSession, BettingEntry.session_id == BettingSession.id)
+                        .where(
+                            BettingEntry.user_id == uid,
+                            BettingEntry.status == "locked",
+                            BettingSession.mode == "pvp",
+                            BettingSession.status.in_(["lobby", "active"]),
+                        )
+                    )
+                )
+                or 0
+            )
+            if pvp_count >= _BET_MAX_CONCURRENT_PVP:
+                return {"ok": False, "error": "max_pvp_reached"}
+
+            res_deb = await s.execute(
+                update(User)
+                .where(User.telegram_id == uid, User.loyalty_points >= stake)
+                .values(loyalty_points=User.loyalty_points - stake)
+                .returning(User.loyalty_points)
+            )
+            new_bal = res_deb.scalar_one_or_none()
+            if new_bal is None:
+                return {"ok": False, "error": "insufficient_balance"}
+
+            entry = BettingEntry(
+                session_id=sid,
+                user_id=uid,
+                stake_amount=stake,
+                payout_amount=0,
+                status="locked",
+                created_at_utc=now_utc,
+            )
+            s.add(entry)
+            sess.total_pot = int(sess.total_pot or 0) + stake
+            sess.updated_at_utc = now_utc
+            await s.flush()
+            return {
+                "ok": True,
+                "session": row_to_dict(sess),
+                "entry": row_to_dict(entry),
+                "balance": int(new_bal),
+                "players_count": locked_count + 1,
+            }
+    except IntegrityError:
+        return {"ok": False, "error": "already_joined"}
+
+
+async def touch_betting_session(session_id: int) -> None:
+    """به‌روزرسانی `updated_at_utc` برای جلوگیری از منقضی‌شدن جلسه فعال."""
+    async with _session() as s:
+        await s.execute(
+            update(BettingSession)
+            .where(BettingSession.id == int(session_id))
+            .values(updated_at_utc=utcnow())
+        )
+
+
+async def add_bet_stake(session_id: int, user_id: int, extra_amount: int) -> dict:
+    """دو برابر کردن شرط (Double Down) منحصراً در PvE فعال و دقیقاً یک بار به اندازه `base_stake`."""
+    if isinstance(extra_amount, bool) or int(extra_amount) <= 0:
+        return {"ok": False, "error": "invalid_amount"}
+    sid = int(session_id)
+    uid = int(user_id)
+    extra = int(extra_amount)
+    now_utc = utcnow()
+
+    async with _begin_immediate_session() as s:
+        sess = await s.get(BettingSession, sid)
+        if sess is None or sess.mode != "pve" or sess.status != "active":
+            return {"ok": False, "error": "invalid_session_state"}
+
+        entry = (
+            await s.execute(
+                select(BettingEntry).where(
+                    BettingEntry.session_id == sid,
+                    BettingEntry.user_id == uid,
+                    BettingEntry.status == "locked",
+                )
+            )
+        ).scalar_one_or_none()
+        if entry is None:
+            return {"ok": False, "error": "entry_not_found"}
+
+        if int(entry.stake_amount) != int(sess.base_stake) or extra != int(sess.base_stake):
+            return {"ok": False, "error": "double_down_not_allowed"}
+
+        res_deb = await s.execute(
+            update(User)
+            .where(User.telegram_id == uid, User.loyalty_points >= extra)
+            .values(loyalty_points=User.loyalty_points - extra)
+            .returning(User.loyalty_points)
+        )
+        new_bal = res_deb.scalar_one_or_none()
+        if new_bal is None:
+            return {"ok": False, "error": "insufficient_balance"}
+
+        entry.stake_amount = int(entry.stake_amount) + extra
+        sess.total_pot = int(sess.total_pot or 0) + extra
+        sess.updated_at_utc = now_utc
+        await s.flush()
+        return {
+            "ok": True,
+            "session": row_to_dict(sess),
+            "entry": row_to_dict(entry),
+            "balance": int(new_bal),
+        }
+
+
+async def activate_pvp_betting_session(session_id: int, min_players: int = 2) -> dict:
+    """تبدیل اتمیک لابی PvP به حالت active پس از حضور حداقل تعداد بازیکن."""
+    if isinstance(min_players, bool) or int(min_players) < 2:
+        return {"ok": False, "error": "invalid_min_players"}
+    sid = int(session_id)
+    now_utc = utcnow()
+
+    async with _begin_immediate_session() as s:
+        sess = await s.get(BettingSession, sid)
+        if sess is None or sess.mode != "pvp" or sess.status != "lobby":
+            return {"ok": False, "error": "not_in_lobby"}
+
+        locked_count = int(
+            (
+                await s.scalar(
+                    select(func.count(BettingEntry.id)).where(
+                        BettingEntry.session_id == sid,
+                        BettingEntry.status == "locked",
+                    )
+                )
+            )
+            or 0
+        )
+        if locked_count < int(min_players):
+            return {"ok": False, "error": "not_enough_players"}
+
+        res = await s.execute(
+            update(BettingSession)
+            .where(
+                BettingSession.id == sid,
+                BettingSession.mode == "pvp",
+                BettingSession.status == "lobby",
+            )
+            .values(status="active", updated_at_utc=now_utc)
+        )
+        if res.rowcount != 1:
+            return {"ok": False, "error": "not_in_lobby"}
+
+        await s.refresh(sess)
+        return {"ok": True, "session": row_to_dict(sess)}
+
+
+async def settle_pve_session(
+    session_id: int,
+    raw_payout: int,
+    max_payout_cap: int,
+    day_key: str,
+) -> dict:
+    """تسویه اتمیک PvE با سقف پرداخت، محاسبه دقیق سود خالص (حتی پس از Double Down) و ضدپرداخت مضاعف."""
+    if isinstance(raw_payout, bool) or int(raw_payout) < 0:
+        return {"ok": False, "error": "invalid_payout"}
+    sid = int(session_id)
+    payout = max(0, min(int(raw_payout), max(0, int(max_payout_cap))))
+    now_utc = utcnow()
+
+    async with _begin_immediate_session() as s:
+        res = await s.execute(
+            update(BettingSession)
+            .where(
+                BettingSession.id == sid,
+                BettingSession.mode == "pve",
+                BettingSession.status == "active",
+            )
+            .values(
+                status="settled",
+                payout_total=payout,
+                updated_at_utc=now_utc,
+                settled_at_utc=now_utc,
+            )
+        )
+        if res.rowcount != 1:
+            return {"ok": False, "error": "already_settled_or_invalid"}
+
+        sess = await s.get(BettingSession, sid)
+        entry = (
+            await s.execute(
+                select(BettingEntry).where(
+                    BettingEntry.session_id == sid,
+                    BettingEntry.status == "locked",
+                )
+            )
+        ).scalar_one_or_none()
+        if sess is None or entry is None:
+            raise RuntimeError(f"Corrupt PvE session {sid}: missing locked entry")
+
+        stake = int(entry.stake_amount)
+        uid = int(entry.user_id)
+        sess.winner_user_id = uid if payout > 0 else None
+        entry.status = "settled"
+        entry.payout_amount = payout
+        entry.settled_at_utc = now_utc
+
+        if payout > 0:
+            await s.execute(
+                update(User)
+                .where(User.telegram_id == uid)
+                .values(loyalty_points=User.loyalty_points + payout)
+            )
+
+        await _upsert_daily_bet_stat_in_tx(
+            s,
+            uid,
+            str(day_key),
+            games_delta=1,
+            wagered_delta=stake,
+            payout_delta=payout,
+            net_profit_delta=payout - stake,
+            rake_delta=0,
+        )
+        await s.flush()
+        return {
+            "ok": True,
+            "session": row_to_dict(sess),
+            "payout": payout,
+            "stake": stake,
+            "net_profit": payout - stake,
+        }
+
+
+async def settle_pvp_session(
+    session_id: int,
+    winner_user_id: int,
+    day_key: str,
+) -> dict:
+    """تسویه اتمیک PvP با کسر کارمزد از پات کل و ثبت rake_paid روی برنده."""
+    sid = int(session_id)
+    win_uid = int(winner_user_id)
+    now_utc = utcnow()
+
+    async with _begin_immediate_session() as s:
+        sess = await s.get(BettingSession, sid)
+        if sess is None or sess.mode != "pvp" or sess.status != "active":
+            return {"ok": False, "error": "already_settled_or_invalid"}
+
+        entries = list(
+            (
+                await s.execute(
+                    select(BettingEntry).where(
+                        BettingEntry.session_id == sid,
+                        BettingEntry.status == "locked",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not any(int(e.user_id) == win_uid for e in entries):
+            return {"ok": False, "error": "winner_not_participant"}
+
+        total_pot = int(sess.total_pot or 0)
+        rake_pct = int(sess.rake_percent or 0)
+        rake = (total_pot * rake_pct) // 100
+        if rake_pct > 0 and total_pot >= 10:
+            rake = max(1, rake)
+        net_payout = max(0, total_pot - rake)
+
+        res = await s.execute(
+            update(BettingSession)
+            .where(
+                BettingSession.id == sid,
+                BettingSession.mode == "pvp",
+                BettingSession.status == "active",
+            )
+            .values(
+                status="settled",
+                winner_user_id=win_uid,
+                rake_burned=rake,
+                payout_total=net_payout,
+                updated_at_utc=now_utc,
+                settled_at_utc=now_utc,
+            )
+        )
+        if res.rowcount != 1:
+            return {"ok": False, "error": "already_settled_or_invalid"}
+
+        if net_payout > 0:
+            await s.execute(
+                update(User)
+                .where(User.telegram_id == win_uid)
+                .values(loyalty_points=User.loyalty_points + net_payout)
+            )
+
+        for ent in entries:
+            stake = int(ent.stake_amount or 0)
+            is_win = int(ent.user_id) == win_uid
+            pay_amt = net_payout if is_win else 0
+            ent.status = "settled"
+            ent.payout_amount = pay_amt
+            ent.settled_at_utc = now_utc
+            await _upsert_daily_bet_stat_in_tx(
+                s,
+                int(ent.user_id),
+                str(day_key),
+                games_delta=1,
+                wagered_delta=stake,
+                payout_delta=pay_amt,
+                net_profit_delta=pay_amt - stake,
+                rake_delta=rake if is_win else 0,
+            )
+
+        await s.flush()
+        return {
+            "ok": True,
+            "session_id": sid,
+            "winner_user_id": win_uid,
+            "total_pot": total_pot,
+            "rake_burned": rake,
+            "payout": net_payout,
+        }
+
+
+async def refund_betting_session(session_id: int, status: str = "refunded") -> dict:
+    """بازپرداخت اتمیک کل جلسه (`refunded` یا `cancelled`) بدون دستکاری `net_profit`."""
+    if status not in ("refunded", "cancelled"):
+        return {"ok": False, "error": "invalid_refund_status"}
+    sid = int(session_id)
+    now_utc = utcnow()
+
+    async with _begin_immediate_session() as s:
+        res = await s.execute(
+            update(BettingSession)
+            .where(
+                BettingSession.id == sid,
+                BettingSession.status.in_(["lobby", "active"]),
+            )
+            .values(status=status, updated_at_utc=now_utc, settled_at_utc=now_utc)
+        )
+        if res.rowcount != 1:
+            return {"ok": False, "error": "already_closed"}
+
+        sess = await s.get(BettingSession, sid)
+        if sess is None:
+            return {"ok": False, "error": "not_found"}
+        cnt, ref_coins = await _refund_session_entries_in_tx(
+            s, sess, status=status, now_utc=now_utc
+        )
+        await s.flush()
+        return {
+            "ok": True,
+            "session_id": sid,
+            "status": status,
+            "refunded_entries": cnt,
+            "refunded_coins": ref_coins,
+        }
+
+
+async def refund_single_lobby_entry(session_id: int, user_id: int) -> dict:
+    """خروج ایمن بازیکن غیرمیزبان از لابی باز و حذف رکورد entry برای امکان ورود مجدد."""
+    sid = int(session_id)
+    uid = int(user_id)
+    now_utc = utcnow()
+
+    async with _begin_immediate_session() as s:
+        sess = await s.get(BettingSession, sid)
+        if sess is None or sess.mode != "pvp" or sess.status != "lobby":
+            return {"ok": False, "error": "lobby_not_open"}
+        if uid == int(sess.host_user_id):
+            return {"ok": False, "error": "host_must_cancel_lobby"}
+
+        entry = (
+            await s.execute(
+                select(BettingEntry).where(
+                    BettingEntry.session_id == sid,
+                    BettingEntry.user_id == uid,
+                    BettingEntry.status == "locked",
+                )
+            )
+        ).scalar_one_or_none()
+        if entry is None:
+            return {"ok": False, "error": "entry_not_found"}
+
+        amt = int(entry.stake_amount or 0)
+        if amt > 0:
+            await s.execute(
+                update(User)
+                .where(User.telegram_id == uid)
+                .values(loyalty_points=User.loyalty_points + amt)
+            )
+        sess.total_pot = max(0, int(sess.total_pot or 0) - amt)
+        sess.updated_at_utc = now_utc
+        await s.delete(entry)
+        await s.flush()
+        return {"ok": True, "session_id": sid, "refunded_coins": amt}
+
+
+async def refund_stale_pvp_lobbies(max_age_seconds: int = 300) -> int:
+    """بازپرداخت خودکار لابی‌های PvP منقضی‌شده و بازگرداندن تعداد جلسات بازپرداخت‌شده."""
+    now_utc = utcnow()
+    cutoff = now_utc - timedelta(seconds=int(max_age_seconds))
+    async with _begin_immediate_session() as s:
+        rows = list(
+            (
+                await s.execute(
+                    select(BettingSession).where(
+                        BettingSession.mode == "pvp",
+                        BettingSession.status == "lobby",
+                        BettingSession.updated_at_utc <= cutoff,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        count = 0
+        for sess in rows:
+            await _refund_session_entries_in_tx(
+                s, sess, status="refunded", now_utc=now_utc
+            )
+            count += 1
+        return count
+
+
+async def refund_stale_active_pvp_sessions(max_age_seconds: int = 900) -> int:
+    """بازپرداخت خودکار بازی‌های PvP فعال و رهاشده بیش از حد مجاز."""
+    now_utc = utcnow()
+    cutoff = now_utc - timedelta(seconds=int(max_age_seconds))
+    async with _begin_immediate_session() as s:
+        rows = list(
+            (
+                await s.execute(
+                    select(BettingSession).where(
+                        BettingSession.mode == "pvp",
+                        BettingSession.status == "active",
+                        BettingSession.updated_at_utc <= cutoff,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        count = 0
+        for sess in rows:
+            await _refund_session_entries_in_tx(
+                s, sess, status="refunded", now_utc=now_utc
+            )
+            count += 1
+        return count
+
+
+async def recover_interrupted_betting_sessions(
+    stale_pve_seconds: int = 600,
+    day_key: str | None = None,
+) -> dict:
+    """
+    بازیابی ایمن جلسات شرط‌بندی باز مانده پس از ری‌استارت سرور:
+    • تمام لابی‌ها و PvPهای فعال -> بازپرداخت کامل
+    • PvE فعال < ۱۰ دقیقه -> بازپرداخت (قطع ناگهانی وسط بازی)
+    • PvE فعال >= ۱۰ دقیقه -> جریمه (از قبل رها شده بود)
+    """
+    now_utc = utcnow()
+    dk = str(day_key or now_utc.astimezone(_TEHRAN_FIXED_TZ).strftime("%Y-%m-%d"))
+    refunded_sessions = 0
+    forfeited_stale_pve = 0
+    refunded_coins = 0
+
+    async with _begin_immediate_session() as s:
+        rows = list(
+            (
+                await s.execute(
+                    select(BettingSession).where(
+                        BettingSession.status.in_(["lobby", "active"])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for sess in rows:
+            if sess.status == "lobby" or sess.mode == "pvp":
+                _, coins = await _refund_session_entries_in_tx(
+                    s, sess, status="refunded", now_utc=now_utc
+                )
+                refunded_sessions += 1
+                refunded_coins += coins
+            elif sess.mode == "pve" and sess.status == "active":
+                age = (now_utc - _ensure_utc_dt(sess.updated_at_utc)).total_seconds()
+                if age < stale_pve_seconds:
+                    _, coins = await _refund_session_entries_in_tx(
+                        s, sess, status="refunded", now_utc=now_utc
+                    )
+                    refunded_sessions += 1
+                    refunded_coins += coins
+                else:
+                    await _forfeit_pve_session_in_tx(
+                        s, sess, day_key=dk, now_utc=now_utc
+                    )
+                    forfeited_stale_pve += 1
+
+    logger.info(
+        "Betting recovery: refunded_sessions=%d, forfeited_stale_pve=%d, refunded_coins=%d",
+        refunded_sessions,
+        forfeited_stale_pve,
+        refunded_coins,
+    )
+    return {
+        "refunded_sessions": refunded_sessions,
+        "forfeited_stale_pve": forfeited_stale_pve,
+        "refunded_coins": refunded_coins,
+    }

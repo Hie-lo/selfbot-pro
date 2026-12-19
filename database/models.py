@@ -765,3 +765,110 @@ class ContentPoolConfig(Base):
     updated_at_utc: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
+
+
+class BettingSession(Base):
+    __tablename__ = "betting_sessions"
+    __table_args__ = (
+        Index(
+            "uq_active_pve_per_user",
+            "host_user_id",
+            unique=True,
+            sqlite_where=sa_text("mode = 'pve' AND status = 'active'"),
+        ),
+        Index(
+            "uq_open_pvp_lobby_per_host",
+            "host_user_id",
+            unique=True,
+            sqlite_where=sa_text("mode = 'pvp' AND status = 'lobby'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_key: Mapped[str] = mapped_column(
+        String(24), unique=True, index=True, nullable=False
+    )
+    game_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)
+    host_user_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    inline_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="lobby", server_default="lobby", index=True, nullable=False
+    )
+    max_players: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    base_stake: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_pot: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    rake_percent: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    rake_burned: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    winner_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    payout_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    created_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
+    updated_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
+    settled_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+
+
+class BettingEntry(Base):
+    __tablename__ = "betting_entries"
+    __table_args__ = (
+        UniqueConstraint("session_id", "user_id", name="uq_bet_entry_session_user"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("betting_sessions.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    stake_amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    payout_amount: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), default="locked", server_default="locked", nullable=False
+    )
+    created_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
+    settled_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+
+
+class UserDailyBetStat(Base):
+    __tablename__ = "user_daily_bet_stats"
+    __table_args__ = (
+        UniqueConstraint("user_id", "day_key", name="uq_bet_daily_user_day"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    day_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    games_played: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    total_wagered: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    total_payout: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    net_profit: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    rake_paid: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
