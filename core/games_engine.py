@@ -1263,6 +1263,395 @@ def unregister_blackjack_game(session_id: int) -> BlackjackGame | None:
 
 
 # ═══════════════════════════════════════════════════
+# موتور خالص بالا یا پایین (Hi-Lo PvE با حساب دقیق گویا)
+# ═══════════════════════════════════════════════════
+
+HILO_RANK_LABELS: dict[int, str] = {
+    1: "A",
+    2: "2",
+    3: "3",
+    4: "4",
+    5: "5",
+    6: "6",
+    7: "7",
+    8: "8",
+    9: "9",
+    10: "10",
+    11: "J",
+    12: "Q",
+    13: "K",
+}
+HILO_MAX_STEPS: int = 12
+MAX_HILO_GAMES: int = 1000
+HILO_STALE_SECONDS: float = 900.0
+
+
+def format_hilo_card(rank: int, suit: str) -> str:
+    return f"{HILO_RANK_LABELS.get(int(rank), str(rank))}{suit}"
+
+
+def valid_hilo_actions(rank: int) -> tuple[str, ...]:
+    """اکشن‌های مجاز برای جلوگیری از تقسیم بر صفر در لبه‌ها (A و K)."""
+    r = int(rank)
+    if r == 1:
+        return ("hi", "eq")
+    if r == 13:
+        return ("lo", "eq")
+    return ("hi", "lo")
+
+
+def hilo_winning_ranks_count(rank: int, action: str) -> int:
+    """تعداد رتبه‌های برنده از ۱۳ کارت مستقل."""
+    r = int(rank)
+    act = str(action)
+    if r == 1:
+        if act == "hi":
+            return 12
+        if act == "eq":
+            return 1
+    elif r == 13:
+        if act == "lo":
+            return 12
+        if act == "eq":
+            return 1
+    elif 2 <= r <= 12:
+        if act == "hi":
+            return 13 - r
+        if act == "lo":
+            return r - 1
+    raise ValueError(f"Invalid Hi-Lo action {action!r} for rank {rank}")
+
+
+@dataclass
+class HiLoGame:
+    session_id: int
+    host_user_id: int
+    host_name: str
+    base_stake: int
+    max_payout_cap: int
+    current_card: tuple[int, str]
+    history: list[tuple[int, str]] = field(default_factory=list)
+    prob_num: int = 1
+    prob_den: int = 1
+    steps: int = 0
+    busted: bool = False
+    cashed_out: bool = False
+    finished: bool = False
+    settled: bool = False
+    payout: int = 0
+    last_action: str = ""
+    last_drawn: tuple[int, str] | None = None
+    created_at: float = 0.0
+    last_activity_at: float = 0.0
+    host_gender: str | None = None
+
+    def __post_init__(self) -> None:
+        now = time.monotonic()
+        if self.created_at <= 0.0:
+            self.created_at = now
+        if self.last_activity_at <= 0.0:
+            self.last_activity_at = self.created_at
+        if not self.history and self.current_card:
+            self.history = [self.current_card]
+
+    @property
+    def current_rank(self) -> int:
+        return int(self.current_card[0])
+
+    @property
+    def current_payout(self) -> int:
+        if self.steps <= 0 or self.base_stake <= 0:
+            return 0
+        raw = (int(self.base_stake) * 93 * int(self.prob_den)) // (100 * int(self.prob_num))
+        return min(int(self.max_payout_cap), raw)
+
+    def preview_next_payout(self, action: str) -> int:
+        w = hilo_winning_ranks_count(self.current_rank, action)
+        raw = (int(self.base_stake) * 93 * int(self.prob_den) * 13) // (
+            100 * int(self.prob_num) * w
+        )
+        return min(int(self.max_payout_cap), raw)
+
+    @classmethod
+    def create_new(
+        cls,
+        *,
+        session_id: int,
+        host_user_id: int,
+        host_name: str,
+        base_stake: int,
+        max_payout_cap: int,
+        now_mono: float | None = None,
+        host_gender: str | None = None,
+    ) -> "HiLoGame":
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        first = (_RNG.randint(1, 13), _RNG.choice(BLACKJACK_SUITS))
+        return cls(
+            session_id=int(session_id),
+            host_user_id=int(host_user_id),
+            host_name=str(host_name or "بازیکن"),
+            base_stake=int(base_stake),
+            max_payout_cap=max(1, int(max_payout_cap)),
+            current_card=first,
+            history=[first],
+            created_at=now,
+            last_activity_at=now,
+            host_gender=host_gender,
+        )
+
+    def guess(
+        self,
+        action: str,
+        *,
+        drawn_card: tuple[int, str] | None = None,
+    ) -> tuple[bool, str, bool]:
+        """خروجی: `(survived, kind ['survived'|'auto_cashout'|'busted'|'invalid'], ended)`."""
+        if self.finished or self.settled:
+            return False, "invalid", True
+        cur_r = self.current_rank
+        if action not in valid_hilo_actions(cur_r):
+            return False, "invalid", False
+
+        w = hilo_winning_ranks_count(cur_r, action)
+        nxt = (
+            drawn_card
+            if drawn_card is not None
+            else (_RNG.randint(1, 13), _RNG.choice(BLACKJACK_SUITS))
+        )
+        nxt_r = int(nxt[0])
+        nxt_card = (nxt_r, str(nxt[1]))
+        self.last_action = action
+        self.last_drawn = nxt_card
+        self.history.append(nxt_card)
+        self.last_activity_at = time.monotonic()
+
+        if action == "hi":
+            won = nxt_r > cur_r
+        elif action == "lo":
+            won = nxt_r < cur_r
+        else:
+            won = nxt_r == cur_r
+
+        if not won:
+            self.busted = True
+            self.finished = True
+            self.payout = 0
+            return False, "busted", True
+
+        self.prob_num *= w
+        self.prob_den *= 13
+        g_div = math.gcd(self.prob_num, self.prob_den)
+        self.prob_num //= g_div
+        self.prob_den //= g_div
+        self.steps += 1
+        self.current_card = nxt_card
+
+        cur_pay = self.current_payout
+        if self.steps >= HILO_MAX_STEPS or cur_pay >= self.max_payout_cap:
+            self.cashed_out = True
+            self.finished = True
+            self.payout = cur_pay
+            return True, "auto_cashout", True
+
+        return True, "survived", False
+
+    def cashout(self) -> int:
+        if self.finished or self.settled or self.steps < 1:
+            return 0
+        self.payout = self.current_payout
+        self.cashed_out = True
+        self.finished = True
+        self.last_activity_at = time.monotonic()
+        return self.payout
+
+
+_hilo_games: dict[int, HiLoGame] = {}
+
+
+def evict_expired_hilo_games(now_mono: float | None = None) -> int:
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    stale_sids = [
+        sid
+        for sid, gm in _hilo_games.items()
+        if gm.settled or (now - gm.last_activity_at) >= HILO_STALE_SECONDS
+    ]
+    for sid in stale_sids:
+        _hilo_games.pop(sid, None)
+    removed = len(stale_sids)
+    while len(_hilo_games) >= MAX_HILO_GAMES:
+        oldest_sid = min(_hilo_games, key=lambda k: _hilo_games[k].last_activity_at)
+        _hilo_games.pop(oldest_sid, None)
+        removed += 1
+    return removed
+
+
+def register_hilo_game(game: HiLoGame, now_mono: float | None = None) -> HiLoGame:
+    evict_expired_hilo_games(now_mono)
+    _hilo_games[int(game.session_id)] = game
+    return game
+
+
+def get_hilo_game(session_id: int, now_mono: float | None = None) -> HiLoGame | None:
+    evict_expired_hilo_games(now_mono)
+    return _hilo_games.get(int(session_id))
+
+
+def unregister_hilo_game(session_id: int) -> HiLoGame | None:
+    return _hilo_games.pop(int(session_id), None)
+
+
+# ═══════════════════════════════════════════════════
+# موتور خالص پل شیشه‌ای (Glass Bridge PvE)
+# ═══════════════════════════════════════════════════
+
+GLASS_BRIDGE_MAX_STEPS: int = 8
+MAX_BRIDGE_GAMES: int = 1000
+BRIDGE_STALE_SECONDS: float = 900.0
+
+
+def calc_glass_bridge_payout(stake: int, steps: int, max_payout_cap: int) -> int:
+    """محاسبه دقیق برد پل شیشه‌ای (۹۳٪ RTP، بدون خطای اعشار، کلمپ سقف سطح)."""
+    s_amt = int(stake)
+    k = int(steps)
+    if s_amt <= 0 or k <= 0:
+        return 0
+    cap = max(1, int(max_payout_cap))
+    raw = (s_amt * 93 * (1 << k)) // 100
+    return min(cap, raw)
+
+
+@dataclass
+class GlassBridgeGame:
+    session_id: int
+    host_user_id: int
+    host_name: str
+    base_stake: int
+    max_payout_cap: int
+    safe_path: tuple[str, ...]
+    choices: list[str] = field(default_factory=list)
+    steps: int = 0
+    busted: bool = False
+    cashed_out: bool = False
+    finished: bool = False
+    settled: bool = False
+    payout: int = 0
+    created_at: float = 0.0
+    last_activity_at: float = 0.0
+    host_gender: str | None = None
+
+    def __post_init__(self) -> None:
+        now = time.monotonic()
+        if self.created_at <= 0.0:
+            self.created_at = now
+        if self.last_activity_at <= 0.0:
+            self.last_activity_at = self.created_at
+
+    @property
+    def current_payout(self) -> int:
+        return calc_glass_bridge_payout(self.base_stake, self.steps, self.max_payout_cap)
+
+    @property
+    def next_step_payout(self) -> int:
+        nxt = min(GLASS_BRIDGE_MAX_STEPS, self.steps + 1)
+        return calc_glass_bridge_payout(self.base_stake, nxt, self.max_payout_cap)
+
+    @classmethod
+    def create_new(
+        cls,
+        *,
+        session_id: int,
+        host_user_id: int,
+        host_name: str,
+        base_stake: int,
+        max_payout_cap: int,
+        now_mono: float | None = None,
+        host_gender: str | None = None,
+    ) -> "GlassBridgeGame":
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        path = tuple(_RNG.choice(("l", "r")) for _ in range(GLASS_BRIDGE_MAX_STEPS))
+        return cls(
+            session_id=int(session_id),
+            host_user_id=int(host_user_id),
+            host_name=str(host_name or "بازیکن"),
+            base_stake=int(base_stake),
+            max_payout_cap=max(1, int(max_payout_cap)),
+            safe_path=path,
+            created_at=now,
+            last_activity_at=now,
+            host_gender=host_gender,
+        )
+
+    def step(self, side: str) -> tuple[bool, str, bool]:
+        """خروجی: `(survived, kind ['survived'|'auto_cashout'|'busted'|'invalid'], ended)`."""
+        if self.finished or self.settled or self.steps >= GLASS_BRIDGE_MAX_STEPS:
+            return False, "invalid", True
+        if side not in ("l", "r"):
+            return False, "invalid", False
+
+        self.choices.append(side)
+        self.last_activity_at = time.monotonic()
+        if side != self.safe_path[self.steps]:
+            self.busted = True
+            self.finished = True
+            self.payout = 0
+            return False, "busted", True
+
+        self.steps += 1
+        cur_pay = self.current_payout
+        if self.steps >= GLASS_BRIDGE_MAX_STEPS or cur_pay >= self.max_payout_cap:
+            self.cashed_out = True
+            self.finished = True
+            self.payout = cur_pay
+            return True, "auto_cashout", True
+
+        return True, "survived", False
+
+    def cashout(self) -> int:
+        if self.finished or self.settled or self.steps < 1:
+            return 0
+        self.payout = self.current_payout
+        self.cashed_out = True
+        self.finished = True
+        self.last_activity_at = time.monotonic()
+        return self.payout
+
+
+_bridge_games: dict[int, GlassBridgeGame] = {}
+
+
+def evict_expired_bridge_games(now_mono: float | None = None) -> int:
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    stale_sids = [
+        sid
+        for sid, gm in _bridge_games.items()
+        if gm.settled or (now - gm.last_activity_at) >= BRIDGE_STALE_SECONDS
+    ]
+    for sid in stale_sids:
+        _bridge_games.pop(sid, None)
+    removed = len(stale_sids)
+    while len(_bridge_games) >= MAX_BRIDGE_GAMES:
+        oldest_sid = min(_bridge_games, key=lambda k: _bridge_games[k].last_activity_at)
+        _bridge_games.pop(oldest_sid, None)
+        removed += 1
+    return removed
+
+
+def register_bridge_game(game: GlassBridgeGame, now_mono: float | None = None) -> GlassBridgeGame:
+    evict_expired_bridge_games(now_mono)
+    _bridge_games[int(game.session_id)] = game
+    return game
+
+
+def get_bridge_game(session_id: int, now_mono: float | None = None) -> GlassBridgeGame | None:
+    evict_expired_bridge_games(now_mono)
+    return _bridge_games.get(int(session_id))
+
+
+def unregister_bridge_game(session_id: int) -> GlassBridgeGame | None:
+    return _bridge_games.pop(int(session_id), None)
+
+
+# ═══════════════════════════════════════════════════
 # رجیستری محدود و امن بازی‌ها با TTL و قفل ساخت
 # ═══════════════════════════════════════════════════
 

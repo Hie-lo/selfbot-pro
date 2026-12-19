@@ -42,10 +42,14 @@ from core.betting_engine import (
 )
 from core.economy_config import get_tier_economy, tehran_day_key
 from core.games_engine import (
+    GLASS_BRIDGE_MAX_STEPS,
+    HILO_MAX_STEPS,
     MINES_BETS,
     MINES_COUNTS,
     BlackjackGame,
     Connect4Game,
+    GlassBridgeGame,
+    HiLoGame,
     MinesGame,
     PlayerInfo,
     RpsGame,
@@ -55,17 +59,25 @@ from core.games_engine import (
     calc_mines_payout,
     dealer_visible_score,
     eval_blackjack_hand,
+    format_hilo_card,
     get_blackjack_game,
+    get_bridge_game,
     get_creation_lock,
     get_game,
     get_game_by_msg_key,
+    get_hilo_game,
     is_msg_cancelled,
     mark_msg_cancelled,
     new_game_id,
     register_blackjack_game,
+    register_bridge_game,
     register_game,
+    register_hilo_game,
     unregister_blackjack_game,
+    unregister_bridge_game,
     unregister_game,
+    unregister_hilo_game,
+    valid_hilo_actions,
 )
 from database import db
 
@@ -74,7 +86,7 @@ logger = logging.getLogger("bot.inline_games")
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 INLINE_GAME_FILTER_PATTERN = re.compile(
-    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|شرط)(?:\s|$)",
+    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|شرط)(?:\s|$)",
     re.IGNORECASE,
 )
 
@@ -906,34 +918,236 @@ def render_blackjack_card(
     return "\n".join(lines), kb_fin
 
 
+_PVE_ARTICLE_SPECS: dict[str, dict[str, str]] = {
+    "blackjack": {
+        "picker_label": "بلک‌جک",
+        "title": "🃏 بلک‌جک شرطی (۲۱)",
+        "desc": "تک‌نفره علیه بانک • برد تا ۲.۲ برابر 🪙",
+        "tags": "بلک بلکجک جک 21 ۲۱ blackjack bj شرط",
+        "id_prefix": "gm-bj",
+    },
+    "hilo": {
+        "picker_label": "بالا یا پایین",
+        "title": "📈 بالا یا پایین شرطی",
+        "desc": "تک‌نفره • حدس کارت بعدی با ضریب پلکانی 🪙",
+        "tags": "بالا پایین کارت hilo hl شرط",
+        "id_prefix": "gm-hl",
+    },
+    "bridge": {
+        "picker_label": "پل شیشه‌ای",
+        "title": "🌉 پل شیشه‌ای شرطی",
+        "desc": "تک‌نفره • عبور از ۸ پله شیشه‌ای با برداشت در هر مرحله 🪙",
+        "tags": "پل شیشه شیشه‌ای bridge glass شرط",
+        "id_prefix": "gm-br",
+    },
+}
+
+
+def render_hilo_card(
+    g: HiLoGame,
+    *,
+    final_balance: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """رندر کارت زنده یا پایانی بالا یا پایین با رعایت کامل HTML و BiDi فارسی."""
+    owner = sanitize_display_name(g.host_name, gender=g.host_gender)
+    cur_card = format_hilo_card(*g.current_card)
+    hist_slice = g.history[-8:]
+    hist_prefix = "... | " if len(g.history) > 8 else ""
+    hist_str = hist_prefix + " | ".join(format_hilo_card(r, s) for r, s in hist_slice)
+
+    if not g.finished:
+        lines = [
+            f"📈 <b>بالا یا پایین شرطی</b> • <b>{owner}</b>",
+            f"💰 شرط فعال: <code>{g.base_stake:,}</code> سکه • مرحله: <code>{g.steps}/{HILO_MAX_STEPS}</code>",
+            f"🃏 کارت فعلی: <code>{cur_card}</code>",
+        ]
+        if len(g.history) > 1:
+            lines.append(f"📜 کارت‌های قبلی: <code>{hist_str}</code>")
+        if g.steps > 0:
+            lines.append(f"🏦 برد قابل برداشت: <code>{g.current_payout:,}</code> سکه")
+        else:
+            lines.append("🎯 کارت بعدی بالاتر است یا پایین‌تر؟")
+
+        acts = valid_hilo_actions(g.current_rank)
+        act_buttons = []
+        for act in acts:
+            nxt_pay = g.preview_next_payout(act)
+            if act == "hi":
+                act_buttons.append(
+                    styled_button(
+                        f"⬆️ بالاتر ({nxt_pay:,} 🪙)",
+                        callback_data=f"bet:hl:hi:{g.session_id}:{g.steps}",
+                        style="primary",
+                    )
+                )
+            elif act == "lo":
+                act_buttons.append(
+                    styled_button(
+                        f"⬇️ پایین‌تر ({nxt_pay:,} 🪙)",
+                        callback_data=f"bet:hl:lo:{g.session_id}:{g.steps}",
+                        style="danger",
+                    )
+                )
+            else:
+                act_buttons.append(
+                    styled_button(
+                        f"🔁 مساوی ({nxt_pay:,} 🪙)",
+                        callback_data=f"bet:hl:eq:{g.session_id}:{g.steps}",
+                        style="primary",
+                    )
+                )
+        kb_rows: list[list] = [act_buttons]
+        if g.steps >= 1:
+            kb_rows.append([
+                styled_button(
+                    f"💰 برداشت {g.current_payout:,} سکه",
+                    callback_data=f"bet:hl:co:{g.session_id}:{g.steps}",
+                    style="success",
+                )
+            ])
+        return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
+
+    lines = [
+        f"📈 <b>بالا یا پایین شرطی</b> • <b>{owner}</b>",
+        f"💰 شرط فعال: <code>{g.base_stake:,}</code> سکه • مرحله: <code>{g.steps}/{HILO_MAX_STEPS}</code>",
+        f"📜 کارت‌های دست: <code>{hist_str}</code>",
+        "",
+    ]
+    if g.cashed_out:
+        profit = g.payout - g.base_stake
+        if profit > 0:
+            lines.append(
+                f"🏆 <b>برداشت موفق!</b> سود: <code>+{profit:,}</code> سکه (کل: <code>{g.payout:,}</code>)"
+            )
+        else:
+            lines.append(
+                f"🤝 <b>بازگشت بدون تغییر!</b> مبلغ <code>{g.payout:,}</code> سکه تسویه شد."
+            )
+    else:
+        drawn_str = format_hilo_card(*g.last_drawn) if g.last_drawn else cur_card
+        lines.append(
+            f"💥 <b>اشتباه حدس زدی!</b> کارت جدید: <code>{drawn_str}</code> • باخت: <code>-{g.base_stake:,}</code> سکه"
+        )
+    if final_balance is not None:
+        lines.append(f"💳 موجودی: <code>{int(final_balance):,}</code> سکه")
+
+    kb_fin = InlineKeyboardMarkup([
+        [styled_button("📈 دست جدید", callback_data=f"bet:hl:new:{g.host_user_id}", style="success")]
+    ])
+    return "\n".join(lines), kb_fin
+
+
+def render_bridge_card(
+    g: GlassBridgeGame,
+    *,
+    final_balance: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """رندر کارت زنده یا پایانی پل شیشه‌ای با متن صریح چپ/راست و سازگار با RTL."""
+    owner = sanitize_display_name(g.host_name, gender=g.host_gender)
+    lines = [
+        f"🌉 <b>پل شیشه‌ای شرطی</b> • <b>{owner}</b>",
+        f"💰 شرط فعال: <code>{g.base_stake:,}</code> سکه • پله: <code>{g.steps}/{GLASS_BRIDGE_MAX_STEPS}</code>",
+    ]
+    if not g.finished and g.steps > 0:
+        lines.append(f"🏦 برد قابل برداشت: <code>{g.current_payout:,}</code> سکه")
+    lines.append("")
+
+    for idx in range(GLASS_BRIDGE_MAX_STEPS):
+        step_no = idx + 1
+        if idx < len(g.choices):
+            chosen_fa = "چپ" if g.choices[idx] == "l" else "راست"
+            safe_fa = "چپ" if g.safe_path[idx] == "l" else "راست"
+            if g.choices[idx] == g.safe_path[idx]:
+                lines.append(f"پله {step_no}: ✅ {chosen_fa}")
+            else:
+                lines.append(f"پله {step_no}: 💥 {chosen_fa} (امن: {safe_fa})")
+        elif not g.finished and idx == g.steps:
+            lines.append(f"پله {step_no}: ❓ نوبت تو (جایزه: <code>{g.next_step_payout:,}</code> سکه)")
+        elif g.finished:
+            safe_fa = "چپ" if g.safe_path[idx] == "l" else "راست"
+            lines.append(f"پله {step_no}: ⬜ امن: {safe_fa}")
+        else:
+            lines.append(f"پله {step_no}: ⬜ ⬜")
+
+    if not g.finished:
+        kb_rows: list[list] = [
+            [
+                styled_button("⬅️ شیشه چپ", callback_data=f"bet:br:l:{g.session_id}:{g.steps}", style="primary"),
+                styled_button("➡️ شیشه راست", callback_data=f"bet:br:r:{g.session_id}:{g.steps}", style="primary"),
+            ]
+        ]
+        if g.steps >= 1:
+            kb_rows.append([
+                styled_button(
+                    f"💰 برداشت {g.current_payout:,} سکه",
+                    callback_data=f"bet:br:co:{g.session_id}:{g.steps}",
+                    style="success",
+                )
+            ])
+        return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
+
+    lines.append("")
+    if g.cashed_out:
+        profit = g.payout - g.base_stake
+        if profit > 0:
+            lines.append(
+                f"🏆 <b>عبور موفق و برداشت!</b> سود: <code>+{profit:,}</code> سکه (کل: <code>{g.payout:,}</code>)"
+            )
+        else:
+            lines.append(
+                f"🤝 <b>بازگشت مبلغ!</b> <code>{g.payout:,}</code> سکه به حساب برگشت."
+            )
+    else:
+        lines.append(f"💥 <b>شیشه شکست!</b> باخت: <code>-{g.base_stake:,}</code> سکه")
+    if final_balance is not None:
+        lines.append(f"💳 موجودی: <code>{int(final_balance):,}</code> سکه")
+
+    kb_fin = InlineKeyboardMarkup([
+        [styled_button("🌉 دست جدید", callback_data=f"bet:br:new:{g.host_user_id}", style="success")]
+    ])
+    return "\n".join(lines), kb_fin
+
+
+def _pve_stake_article(
+    game_type: str,
+    actor: dict | None,
+    *,
+    daily_net_profit: int = 0,
+    bot_username: str = "selfer_pro_bot",
+) -> tuple[str, InlineQueryResultArticle]:
+    spec = _PVE_ARTICLE_SPECS[game_type]
+    t_card, kb_card = build_stake_picker_card(
+        game_type,
+        spec["picker_label"],
+        actor,
+        daily_net_profit=daily_net_profit,
+        bot_username=bot_username,
+    )
+    art_id = f"{spec['id_prefix']}-{actor['id']}" if actor is not None else f"{spec['id_prefix']}-guest"
+    desc = spec["desc"] if actor is not None else "برای شروع بازی شرطی در Xp ثبت‌نام کن"
+    return (
+        spec["tags"],
+        InlineQueryResultArticle(
+            id=art_id,
+            title=spec["title"],
+            description=desc,
+            input_message_content=InputTextMessageContent(t_card, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+            reply_markup=kb_card,
+        ),
+    )
+
+
 def _blackjack_article(
     actor: dict | None,
     *,
     daily_net_profit: int = 0,
     bot_username: str = "selfer_pro_bot",
 ) -> tuple[str, InlineQueryResultArticle]:
-    t_bj, kb_bj = build_stake_picker_card(
+    return _pve_stake_article(
         "blackjack",
-        "بلک‌جک",
         actor,
         daily_net_profit=daily_net_profit,
         bot_username=bot_username,
-    )
-    art_id = f"gm-bj-{actor['id']}" if actor is not None else "gm-bj-guest"
-    desc = (
-        "تک‌نفره علیه بانک • برد تا ۲.۲ برابر 🪙"
-        if actor is not None
-        else "برای شروع بازی شرطی در Xp ثبت‌نام کن"
-    )
-    return (
-        "بلک بلکجک جک 21 ۲۱ blackjack bj شرط",
-        InlineQueryResultArticle(
-            id=art_id,
-            title="🃏 بلک‌جک شرطی (۲۱)",
-            description=desc,
-            input_message_content=InputTextMessageContent(t_bj, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
-            reply_markup=kb_bj,
-        ),
     )
 
 
@@ -1024,20 +1238,22 @@ def _game_articles_for_user(
         ),
     ))
 
-    bj_actor = actor if actor is not None else {
+    pve_actor = actor if actor is not None else {
         "id": db_uid,
         "telegram_id": tg_id,
         "first_name": first_name,
         "loyalty_points": int(balance or 0),
         "tier_slug": {1: "starter", 2: "active", 3: "loyal", 4: "regular", 5: "pro", 6: "vip"}.get(int(tier_order), "starter"),
     }
-    items.append(
-        _blackjack_article(
-            bj_actor,
-            daily_net_profit=daily_bet_net_profit,
-            bot_username=bot_username,
+    for gt in ("blackjack", "hilo", "bridge"):
+        items.append(
+            _pve_stake_article(
+                gt,
+                pve_actor,
+                daily_net_profit=daily_bet_net_profit,
+                bot_username=bot_username,
+            )
         )
-    )
 
     return items
 
@@ -1158,7 +1374,9 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
         "▫️ 🔴 <b>چهار در یک ردیف</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
         "▫️ ✂️ <b>سنگ‌کاغذقیچی</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
         "▫️ 💣 <b>مین‌روب شرطی</b> (تک‌نفره) — شرط با 🪙 سکه تا ضریب <code>25x</code>\n"
-        "▫️ 🃏 <b>بلک‌جک شرطی (۲۱)</b> (تک‌نفره) — علیه بانک با دوبل و پرداخت ۶:۵\n\n"
+        "▫️ 🃏 <b>بلک‌جک شرطی (۲۱)</b> (تک‌نفره) — علیه بانک با دوبل و پرداخت ۶:۵\n"
+        "▫️ 📈 <b>بالا یا پایین شرطی</b> (تک‌نفره) — حدس کارت بعدی با ضریب پلکانی\n"
+        "▫️ 🌉 <b>پل شیشه‌ای شرطی</b> (تک‌نفره) — عبور از ۸ پله با برداشت در هر مرحله\n\n"
         "💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>، <code>.مین</code>"
     )
     kb = InlineKeyboardMarkup([
@@ -1173,6 +1391,10 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
         [
             styled_button("💣 مین‌روب (همین چت)", switch_inline_query_current_chat="مین", style="success"),
             styled_button("🃏 بلک‌جک (همین چت)", switch_inline_query_current_chat="بلک", style="success"),
+        ],
+        [
+            styled_button("📈 بالا یا پایین (همین چت)", switch_inline_query_current_chat="بالا", style="success"),
+            styled_button("🌉 پل شیشه‌ای (همین چت)", switch_inline_query_current_chat="پل", style="success"),
         ],
         [styled_button("🔙 بازگشت", callback_data="features")],
     ])
@@ -2311,8 +2533,73 @@ def _blackjack_outcome_toast(g: BlackjackGame) -> tuple[str, bool]:
     return f"🏦 بانک برد! -{g.total_stake:,} سکه", True
 
 
+def _hilo_outcome_toast(g: HiLoGame) -> tuple[str, bool]:
+    """متن کوتاه غیر-HTML اعلان نتیجه بالا یا پایین (<= ۲۰۰ کاراکتر)."""
+    if g.cashed_out:
+        profit = g.payout - g.base_stake
+        if profit > 0:
+            return f"🏆 برداشت موفق! +{profit:,} سکه سود (کل: {g.payout:,})", True
+        return f"🤝 مبلغ {g.payout:,} سکه بدون تغییر برگشت.", False
+    return f"💥 حدس اشتباه! -{g.base_stake:,} سکه", True
+
+
+def _bridge_outcome_toast(g: GlassBridgeGame) -> tuple[str, bool]:
+    """متن کوتاه غیر-HTML اعلان نتیجه پل شیشه‌ای (<= ۲۰۰ کاراکتر)."""
+    if g.cashed_out:
+        profit = g.payout - g.base_stake
+        if profit > 0:
+            return f"🏆 عبور موفق! +{profit:,} سکه سود (کل: {g.payout:,})", True
+        return f"🤝 مبلغ {g.payout:,} سکه برگشت.", False
+    return f"💥 شیشه شکست! -{g.base_stake:,} سکه", True
+
+
+_PVE_CODE_TO_TYPE: dict[str, tuple[str, str, str]] = {
+    "bj": ("blackjack", "بلک‌جک", "🃏"),
+    "hl": ("hilo", "بالا یا پایین", "📈"),
+    "br": ("bridge", "پل شیشه‌ای", "🌉"),
+}
+
+
+async def _expire_ghost_pve_card(query, game_obj, game_label: str, unregister_fn, sid: int) -> None:
+    game_obj.finished = True
+    game_obj.settled = True
+    unregister_fn(sid)
+    await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
+    await _safe_edit(query, f"⏳ مهلت این دست {game_label} به پایان رسیده است.", None)
+
+
+async def _settle_pve_game_and_render(
+    query,
+    *,
+    sid: int,
+    actor_tg: int,
+    dk: str,
+    game_obj,
+    game_label: str,
+    unregister_fn,
+    toast_fn,
+    render_fn,
+) -> None:
+    u_now = await db.get_user(actor_tg)
+    tier_order = user_level_from_tier_slug((u_now or {}).get("tier_slug"))
+    policy = get_bet_tier_policy(tier_order)
+    settle_res = await db.settle_pve_session(
+        sid, game_obj.payout, policy.max_payout_per_game, dk
+    )
+    game_obj.settled = True
+    unregister_fn(sid)
+    if not settle_res.get("ok"):
+        await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
+        await _safe_edit(query, f"⏳ مهلت این دست {game_label} به پایان رسیده است.", None)
+        return
+    toast, alert_f = toast_fn(game_obj)
+    await query.answer(toast[:200], show_alert=alert_f)
+    t_txt, t_kb = render_fn(game_obj, final_balance=int(settle_res.get("balance") or 0))
+    await _safe_edit(query, t_txt, t_kb)
+
+
 async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """مسیریاب کال‌بک‌های `bet:*` (شروع بازی شرطی و اکشن‌های بلک‌جک)."""
+    """مسیریاب کال‌بک‌های `bet:*` (بلک‌جک، بالا یا پایین و پل شیشه‌ای)."""
     query = update.callback_query
     if not query:
         return
@@ -2349,24 +2636,28 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if not await _is_inline_games_enabled(db_uid):
             await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
             return
-        if parsed["game_type"] != "blackjack":
+
+        game_type = str(parsed["game_type"])
+        if game_type not in ("blackjack", "hilo", "bridge"):
             await query.answer("🚧 این بازی به زودی فعال می‌شود.", show_alert=True)
             return
 
+        code_map = {"blackjack": "bj", "hilo": "hl", "bridge": "br"}
+        code2 = code_map[game_type]
         nonce = parsed["nonce"]
         amt = parsed["amount"]
-        st_lock_key = f"bj_st:{actor_tg}:{nonce}"
+        st_lock_key = f"{code2}_st:{actor_tg}:{nonce}"
         st_lock = get_session_lock(st_lock_key)
         tier_order = user_level_from_tier_slug(user.get("tier_slug"))
         policy = get_bet_tier_policy(tier_order)
         dk = tehran_day_key()
-        sess_key = f"bj:{nonce[:16]}"
+        sess_key = f"{code2}:{nonce[:16]}"
 
         try:
             async with st_lock:
                 start_res = await db.start_pve_betting_session(
                     sess_key,
-                    "blackjack",
+                    game_type,
                     actor_tg,
                     amt,
                     policy,
@@ -2383,32 +2674,60 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 sid = int(start_res["session"]["id"])
                 bal_after = int(start_res["balance"])
                 try:
-                    g = BlackjackGame.deal_new(
-                        session_id=sid,
-                        host_user_id=actor_tg,
-                        host_name=actor_name,
-                        base_stake=amt,
-                        max_payout_cap=policy.max_payout_per_game,
-                        host_gender=user.get("gender"),
-                    )
-                    if g.finished:
-                        settle_res = await db.settle_pve_session(
-                            sid, g.payout, policy.max_payout_per_game, dk
+                    if game_type == "blackjack":
+                        g_bj = BlackjackGame.deal_new(
+                            session_id=sid,
+                            host_user_id=actor_tg,
+                            host_name=actor_name,
+                            base_stake=amt,
+                            max_payout_cap=policy.max_payout_per_game,
+                            host_gender=user.get("gender"),
                         )
-                        g.settled = True
-                        if not settle_res.get("ok"):
-                            await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
-                            await _safe_edit(query, "⏳ مهلت این دست بلک‌جک به پایان رسیده است.", None)
+                        if g_bj.finished:
+                            settle_res = await db.settle_pve_session(
+                                sid, g_bj.payout, policy.max_payout_per_game, dk
+                            )
+                            g_bj.settled = True
+                            if not settle_res.get("ok"):
+                                await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
+                                await _safe_edit(query, "⏳ مهلت این دست بلک‌جک به پایان رسیده است.", None)
+                                return
+                            toast, alert_f = _blackjack_outcome_toast(g_bj)
+                            await query.answer(toast[:200], show_alert=alert_f)
+                            t_txt, t_kb = render_blackjack_card(
+                                g_bj, final_balance=int(settle_res.get("balance") or 0)
+                            )
+                            await _safe_edit(query, t_txt, t_kb)
                             return
-                        toast, alert_f = _blackjack_outcome_toast(g)
-                        await query.answer(toast[:200], show_alert=alert_f)
+                        register_blackjack_game(g_bj)
+                        start_toast = f"🃏 بازی بلک‌جک با شرط {amt:,} سکه شروع شد!"
                         t_txt, t_kb = render_blackjack_card(
-                            g, final_balance=int(settle_res.get("balance") or 0)
+                            g_bj, can_double_afford=(bal_after >= amt)
                         )
-                        await _safe_edit(query, t_txt, t_kb)
-                        return
-
-                    register_blackjack_game(g)
+                    elif game_type == "hilo":
+                        g_hl = HiLoGame.create_new(
+                            session_id=sid,
+                            host_user_id=actor_tg,
+                            host_name=actor_name,
+                            base_stake=amt,
+                            max_payout_cap=policy.max_payout_per_game,
+                            host_gender=user.get("gender"),
+                        )
+                        register_hilo_game(g_hl)
+                        start_toast = f"📈 بازی بالا یا پایین با شرط {amt:,} سکه شروع شد!"
+                        t_txt, t_kb = render_hilo_card(g_hl)
+                    else:  # bridge
+                        g_br = GlassBridgeGame.create_new(
+                            session_id=sid,
+                            host_user_id=actor_tg,
+                            host_name=actor_name,
+                            base_stake=amt,
+                            max_payout_cap=policy.max_payout_per_game,
+                            host_gender=user.get("gender"),
+                        )
+                        register_bridge_game(g_br)
+                        start_toast = f"🌉 پل شیشه‌ای با شرط {amt:,} سکه شروع شد!"
+                        t_txt, t_kb = render_bridge_card(g_br)
                 except Exception:
                     try:
                         await db.refund_betting_session(sid, status="refunded")
@@ -2416,50 +2735,51 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         pass
                     raise
 
-                await query.answer(f"🃏 بازی بلک‌جک با شرط {amt:,} سکه شروع شد!")
-                t_txt, t_kb = render_blackjack_card(
-                    g, can_double_afford=(bal_after >= amt)
-                )
+                await query.answer(start_toast[:200])
                 await _safe_edit(query, t_txt, t_kb)
                 return
         finally:
             release_session_lock(st_lock_key)
 
     parts = data.split(":")
-    if len(parts) == 4 and parts[1] == "bj":
-        act = parts[2]
-        if act == "new":
-            try:
-                host_uid = int(parts[3])
-            except ValueError:
-                await query.answer("❌ دستور نامعتبر", show_alert=True)
-                return
-            if actor_tg != host_uid:
-                await query.answer("⛔ فقط سازنده بازی می‌تواند دست جدید شروع کند.", show_alert=True)
-                return
-            user = await db.get_user(actor_tg)
-            if user is None:
-                await query.answer("⚠️ ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
-                return
-            if bool(user.get("is_banned")):
-                await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
-                return
-            if not await _is_inline_games_enabled(int(user["id"])):
-                await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
-                return
 
-            bet_stat = await db.get_user_daily_bet_stat(actor_tg, tehran_day_key())
-            t_pick, kb_pick = build_stake_picker_card(
-                "blackjack",
-                "بلک‌جک",
-                user,
-                daily_net_profit=int(bet_stat.get("net_profit") or 0),
-                bot_username=_resolve_bot_username(context),
-            )
-            await query.answer("🃏 مبلغ شرط دست جدید را انتخاب کنید.")
-            await _safe_edit(query, t_pick, kb_pick)
+    # ── ۲) دکمه مشترک «دست جدید» برای بازی‌های PvE (`bet:<code2>:new:<host_uid>`) ──
+    if len(parts) == 4 and parts[1] in _PVE_CODE_TO_TYPE and parts[2] == "new":
+        game_type, picker_label, icon = _PVE_CODE_TO_TYPE[parts[1]]
+        try:
+            host_uid = int(parts[3])
+        except ValueError:
+            await query.answer("❌ دستور نامعتبر", show_alert=True)
+            return
+        if actor_tg != host_uid:
+            await query.answer("⛔ فقط سازنده بازی می‌تواند دست جدید شروع کند.", show_alert=True)
+            return
+        user = await db.get_user(actor_tg)
+        if user is None:
+            await query.answer("⚠️ ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+            return
+        if bool(user.get("is_banned")):
+            await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
+            return
+        if not await _is_inline_games_enabled(int(user["id"])):
+            await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
             return
 
+        bet_stat = await db.get_user_daily_bet_stat(actor_tg, tehran_day_key())
+        t_pick, kb_pick = build_stake_picker_card(
+            game_type,
+            picker_label,
+            user,
+            daily_net_profit=int(bet_stat.get("net_profit") or 0),
+            bot_username=_resolve_bot_username(context),
+        )
+        await query.answer(f"{icon} مبلغ شرط دست جدید را انتخاب کنید.")
+        await _safe_edit(query, t_pick, kb_pick)
+        return
+
+    # ── ۳) اکشن‌های بلک‌جک (`bet:bj:<hit|std|dbl>:<sid>`) ──
+    if len(parts) == 4 and parts[1] == "bj":
+        act = parts[2]
         if act in ("hit", "std", "dbl"):
             try:
                 sid = int(parts[3])
@@ -2498,12 +2818,8 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                                 t_txt, t_kb = render_blackjack_card(g, can_double_afford=False)
                                 await _safe_edit(query, t_txt, t_kb)
                                 return
-                            g.finished = True
-                            g.settled = True
-                            unregister_blackjack_game(sid)
+                            await _expire_ghost_pve_card(query, g, "بلک‌جک", unregister_blackjack_game, sid)
                             settled_after = True
-                            await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
-                            await _safe_edit(query, "⏳ مهلت این دست بلک‌جک به پایان رسیده است.", None)
                             return
                         g.apply_double_down()
                     elif act == "hit":
@@ -2511,12 +2827,8 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         if res_hit == "active":
                             still_active = await db.touch_betting_session(sid)
                             if not still_active:
-                                g.finished = True
-                                g.settled = True
-                                unregister_blackjack_game(sid)
+                                await _expire_ghost_pve_card(query, g, "بلک‌جک", unregister_blackjack_game, sid)
                                 settled_after = True
-                                await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
-                                await _safe_edit(query, "⏳ مهلت این دست بلک‌جک به پایان رسیده است.", None)
                                 return
                             await query.answer("🃏 کارت جدید کشیده شد!")
                             t_txt, t_kb = render_blackjack_card(g, can_double_afford=False)
@@ -2525,28 +2837,155 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     else:  # act == "std"
                         g.stand()
 
-                    u_now = await db.get_user(actor_tg)
-                    tier_order = user_level_from_tier_slug((u_now or {}).get("tier_slug"))
-                    policy = get_bet_tier_policy(tier_order)
-                    settle_res = await db.settle_pve_session(
-                        sid, g.payout, policy.max_payout_per_game, dk
+                    await _settle_pve_game_and_render(
+                        query,
+                        sid=sid,
+                        actor_tg=actor_tg,
+                        dk=dk,
+                        game_obj=g,
+                        game_label="بلک‌جک",
+                        unregister_fn=unregister_blackjack_game,
+                        toast_fn=_blackjack_outcome_toast,
+                        render_fn=render_blackjack_card,
                     )
-                    g.settled = True
-                    unregister_blackjack_game(sid)
                     settled_after = True
-                    if not settle_res.get("ok"):
-                        await query.answer("⏳ مهلت این دست به پایان رسیده است.", show_alert=True)
-                        await _safe_edit(query, "⏳ مهلت این دست بلک‌جک به پایان رسیده است.", None)
-                        return
-                    toast, alert_f = _blackjack_outcome_toast(g)
-                    await query.answer(toast[:200], show_alert=alert_f)
-                    t_txt, t_kb = render_blackjack_card(
-                        g, final_balance=int(settle_res.get("balance") or 0)
-                    )
-                    await _safe_edit(query, t_txt, t_kb)
                     return
             finally:
                 if settled_after:
                     release_session_lock(f"bj:{sid}")
+
+    # ── ۴) اکشن‌های بالا یا پایین (`bet:hl:<hi|lo|eq|co>:<sid>:<step>`) ──
+    if len(parts) == 5 and parts[1] == "hl":
+        act = parts[2]
+        if act in ("hi", "lo", "eq", "co"):
+            try:
+                sid = int(parts[3])
+                expected_step = int(parts[4])
+            except ValueError:
+                await query.answer("❌ دستور نامعتبر", show_alert=True)
+                return
+
+            sess_lock = get_session_lock(f"hl:{sid}")
+            settled_after = False
+            try:
+                async with sess_lock:
+                    g_hl = get_hilo_game(sid)
+                    if g_hl is None or g_hl.settled:
+                        await query.answer("⏳ این دست قبلاً بسته شده یا منقضی شده است.", show_alert=True)
+                        settled_after = True
+                        return
+                    if actor_tg != g_hl.host_user_id:
+                        await query.answer("⛔ فقط سازنده این بازی می‌تواند ادامه دهد.", show_alert=True)
+                        return
+                    if expected_step != g_hl.steps:
+                        await query.answer("⏳ این مرحله قبلاً ثبت شده است.")
+                        return
+
+                    dk = tehran_day_key()
+                    if act == "co":
+                        if g_hl.steps < 1:
+                            await query.answer("ابتدا حداقل یک کارت را درست حدس بزنید.", show_alert=True)
+                            return
+                        g_hl.cashout()
+                    else:
+                        if act not in valid_hilo_actions(g_hl.current_rank):
+                            await query.answer("❌ این انتخاب برای کارت فعلی مجاز نیست.", show_alert=True)
+                            return
+                        _survived, _kind, ended = g_hl.guess(act)
+                        if not ended:
+                            still_active = await db.touch_betting_session(sid)
+                            if not still_active:
+                                await _expire_ghost_pve_card(query, g_hl, "بالا یا پایین", unregister_hilo_game, sid)
+                                settled_after = True
+                                return
+                            cur_s = format_hilo_card(*g_hl.current_card)
+                            await query.answer(
+                                f"✅ درست بود! کارت: {cur_s} | برد فعلی: {g_hl.current_payout:,} سکه"[:200]
+                            )
+                            t_txt, t_kb = render_hilo_card(g_hl)
+                            await _safe_edit(query, t_txt, t_kb)
+                            return
+
+                    await _settle_pve_game_and_render(
+                        query,
+                        sid=sid,
+                        actor_tg=actor_tg,
+                        dk=dk,
+                        game_obj=g_hl,
+                        game_label="بالا یا پایین",
+                        unregister_fn=unregister_hilo_game,
+                        toast_fn=_hilo_outcome_toast,
+                        render_fn=render_hilo_card,
+                    )
+                    settled_after = True
+                    return
+            finally:
+                if settled_after:
+                    release_session_lock(f"hl:{sid}")
+
+    # ── ۵) اکشن‌های پل شیشه‌ای (`bet:br:<l|r|co>:<sid>:<step>`) ──
+    if len(parts) == 5 and parts[1] == "br":
+        act = parts[2]
+        if act in ("l", "r", "co"):
+            try:
+                sid = int(parts[3])
+                expected_step = int(parts[4])
+            except ValueError:
+                await query.answer("❌ دستور نامعتبر", show_alert=True)
+                return
+
+            sess_lock = get_session_lock(f"br:{sid}")
+            settled_after = False
+            try:
+                async with sess_lock:
+                    g_br = get_bridge_game(sid)
+                    if g_br is None or g_br.settled:
+                        await query.answer("⏳ این دست قبلاً بسته شده یا منقضی شده است.", show_alert=True)
+                        settled_after = True
+                        return
+                    if actor_tg != g_br.host_user_id:
+                        await query.answer("⛔ فقط سازنده این بازی می‌تواند ادامه دهد.", show_alert=True)
+                        return
+                    if expected_step != g_br.steps:
+                        await query.answer("⏳ این پله قبلاً ثبت شده است.")
+                        return
+
+                    dk = tehran_day_key()
+                    if act == "co":
+                        if g_br.steps < 1:
+                            await query.answer("ابتدا حداقل از یک پله عبور کنید.", show_alert=True)
+                            return
+                        g_br.cashout()
+                    else:
+                        _survived, _kind, ended = g_br.step(act)
+                        if not ended:
+                            still_active = await db.touch_betting_session(sid)
+                            if not still_active:
+                                await _expire_ghost_pve_card(query, g_br, "پل شیشه‌ای", unregister_bridge_game, sid)
+                                settled_after = True
+                                return
+                            await query.answer(
+                                f"✅ پله {g_br.steps} امن بود! برد فعلی: {g_br.current_payout:,} سکه"[:200]
+                            )
+                            t_txt, t_kb = render_bridge_card(g_br)
+                            await _safe_edit(query, t_txt, t_kb)
+                            return
+
+                    await _settle_pve_game_and_render(
+                        query,
+                        sid=sid,
+                        actor_tg=actor_tg,
+                        dk=dk,
+                        game_obj=g_br,
+                        game_label="پل شیشه‌ای",
+                        unregister_fn=unregister_bridge_game,
+                        toast_fn=_bridge_outcome_toast,
+                        render_fn=render_bridge_card,
+                    )
+                    settled_after = True
+                    return
+            finally:
+                if settled_after:
+                    release_session_lock(f"br:{sid}")
 
     await query.answer("❌ دستور نامعتبر", show_alert=True)
