@@ -78,7 +78,7 @@ def test_cat_frames_and_html_escape():
         lines = frame.split("\n")
         assert len(lines) == 3, f"Frame {idx} must have 3 lines: {frame!r}"
         assert not lines[0].startswith((" ", "\t")), f"Frame {idx} line 1 starts with space: {lines[0]!r}"
-        assert len(lines[0][:5]) == 5 and lines[0][:5] in ("/\\_/\\", "|\\_/|"), (
+        assert len(lines[0][:5]) == 5 and lines[0][:5] == "/\\_/\\", (
             f"Frame {idx} ears misaligned: {lines[0]!r}"
         )
         rendered = H.render_cat_frame(frame)
