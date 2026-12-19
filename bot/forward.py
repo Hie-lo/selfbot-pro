@@ -156,7 +156,7 @@ async def _show_blocked(context, user, st, chat_id, msg_id, row) -> None:
 
     text = (
         "⚠️ <b>یک فوروارد نیمه‌کاره جلوی شروع فوروارد جدید را گرفته است</b>\n\n"
-        f"🆔 شناسه: <code>{row['id']}</code>\n"
+        f"🔖 شناسه: <code>{row['id']}</code>\n"
         f"📤 {html.escape(str(row.get('src_name') or '—'))} → "
         f"📥 {html.escape(str(row.get('dst_name') or '—'))}\n"
         f"📨 پیشرفت: {progress}\n"

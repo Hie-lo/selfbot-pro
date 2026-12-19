@@ -283,12 +283,12 @@ class AntiDeletePlugin(BasePlugin):
             else:
                 link_line = f"tg://openmessage?user_id={cached.get('chat_id')}&message_id={msg_id}"
         elif msg_id:
-            link_line = f"🆔 پیام: {msg_id}"
+            link_line = f"🔖 پیام: {msg_id}"
 
         title = (
-            f"🗑 **آلبوم حذف شده ({album_count} آیتم — ضدحذف)**"
+            f"🗑 آلبوم حذف شده ({album_count} آیتم — ضدحذف)"
             if album_count > 1
-            else "🗑 **پیام حذف شده (ضدحذف)**"
+            else "🗑 پیام حذف شده (ضدحذف)"
         )
         header_parts = [title]
         if chat_username:

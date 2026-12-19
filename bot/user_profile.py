@@ -407,7 +407,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"آیا مایل به ارتقا به سطح «<b>{nxt_title}</b>» با هزینه <b>🪙 {cost:,} سکه</b> هستید؟\n\n"
             f"🪙 موجودی فعلی شما: <b>{lp:,} سکه</b>\n"
-            f"ℹ️ {appr_note}"
+            f"📌 {appr_note}"
         )
         kb = InlineKeyboardMarkup([
             [styled_button("✅ تایید و ثبت درخواست", callback_data="up:upgc", style="success")],

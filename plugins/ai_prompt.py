@@ -155,7 +155,7 @@ def _split_chunks(text: str, limit: int = TG_MSG_LIMIT) -> list[str]:
 
 def format_prompt_chunks(visible_prompt: str, answer: str, limit: int = TG_MSG_LIMIT) -> list[str]:
     """فرمت نهایی HTML با نقل‌قول ایمنِ پرامپت قابل‌نمایش فقط در تکه‌ی اول."""
-    escaped_answer = html.escape((answer or "").strip())
+    escaped_answer = html.escape(ai_context.normalize_ai_html_tags(answer))
     if not visible_prompt:
         return _split_chunks(escaped_answer, limit=limit)
     snip = (

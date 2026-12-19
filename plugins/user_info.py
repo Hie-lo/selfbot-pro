@@ -578,7 +578,7 @@ class UserInfoPlugin(BasePlugin):
                 return fb
             note = ""
             if fb is not None and not fb.get("cooldown"):
-                note = (f"<br>🔎 به‌عنوان شماره هم امتحان شد: "
+                note = (f"\n🔎 به‌عنوان شماره هم امتحان شد: "
                         f"{_esc(fb.get('reason') or '')}")
             # لینکِ باز کردن چت: اول از سابقه، بعد از گزارش‌های ضدحذف، و در
             # آخر حداقل لینک خود چت. با یک ضربه در اپ تلگرامِ خودت باز
@@ -943,7 +943,7 @@ class UserInfoPlugin(BasePlugin):
         lines = [f"🏷 <b>{_esc(title)}</b> {badges}".strip(),
                  f"<i>{kind} · پیدا شد از {how}</i>", ""]
         if cid:
-            lines.append(f"🆔 آیدی: <code>{cid}</code>")
+            lines.append(f"🔖 آیدی: <code>{cid}</code>")
         if username:
             lines.append(f"🔗 یوزرنیم: @{_esc(username)}")
         if members:
@@ -966,7 +966,7 @@ class UserInfoPlugin(BasePlugin):
                     or owner.get("name") or f"کاربر {uid}")
             uname = getattr(user, "username", None)
             lines.append(f"👑 <b>مالک:</b> {_esc(name)}")
-            lines.append(f"    🆔 <code>{uid}</code>"
+            lines.append(f"    🔖 آیدی: <code>{uid}</code>"
                          + (f" · @{_esc(uname)}" if uname else ""))
             lines.append(f"    <i>پیدا شد از {owner.get('how')}</i>")
             # مالک را در سابقه ثبت کن (با access_hash) تا بعداً — حتی بدون

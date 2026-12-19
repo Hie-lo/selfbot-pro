@@ -22,7 +22,7 @@ from telegram.ext import ContextTypes
 
 from bot.subscription import is_admin
 from bot.ui_theme import styled_button
-from core import ai_providers, content_pool_scheduler as cps
+from core import ai_context, ai_providers, content_pool_scheduler as cps
 from core.reminder_parser import format_jalali_datetime
 from database import db
 
@@ -845,7 +845,7 @@ async def handle_cp_message_input(update: Update, context: ContextTypes.DEFAULT_
             await msg.reply_text("❌ تولید پیش‌نویس با هوش مصنوعی ناموفق بود؛ دوباره تلاش کنید.")
             return True
 
-        clean_ans = (answer or "").strip()
+        clean_ans = ai_context.normalize_ai_html_tags(answer)
         if not clean_ans:
             await msg.reply_text("❌ پاسخی از هوش مصنوعی دریافت نشد؛ دوباره تلاش کنید.")
             return True

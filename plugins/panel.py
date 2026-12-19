@@ -9,7 +9,7 @@
   .وضعیت          — وضعیت اکانت و سرور
 """
 import asyncio
-
+import html
 import os
 import re
 
@@ -150,7 +150,11 @@ class PanelPlugin(BasePlugin):
                 for key in toggle_keys
             ]
 
-            text = "⚙️ **پنل مدیریت**\n"
+            text = (
+                "⚙️ <b>پنل مدیریت</b>\n"
+                if is_adm
+                else "📋 <b>پنل دستورات</b>\n"
+            )
             if always_lines:
                 text += "\n── همیشه فعال ──\n" + "".join(always_lines)
             if toggle_lines:
@@ -162,13 +166,15 @@ class PanelPlugin(BasePlugin):
                     (k for k, v in _MANUAL_NAMES.items() if v == toggle_keys[0]),
                     "ضد حذف",
                 )
-                text += f"  `.روشن {sample}` — روشن کردن\n"
-                text += f"  `.خاموش {sample}` — خاموش کردن\n"
+                sample_safe = html.escape(sample)
+                text += f"  <code>.روشن {sample_safe}</code> — روشن کردن\n"
+                text += f"  <code>.خاموش {sample_safe}</code> — خاموش کردن\n"
+            status_desc = "وضعیت سرور" if is_adm else "وضعیت حساب"
             text += (
-                "  `.راهنما` — راهنمای کامل دکمه‌ای\n"
-                "  `.وضعیت` — وضعیت سرور\n"
+                "  <code>.راهنما</code> — راهنمای کامل دکمه‌ای\n"
+                f"  <code>.وضعیت</code> — {status_desc}\n"
             )
-            await event.edit(text)
+            await event.edit(text, parse_mode="html")
 
         self._add_handler(
             panel_cmd,
@@ -269,7 +275,8 @@ class PanelPlugin(BasePlugin):
                         self.logger.error(f"ai chat enable failed: {type(e).__name__}: {e}")
                         await event.edit(
                             "⚠️ قابلیت روشن شد ولی فعال‌سازی این چت خطا داد؛ "
-                            "<code>.ai روشن</code> را در خود چت بزن."
+                            "\u200f<code>.ai روشن</code> را در خود چت بزن.",
+                            parse_mode="html",
                         )
                         return
                 await event.delete()
@@ -392,8 +399,7 @@ class PanelPlugin(BasePlugin):
                 await self.client.send_message(
                     chat_id,
                     "❌ «🧠 پاسخ هوشمند» روشن نشد.\n"
-                    "علت معمولاً فعال نبودن اشتراک است — در پیوی ربات "
-                    "<code>.وضعیت</code> را بزن یا از پنل چک کن.",
+                    "علت معمولاً فعال نبودن اشتراک است — از پنل ربات وضعیت را چک کن.",
                     parse_mode="html")
                 return
 
@@ -416,13 +422,6 @@ class PanelPlugin(BasePlugin):
             if not event.out:
                 return
 
-            process = _PROC or psutil.Process(os.getpid())
-            ram = process.memory_info().rss / 1024 / 1024
-            cpu = process.cpu_percent()
-
-            from core.client_manager import active_clients
-            n_clients = len(active_clients)
-
             allowed, is_adm = await self._panel_access()
             features = await db.get_features(self.user_id)
             enabled_count = sum(
@@ -435,14 +434,25 @@ class PanelPlugin(BasePlugin):
                 1 for k in ALWAYS_ON if self._is_visible_feature(k, allowed, is_adm)
             )
 
-            text = (
-                f"📊 **وضعیت**\n\n"
-                f"👥 کلاینت‌های فعال: {n_clients}\n"
-                f"💾 RAM: {ram:.0f} MB\n"
-                f"⚡ CPU: {cpu:.1f}%\n"
-                f"🧩 قابلیت‌های روشن: {enabled_count + always_visible}\n"
-            )
-            await event.edit(text)
+            if is_adm:
+                process = _PROC or psutil.Process(os.getpid())
+                ram = process.memory_info().rss / 1024 / 1024
+                cpu = process.cpu_percent()
+                from core.client_manager import active_clients
+                n_clients = len(active_clients)
+                text = (
+                    "📊 <b>وضعیت سرور</b>\n\n"
+                    f"👥 کلاینت‌های فعال: {n_clients}\n"
+                    f"💾 RAM: {ram:.0f} MB\n"
+                    f"⚡ CPU: {cpu:.1f}%\n"
+                    f"🧩 قابلیت‌های روشن: {enabled_count + always_visible}\n"
+                )
+            else:
+                text = (
+                    "📊 <b>وضعیت حساب</b>\n\n"
+                    f"🧩 قابلیت‌های روشن: {enabled_count + always_visible}\n"
+                )
+            await event.edit(text, parse_mode="html")
 
         self._add_handler(
             status_cmd,

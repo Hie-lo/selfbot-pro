@@ -34,8 +34,8 @@ def ai_menu_kb(enabled: bool = True, draft_only: bool = True,
                   else "📤 حالت ارسال: خودکار ⚡")
     quiet_label = ("😴 ساعت سکوت: خاموش" if not quiet
                    else f"😴 ساعت سکوت: {quiet}")
-    fb_label = ("🆘 پاسخ جانشین: روشن" if fallback
-                else "🆘 پاسخ جانشین: خاموش")
+    fb_label = ("🚨 پاسخ جانشین: روشن" if fallback
+                else "🚨 پاسخ جانشین: خاموش")
     idle_len = "خاموش" if not idle else f"{idle} ثانیه"
     return InlineKeyboardMarkup([
         [styled_button("✍️ شخصیت من (پرسونا)", callback_data="ai:persona", style="primary")],
@@ -277,7 +277,7 @@ async def show_ai_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"✋ <b>مکث پیش‌فرض (همه):</b> {_esc(('خاموش' if not int(cfg.get('owner_idle_seconds', 90) or 0) else str(int(cfg.get('owner_idle_seconds', 90) or 0)) + ' ثانیه'))} "
         f"(هر مخاطب می‌تواند جدا داشته باشد — از «👥 مخاطبین»)\n"
         f"🚦 <b>سقف این چت:</b> {_esc(str(cfg.get('rpm', 20)) + '/' + str(cfg.get('rph', 240)) + '/' + str(cfg.get('rpd', 1500)))}\n"
-        f"🆘 <b>پاسخ جانشین:</b> {'روشن (بدون سرویس هم می‌فرستد)' if cfg.get('fallback_replies') else 'خاموش (اگر سرویس خطا داد چیزی نمی‌فرستد)'}\n"
+        f"🚨 <b>پاسخ جانشین:</b> {'روشن (بدون سرویس هم می‌فرستد)' if cfg.get('fallback_replies') else 'خاموش (اگر سرویس خطا داد چیزی نمی‌فرستد)'}\n"
         f"😴 <b>ساعت سکوت:</b> {_esc(cfg.get('quiet_hours') or 'خاموش')} "
         f"(به وقت {_esc(cfg.get('timezone') or 'سرور')})\n"
         f"👥 <b>مخاطبین:</b> {len(chats)}\n\n"
@@ -311,7 +311,7 @@ def build_diag_text(cfg: dict | None = None) -> str:
                      "<code>AI_MODEL</code> را پر کن.")
         return "\n".join(lines)
 
-    src = {"config": "تنظیمات دیتابیس", "env-json": "AI_PROVIDERS در .env",
+    src = {"config": "تنظیمات دیتابیس", "env-json": "متغیر AI_PROVIDERS در .env",
            "env": "متغیرهای .env"}.get(ai_providers.PROVIDER_SOURCE, "—")
     lines.append(f"منبع تنظیمات: {_esc(src)}\n")
     for p in providers:

@@ -2,6 +2,7 @@
 پلاگین ضد ویرایش — فقط PV (بهینه‌شده با LRUMessageCache و کش نام چت)
 """
 
+import html
 import time
 from datetime import datetime, timezone
 from telethon import events
@@ -117,16 +118,16 @@ class AntiEditPlugin(BasePlugin):
             now = datetime.now(timezone.utc).strftime("%Y/%m/%d %H:%M:%S")
 
             text = (
-                f"✏️ **پیام ویرایش شده**\n"
-                f"💬 چت: {chat_name}\n"
-                f"👤 ویرایش‌کننده: {sender_name}"
+                f"✏️ <b>پیام ویرایش شده</b>\n"
+                f"💬 چت: {html.escape(str(chat_name))}\n"
+                f"👤 ویرایش‌کننده: {html.escape(str(sender_name))}"
             )
             if sender_id and not is_me:
-                text += f" (`{sender_id}`)"
+                text += f" (<code>{sender_id}</code>)"
             text += (
                 f"\n📅 زمان: {now}\n\n"
-                f"📝 **متن قبلی:**\n{original_text}\n\n"
-                f"📝 **متن جدید:**\n{new_text}"
+                f"📝 <b>متن قبلی:</b>\n{html.escape(str(original_text))}\n\n"
+                f"📝 <b>متن جدید:</b>\n{html.escape(str(new_text))}"
             )
 
             try:
@@ -134,7 +135,7 @@ class AntiEditPlugin(BasePlugin):
                     dest_peer,
                     self._my_id,
                     self.logger,
-                    lambda peer: self.client.send_message(peer, text),
+                    lambda peer: self.client.send_message(peer, text, parse_mode="html"),
                     cache=self._storage_cache,
                     feature_name="anti_edit",
                 )

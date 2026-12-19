@@ -95,7 +95,7 @@ class ForwardChannelPlugin(BasePlugin):
             if blocking:
                 await self._report(
                     "⚠️ یک فوروارد نیمه‌کاره جلوی شروع را گرفته است:\n"
-                    f"🆔 {blocking['id']} | {blocking.get('src_name')} → "
+                    f"🔖 شناسه {blocking['id']} | {blocking.get('src_name')} → "
                     f"{blocking.get('dst_name')} | "
                     f"{int(blocking.get('sent') or 0):,} ارسال‌شده\n"
                     "برای رفع: «.فوروارد بستن» یا در ربات: "
@@ -232,7 +232,7 @@ class ForwardChannelPlugin(BasePlugin):
 
             if closed:
                 lines = "\n".join(
-                    f"• 🆔 {r['id']} | {r.get('src_name')} → {r.get('dst_name')} | "
+                    f"• 🔖 شناسه {r['id']} | {r.get('src_name')} → {r.get('dst_name')} | "
                     f"{int(r.get('sent') or 0):,} ارسال‌شده"
                     for r in closed
                 )
@@ -301,7 +301,7 @@ class ForwardChannelPlugin(BasePlugin):
             except Exception as e:
                 self.logger.debug(f"extra cancel failed: {e}")
             if closed:
-                lines = "\n".join(f"• 🆔 {r['id']} | {r.get('src_name')} → {r.get('dst_name')}" for r in closed)
+                lines = "\n".join(f"• 🔖 شناسه {r['id']} | {r.get('src_name')} → {r.get('dst_name')}" for r in closed)
                 await self._report(f"🗑 {len(closed)} فوروارد برای همیشه حذف شد:\n{lines}\n\nکش هم پاک شد.")
             else:
                 # حتی اگر running نبود ولی paused/error بود، حالا پاک شد

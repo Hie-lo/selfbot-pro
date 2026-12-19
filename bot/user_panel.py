@@ -84,7 +84,7 @@ def card_text(info: dict, note: str = "") -> str:
         badges += " 🚫"
 
     lines = [f"👤 <b>{_esc(name)}</b>{badges}", ""]
-    lines.append(f"🆔 آیدی: <code>{uid}</code>")
+    lines.append(f"🔖 آیدی: <code>{uid}</code>")
     if info.get("username"):
         lines.append(f"🔗 یوزرنیم: @{_esc(info['username'])}")
     lines.append("👆 " + _mention(uid, "باز کردن پروفایل (بدون ارسال پیام)"))

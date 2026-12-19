@@ -965,7 +965,7 @@ def _cached_header(job: CacheForwardJob, row: dict) -> str:
         lines.append(f"🕒 {date.strftime('%Y-%m-%d %H:%M')} (UTC)")
 
     link = row.get("msg_link")
-    lines.append(f"🔗 {link}" if link else f"🆔 پیام: {row.get('src_msg_id')}")
+    lines.append(f"🔗 {link}" if link else f"🔖 پیام: {row.get('src_msg_id')}")
 
     return "\n".join(lines) + "\n" + F.HEADER_RULE
 

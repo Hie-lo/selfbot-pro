@@ -108,7 +108,7 @@ def code_entry_text(entered: str = "", total: int = 5) -> str:
     dots = format_code_display(entered, total)
     count = len(entered)
     return (
-        f"🔢 **کد تایید را وارد کنید:**\n\n"
+        f"🔢 <b>کد تایید را وارد کنید:</b>\n\n"
         f"    {dots}\n\n"
         f"    ({count} از {total} رقم)\n\n"
         f"💡 کد تایید به اپ تلگرام شما ارسال شده."

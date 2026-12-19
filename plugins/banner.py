@@ -77,11 +77,11 @@ class BannerPlugin(BasePlugin):
                 await event.delete()
                 await self.client.send_message(event.chat_id, "📭 بنری نیست.")
                 return
-            text = "📋 **بنرها:**\n\n"
+            text = "📋 <b>بنرها:</b>\n\n"
             for i, b in enumerate(banners, 1):
                 text += f"{i}. پیام: {b['source_msg_id']} | هر {b['interval_seconds']}ث\n"
             await event.delete()
-            await self.client.send_message(event.chat_id, text)
+            await self.client.send_message(event.chat_id, text, parse_mode="html")
 
         self._add_handler(
             list_banners,

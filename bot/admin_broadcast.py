@@ -412,7 +412,7 @@ async def cb_admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if data == "bc:status":
         if _active_job is None:
-            await query.answer("ℹ️ در حال حاضر ارسال فعالی وجود ندارد.", show_alert=True)
+            await query.answer("📌 در حال حاضر ارسال فعالی وجود ندارد.", show_alert=True)
             await _render_home_or_running(query, admin_id)
             return
         await query.answer()
@@ -424,7 +424,7 @@ async def cb_admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if data == "bc:cancel_run":
         job = _active_job
         if job is None:
-            await query.answer("ℹ️ در حال حاضر ارسال فعالی وجود ندارد.", show_alert=True)
+            await query.answer("📌 در حال حاضر ارسال فعالی وجود ندارد.", show_alert=True)
             await _render_home_or_running(query, admin_id)
             return
         job.cancel_event.set()

@@ -277,7 +277,7 @@ async def cb_admin_reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     await context.bot.send_message(
         chat_id=update.effective_chat.id,
-        text=f"📝 {t('admin_req_ask_reject')}\n\n🆔 درخواست: <code>{req_id}</code>",
+        text=f"📝 {t('admin_req_ask_reject')}\n\n🔖 درخواست: <code>{req_id}</code>",
         parse_mode="HTML",
     )
 

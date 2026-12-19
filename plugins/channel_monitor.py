@@ -6,6 +6,8 @@
   .لیست مانیتور
 """
 
+import html
+
 from telethon import events, types, utils
 from plugins.base import BasePlugin, resolve_entity_safe
 from core.media import sanitize_media, send_media_clean
@@ -277,12 +279,12 @@ class ChannelMonitorPlugin(BasePlugin):
             await self.client.send_message(event.chat_id, "📭 خالی.")
             return
 
-        text = "📡 **مسیرها:**\n\n"
+        text = "📡 <b>مسیرها:</b>\n\n"
         for i, (src_id, data) in enumerate(self._routes.items(), 1):
-            text += f"{i}. `{src_id}` → {data['dest_title']}\n"
+            text += f"{i}. <code>{src_id}</code> → {html.escape(str(data['dest_title']))}\n"
 
         await event.delete()
-        await self.client.send_message(event.chat_id, text)
+        await self.client.send_message(event.chat_id, text, parse_mode="html")
 
     async def _load_routes(self):
         routes = await db.get_channel_routes(self.user_id)

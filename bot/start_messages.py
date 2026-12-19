@@ -283,7 +283,7 @@ def build_registered_start_text(
     coins = int(meta["coins"])
 
     lines = [
-        f"⚡ <b>Xp</b> | {greeting} {safe_name}",
+        f"⚡ دستیار <b>Xp</b> | {greeting} {safe_name}",
         line_copy,
         "",
         f"🏆 مقام: {rank_title} ({rank_hint})",

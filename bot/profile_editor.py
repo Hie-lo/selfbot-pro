@@ -242,7 +242,7 @@ def render_profile_editor_view(
 
     lines.append(
         "<blockquote>"
-        f"🆔 شناسه عمومی: <code>{pid}</code>\n"
+        f"🔖 شناسه عمومی: <code>{pid}</code>\n"
         f"✏️ نام نمایشی: {nick_str}\n"
         f"⚧ جنسیت: {gender_str}\n"
         f"🎂 سن: {age_str}\n"

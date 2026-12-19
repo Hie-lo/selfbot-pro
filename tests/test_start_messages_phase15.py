@@ -174,7 +174,7 @@ def test_all_7_segments_strict_precedence_and_copy():
             now_utc=now,
             rng=rng,
         )
-        assert "⚡ <b>Xp</b> |" in txt
+        assert "⚡ دستیار <b>Xp</b> |" in txt
         assert any(line in txt for line in sm.SEGMENT_COPY_POOLS[expected_seg])
         assert len(txt) < 600
         assert len(txt.splitlines()) <= 7
@@ -228,7 +228,7 @@ def test_xss_empty_long_name_and_legacy_none_rows():
         "is_banned": None,
     }
     txt_leg = sm.build_registered_start_text(None, legacy_row, is_online=True, now_utc=now, rng=rng)
-    assert "⚡ <b>Xp</b> | عصرت بخیر رفیق" in txt_leg
+    assert "⚡ دستیار <b>Xp</b> | عصرت بخیر رفیق" in txt_leg
     assert "🟢 آنلاین" in txt_leg
     assert "سلف‌باتت الان متصل نیست" not in txt_leg
     assert "🏆 مقام: ساده" in txt_leg
@@ -298,7 +298,7 @@ def test_handlers_cmd_start_back_main_and_zero_writes():
         assert len(replies) == 1
         txt, kw = replies[0]
         assert kw.get("parse_mode") == "HTML"
-        assert "⚡ <b>Xp</b> |" in txt and "سارا" in txt
+        assert "⚡ دستیار <b>Xp</b> |" in txt and "سارا" in txt
         assert "🟢 آنلاین" in txt and "وفادار" in txt and "2,000 سکه" in txt
 
         # 2) Unregistered user with non-ref deep link -> legacy welcome untouched
@@ -322,7 +322,7 @@ def test_handlers_cmd_start_back_main_and_zero_writes():
 
         assert len(replies) == 1
         assert "به سلف‌بات پرو خوش آمدید" in replies[0][0]
-        assert "⚡ <b>Xp</b> |" not in replies[0][0]
+        assert "⚡ دستیار <b>Xp</b> |" not in replies[0][0]
         assert "&lt;X&gt;" in replies[0][0]
 
         # 3) cb_back_main -> renders personalized Xp HTML & ignores "Message is not modified"
@@ -355,7 +355,7 @@ def test_handlers_cmd_start_back_main_and_zero_writes():
             assert len(edits) == expect_count
             if expect_count:
                 assert edits[0][1].get("parse_mode") == "HTML"
-                assert "⚡ <b>Xp</b> |" in edits[0][0] and "🔴 آفلاین" in edits[0][0]
+                assert "⚡ دستیار <b>Xp</b> |" in edits[0][0] and "🔴 آفلاین" in edits[0][0]
 
     asyncio.run(run())
 

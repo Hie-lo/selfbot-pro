@@ -81,7 +81,7 @@ _NOTIFY_RESUMED = (
 
 _NOTIFY_REVOKED = (
     "🔌 <b>اتصال اکانت شما قطع شد</b>\n\n"
-    "session سلف‌بات در تلگرام باطل شده است (مثلاً از «Devices / دستگاه‌ها» "
+    "نشست (session) سلف‌بات در تلگرام باطل شده است (مثلاً از «Devices / دستگاه‌ها» "
     "خارج شده‌اید). برای ادامه، از منوی ربات دوباره «🔗 اتصال اکانت» را بزنید."
 )
 
@@ -121,7 +121,7 @@ def status_label(session: dict | None) -> str:
     if st == ST_SUSPENDED:
         return "⏸ معلق — " + REASON_LABELS.get(session.get("error_message") or "", "غیرفعال")
     if st in DEAD_STATUSES:
-        return "🔴 session نامعتبر — دوباره «🔗 اتصال اکانت» را بزنید"
+        return "🔴 نشست (session) نامعتبر — دوباره «🔗 اتصال اکانت» را بزنید"
     return f"❔ {st}"
 
 

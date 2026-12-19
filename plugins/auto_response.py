@@ -198,9 +198,9 @@ class AutoResponsePlugin(BasePlugin):
 
             chat_line = ""
             if not event.is_private:
-                chat_line = f"\n📍 چت: <b>{await self._chat_label(chat_id)}</b>"
+                chat_line = f"\n📍 چت: <b>{html.escape(str(await self._chat_label(chat_id)))}</b>"
             await self._notify(
-                f"🔥 <b>{target_name}</b> رفت زیر کیر — اسپم شروع شد."
+                f"🔥 <b>{html.escape(str(target_name))}</b> رفت زیر کیر — اسپم شروع شد."
                 f"{chat_line}\n⏹ توقف: <code>.بس</code>"
             )
 
@@ -225,10 +225,10 @@ class AutoResponsePlugin(BasePlugin):
                 del self._spam_tasks[chat_id]
                 info = self._spam_targets.get(chat_id) or {}
                 name = info.get("name") or str(info.get("id") or "طرف")
-                await self._notify(f"⏹ اسپم روی <b>{name}</b> متوقف شد.")
+                await self._notify(f"⏹ اسپم روی <b>{html.escape(str(name))}</b> متوقف شد.")
                 self.logger.info(f"Spam stopped in {chat_id}")
             else:
-                await self._notify("ℹ️ اسپمی فعال نبود که متوقف شود.")
+                await self._notify("📌 اسپمی فعال نبود که متوقف شود.")
 
         self._add_handler(
             stop_spam,
@@ -454,7 +454,7 @@ class AutoResponsePlugin(BasePlugin):
         await event.delete()
         await self._notify(
             f"😈 <b>{html.escape(str(target_name))}</b> به لیست دشمن اضافه شد.\n"
-            f"🆔 <code>{target_id}</code>\n"
+            f"🔖 آیدی: <code>{target_id}</code>\n"
             f"🔥 برای شروع اسپم: ریپلای روی پیامش → <code>.بکنش</code>"
         )
         self.logger.info(f"Enemy added: {target_name} ({target_id})")

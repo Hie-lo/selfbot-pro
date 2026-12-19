@@ -33,6 +33,30 @@ _QUOTE_BETWEEN = '"\n'
 _IMG_STRIP_RE = re.compile(
     r"(?im)(?:\*{1,3}|_{1,3}|`+)?\s*\[\s*IMG\s*:[^\]\r\n]*\](?:\*{1,3}|_{1,3}|`+)?[.،,:;!؟?]*"
 )
+_AI_BREAK_TAG_RE = re.compile(r"</?(?:br|hr)\s*/?>|</?(?:p|div|li|tr)\b[^>]*>", re.IGNORECASE)
+_AI_BLOCK_CLOSE_RE = re.compile(r"</?(?:ul|ol|h[1-6])\b[^>]*>", re.IGNORECASE)
+_AI_HTML_ENTITY_MAP = {
+    "&nbsp;": " ",
+    "&mdash;": "—",
+    "&ndash;": "–",
+    "&laquo;": "«",
+    "&raquo;": "»",
+}
+_AI_ENTITY_RE = re.compile(r"&(?:nbsp|mdash|ndash|laquo|raquo);", re.IGNORECASE)
+
+
+def normalize_ai_html_tags(text: str) -> str:
+    """تبدیل تگ‌ها و entityهای HTML رایج ولی نامعتبر تلگرام در خروجی LLM پیش از html.escape."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _AI_BREAK_TAG_RE.sub("\n", s)
+    s = _AI_BLOCK_CLOSE_RE.sub("\n", s)
+    s = _AI_ENTITY_RE.sub(lambda m: _AI_HTML_ENTITY_MAP.get(m.group(0).lower(), " "), s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
 _DECORATIVE_DIVIDER_RE = re.compile(r"^(?:[-=_─━*•]\s*){3,}$")
 _HORIZ_SPACES_RE = re.compile(r"[ \t]{2,}")
 

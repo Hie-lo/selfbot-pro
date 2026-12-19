@@ -169,7 +169,7 @@ async def notify_admins_upgrade_request(bot, req_info: dict) -> bool:
     text = (
         f"🔔 <b>درخواست ارتقای سطح جدید</b>\n\n"
         f"👤 کاربر: <b>{disp}</b>{uname_part}\n"
-        f"🆔 آیدی عددی: <code>{tg_id or uid}</code>\n"
+        f"🔖 آیدی عددی: <code>{tg_id or uid}</code>\n"
         f"🏅 مسیر ارتقا: <b>{from_title}</b> ⬅️ <b>{to_title}</b>\n"
         f"🪙 کل سکه: <b>{pts:,}</b> (فعالیت: <b>{act_pts:,}</b>)"
     )
@@ -917,11 +917,11 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
             try:
                 res = await loyalty.approve_upgrade_request(req_id)
             except ValueError:
-                await query.answer("ℹ️ این درخواست قبلاً بررسی شده است.", show_alert=True)
+                await query.answer("📌 این درخواست قبلاً بررسی شده است.", show_alert=True)
                 if mode == "n":
                     await _safe_edit(
                         query,
-                        "ℹ️ این درخواست قبلاً بررسی شده است.",
+                        "📌 این درخواست قبلاً بررسی شده است.",
                         InlineKeyboardMarkup([
                             [styled_button("📩 لیست درخواست‌ها", callback_data="ae:upg:0")]
                         ]),
@@ -972,11 +972,11 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             await loyalty.reject_upgrade_request(req_id)
         except ValueError:
-            await query.answer("ℹ️ این درخواست قبلاً بررسی شده است.", show_alert=True)
+            await query.answer("📌 این درخواست قبلاً بررسی شده است.", show_alert=True)
             if mode == "n":
                 await _safe_edit(
                     query,
-                    "ℹ️ این درخواست قبلاً بررسی شده است.",
+                    "📌 این درخواست قبلاً بررسی شده است.",
                     InlineKeyboardMarkup([
                         [styled_button("📩 لیست درخواست‌ها", callback_data="ae:upg:0")]
                     ]),

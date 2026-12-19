@@ -1147,7 +1147,7 @@ async def attribution_header(job: ForwardJob, client, msg) -> str:
     )
 
     link = msg_link_cache.get((job.id, msg.id))
-    link_line = f"🔗 {link}" if link else f"🆔 پیام: {msg.id}"
+    link_line = f"🔗 {link}" if link else f"🔖 پیام: {msg.id}"
 
     lines = [chat_line, sender_line]
     if date_line:
@@ -1538,7 +1538,7 @@ def pending_job_summary(row: dict) -> str:
 
     progress = f"{done:,} از {total:,}" if total else f"{done:,}"
     return (
-        f"🆔 <code>{row['id']}</code> | {status}\n"
+        f"🔖 شناسه: <code>{row['id']}</code> | {status}\n"
         f"📤 {html.escape(str(row.get('src_name') or ''))} → "
         f"📥 {html.escape(str(row.get('dst_name') or ''))}\n"
         f"📨 ارسال‌شده: {progress}"

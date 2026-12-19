@@ -990,7 +990,7 @@ class AiReplyPlugin(BasePlugin):
                 await self._notify_owner(
                     "⚠️ <b>هیچ سرویس AI جواب نداد</b> — چون «پاسخ جانشین» را "
                     "روشن کرده‌ای، یک پاسخ معمولی فرستاده شد.\n"
-                    "providerها و کلیدها را با <code>.ai وضعیت</code> چک کن."
+                    "سرویس‌ها و کلیدها را با <code>.ai وضعیت</code> چک کن."
                 )
             else:
                 self.logger.warning("all providers failed — no reply sent (fallback disabled)")
@@ -1418,9 +1418,9 @@ class AiReplyPlugin(BasePlugin):
             await self._reply_notify(
                 f"😴 بازه‌ی سکوت فعلی: <code>{self._esc(cur)}</code> "
                 f"به وقت <code>{self._esc(self._cfg.get('timezone') or 'سرور')}</code>\n\n"
-                "• <code>.ai سکوت 1-8</code> — از ۱ شب تا ۸ صبح ساکت\n"
-                "• <code>.ai سکوت 23-7</code> — بازه‌ی شب‌رو\n"
-                "• <code>.ai سکوت خاموش</code> — همیشه جواب بده\n"
+                "• \u200f<code>.ai سکوت 1-8</code> — از ۱ شب تا ۸ صبح ساکت\n"
+                "• \u200f<code>.ai سکوت 23-7</code> — بازه‌ی شب‌رو\n"
+                "• \u200f<code>.ai سکوت خاموش</code> — همیشه جواب بده\n"
                 "💡 ساعت به وقت <b>خودت</b> حساب می‌شود، نه وقت سرور.")
             return
         if raw in ("خاموش", "off", "-", "0"):
@@ -1501,9 +1501,9 @@ class AiReplyPlugin(BasePlugin):
                 f"• پیش‌فرض کلی: {default} ثانیه\n"
                 + (f"• تنظیم اختصاصی این شخص: {own} ثانیه\n"
                    if own is not None and int(own) >= 0 else "")
-                + "\n• <code>.ai مکث 30</code> — فقط برای همین شخص\n"
-                "• <code>.ai مکث خاموش</code> — بی‌مکث برای همین شخص\n"
-                "• <code>.ai مکث پیش‌فرض</code> — برگشت به پیش‌فرض کلی\n\n"
+                + "\n• \u200f<code>.ai مکث 30</code> — فقط برای همین شخص\n"
+                "• \u200f<code>.ai مکث خاموش</code> — بی‌مکث برای همین شخص\n"
+                "• \u200f<code>.ai مکث پیش‌فرض</code> — برگشت به پیش‌فرض کلی\n\n"
                 "💡 مکث یعنی بعد از این‌که <b>خودت</b> در چت پیام دادی، AI چند "
                 "ثانیه بعد وارد شود. پاسخ‌های خود AI مکث نمی‌سازند.")
             return
@@ -1540,7 +1540,7 @@ class AiReplyPlugin(BasePlugin):
             await self._reply_notify(
                 f"🌍 منطقه‌ی زمانی فعلی: <code>{self._esc(self._cfg.get('timezone') or 'سرور')}</code>\n"
                 "ساعت سکوت به این وقت حساب می‌شود. مثال:\n"
-                "<code>.ai منطقه Asia/Tehran</code> · <code>.ai منطقه Europe/Berlin</code>")
+                "\u200f<code>.ai منطقه Asia/Tehran</code> · <code>.ai منطقه Europe/Berlin</code>")
             return
         try:
             from zoneinfo import ZoneInfo
@@ -1570,7 +1570,7 @@ class AiReplyPlugin(BasePlugin):
             return
         new = raw in ("روشن", "on", "yes", "1", "فعال")
         if raw not in ("روشن", "on", "yes", "1", "فعال", "خاموش", "off", "no", "0", "غیرفعال"):
-            await self._reply_notify("❓ <code>.ai همه روشن</code> یا <code>.ai همه خاموش</code>")
+            await self._reply_notify("❓ قالب: \u200f<code>.ai همه روشن</code> یا <code>.ai همه خاموش</code>")
             return
         await self._save_config(all_private=new)
         await self._reply_notify(
@@ -1679,7 +1679,7 @@ class AiReplyPlugin(BasePlugin):
             await self._reply_notify(f"🔍 چیزی درباره‌ی «{self._esc(arg)}» در حافظه نیست.")
             return
         kinds = {"msg": "💬", "note": "📝", "fact": "📌"}
-        out = [f"🔍 <b>{self._esc(arg)}</b> — {len(rows)} نتیجه:\n"]
+        out = [f"🔍 نتیجه «<b>{self._esc(arg)}</b>» ({len(rows)} مورد):\n"]
         for r in rows:
             who = "من" if r.get("is_out") else "او"
             out.append(f"{kinds.get(r['kind'], '•')} {who}: {self._esc(r['content'][:160])}")

@@ -348,10 +348,11 @@ async def cb_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     has_sub = await check_subscription(user)
     plan_text = "✅ فعال" if has_sub else "❌ ندارید"
     await query.edit_message_text(
-        t("panel_title", status=status, plan=plan_text),
+        t("panel_title", status=html.escape(str(status)), plan=plan_text),
         reply_markup=await main_kb_for_user(
             update.effective_user.id, True, db_user_id=user["id"]
         ),
+        parse_mode="HTML",
     )
 
 
@@ -379,9 +380,9 @@ async def cb_features(update: Update, context: ContextTypes.DEFAULT_TYPE):
     features = await db.get_features(user["id"])
     enabled_map = {f["feature_name"]: f["is_enabled"] for f in features}
     await query.edit_message_text(
-        "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
+        "🧩 <b>قابلیت‌ها</b>\n\nروی هر قابلیت بزنید:",
         reply_markup=features_kb(enabled_map, allowed_features=allowed, db_user_id=user["id"]),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -422,9 +423,9 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
         vis_keys = {f[0] for f in ALWAYS_ON_FEATURES + TOGGLEABLE_FEATURES}
         if allowed & vis_keys:
             await query.edit_message_text(
-                "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
+                "🧩 <b>قابلیت‌ها</b>\n\nروی هر قابلیت بزنید:",
                 reply_markup=features_kb(enabled_map, allowed_features=allowed, db_user_id=user["id"]),
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
         else:
             name = update.effective_user.first_name or "کاربر"
@@ -470,9 +471,9 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
     allowed = await entitlements.get_effective_features(user["id"])
     enabled_map[feature_name] = new_state
     await query.edit_message_text(
-        "🧩 **قابلیت‌ها**\n\nروی هر قابلیت بزنید:",
+        "🧩 <b>قابلیت‌ها</b>\n\nروی هر قابلیت بزنید:",
         reply_markup=features_kb(enabled_map, allowed_features=allowed, db_user_id=user["id"]),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -491,9 +492,9 @@ async def cb_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     allowed = await entitlements.get_effective_features(user["id"])
     await query.edit_message_text(
-        "📂 **مسیر ذخیره‌سازی**\n\nبرای هر قابلیت مقصد را مشخص کنید:",
+        "📂 <b>مسیر ذخیره‌سازی</b>\n\nبرای هر قابلیت مقصد را مشخص کنید:",
         reply_markup=storage_menu_kb(allowed_features=allowed),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -501,9 +502,9 @@ async def _deny_storage_stale(query, update, user: dict) -> None:
     await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
     allowed = await entitlements.get_effective_features(user["id"])
     await query.edit_message_text(
-        "📂 **مسیر ذخیره‌سازی**\n\nبرای هر قابلیت مقصد را مشخص کنید:",
+        "📂 <b>مسیر ذخیره‌سازی</b>\n\nبرای هر قابلیت مقصد را مشخص کنید:",
         reply_markup=storage_menu_kb(allowed_features=allowed),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -523,12 +524,16 @@ async def cb_storage_feature(update: Update, context: ContextTypes.DEFAULT_TYPE)
     target = await db.get_storage_target(user["id"], feature_name)
     current = "تنظیم نشده"
     if target:
-        current = "💾 Saved Messages" if target["target_type"] == "saved" else f"📢 {target.get('target_title', target['target_id'])}"
+        current = (
+            "💾 پیام‌های ذخیره‌شده (Saved Messages)"
+            if target["target_type"] == "saved"
+            else f"📢 {target.get('target_title', target['target_id'])}"
+        )
     fname = ALL_FEATURES.get(feature_name, feature_name)
     await query.edit_message_text(
-        f"📂 **{fname}**\n\nمسیر فعلی: {current}\n\nمقصد جدید:",
+        f"📂 <b>{html.escape(str(fname))}</b>\n\nمسیر فعلی: {html.escape(str(current))}\n\nمقصد جدید:",
         reply_markup=storage_target_kb(feature_name),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -734,7 +739,7 @@ async def cb_storage_owned_pick(update: Update, context: ContextTypes.DEFAULT_TY
     await query.edit_message_text(
         f"✅ مسیر ذخیره‌سازی «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
         f"📂 نام مقصد: <b>{safe_title}</b>\n"
-        f"🆔 آیدی عددی: <code>{target_id}</code>\n"
+        f"🔖 آیدی عددی: <code>{target_id}</code>\n"
         f"👑 مالک: شما",
         reply_markup=back_kb("storage"),
         parse_mode="HTML",
@@ -856,7 +861,7 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
     await update.message.reply_text(
         f"✅ مسیر ذخیره‌سازی «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
         f"📂 نام مقصد: <b>{safe_title}</b>\n"
-        f"🆔 آیدی عددی: <code>{target_id}</code>",
+        f"🔖 آیدی عددی: <code>{target_id}</code>",
         reply_markup=await main_kb_for_user(
             update.effective_user.id, True, db_user_id=user["id"]
         ),
@@ -966,7 +971,7 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
             update.effective_chat,
             code_entry_text(""),
             reply_markup=numpad_kb(""),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
     except Exception as e:
         logger.warning(f"Numpad display failed user {user['id']}: {e}")
@@ -992,7 +997,7 @@ async def cb_code_digit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(
         code_entry_text(entered),
         reply_markup=numpad_kb(entered),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
     # اگر ۵ رقم کامل شد → لاگین
@@ -1014,7 +1019,7 @@ async def cb_code_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(
         code_entry_text(entered),
         reply_markup=numpad_kb(entered),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1042,8 +1047,8 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
 
     # نمایش loading
     await query.edit_message_text(
-        "⏳ **در حال بررسی کد...**",
-        parse_mode="Markdown",
+        "⏳ <b>در حال بررسی کد...</b>",
+        parse_mode="HTML",
     )
 
     try:
@@ -1476,12 +1481,12 @@ async def cb_monitor_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     routes = await db.get_all_channel_routes(user["id"])
 
     await query.edit_message_text(
-        "📡 **مانیتور کانال**\n\n"
+        "📡 <b>مانیتور کانال</b>\n\n"
         "هر کانال را به یک مقصد وصل کنید.\n"
         "با دکمه ✅/❌ فعال/غیرفعال کنید.\n"
         "با 🗑 حذف کنید.",
         reply_markup=monitor_menu_kb(routes),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1515,12 +1520,12 @@ async def cb_mon_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # رفرش منو
     routes = await db.get_all_channel_routes(user["id"])
     await query.edit_message_text(
-        "📡 **مانیتور کانال**\n\n"
+        "📡 <b>مانیتور کانال</b>\n\n"
         "هر کانال را به یک مقصد وصل کنید.\n"
         "با دکمه ✅/❌ فعال/غیرفعال کنید.\n"
         "با 🗑 حذف کنید.",
         reply_markup=monitor_menu_kb(routes),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1538,9 +1543,9 @@ async def cb_mon_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
     await query.edit_message_text(
-        f"⚠️ آیا مسیر مانیتور `{src_id}` حذف شود?",
+        f"⚠️ آیا مسیر مانیتور <code>{src_id}</code> حذف شود؟",
         reply_markup=mon_confirm_delete_kb(src_id),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1573,10 +1578,10 @@ async def cb_mon_confirm_del(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     routes = await db.get_all_channel_routes(user["id"])
     await query.edit_message_text(
-        "📡 **مانیتور کانال**\n\n"
+        "📡 <b>مانیتور کانال</b>\n\n"
         "هر کانال را به یک مقصد وصل کنید.",
         reply_markup=monitor_menu_kb(routes),
-        parse_mode="Markdown",
+        parse_mode="HTML",
     )
 
 
@@ -1598,7 +1603,7 @@ async def cb_mon_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📡 <b>اضافه کردن مسیر جدید</b>\n\n"
         "آیدی یا یوزرنیم <b>کانال منبع</b> را بفرستید:\n\n"
         "مثال: <code>@channel_name</code> یا <code>-1001234567890</code>\n\n"
-        "/cancel برای انصراف",
+        "برای انصراف /cancel بزنید",
         parse_mode="HTML",
     )
 
@@ -1629,7 +1634,7 @@ async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_
             "لطفاً یکی از این فرمت‌ها را بفرستید:\n"
             "• یوزرنیم با @ (مثل <code>@channel</code>)\n"
             "• آیدی عددی (مثل <code>-1001234567890</code>)\n\n"
-            "/cancel برای انصراف",
+            "برای انصراف /cancel بزنید",
             parse_mode="HTML",
         )
         return
@@ -1642,7 +1647,7 @@ async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_
         f"✅ منبع دریافت شد: <code>{safe_text}</code>\n\n"
         f"حالا آیدی یا یوزرنیم <b>مقصد</b> را بفرستید:\n\n"
         f"مثال: <code>@dest_channel</code> یا <code>-1001234567890</code>\n\n"
-        f"/cancel برای انصراف",
+        f"برای انصراف /cancel بزنید",
         parse_mode="HTML",
     )
 
@@ -1681,7 +1686,7 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
         await update.message.reply_text(
             "❌ <b>فرمت مقصد نامعتبر است.</b>\n\n"
             "لطفاً یوزرنیم با @ یا آیدی عددی بفرستید.\n\n"
-            "/cancel برای انصراف",
+            "برای انصراف /cancel بزنید",
             parse_mode="HTML",
         )
         return

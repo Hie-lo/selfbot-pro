@@ -168,7 +168,7 @@ async def main():
         assert len(res_list) == 1 and cache_t == 0 and personal is True
         kb_rows = res_list[0].reply_markup.inline_keyboard
         btn_texts = [b.text for row in kb_rows for b in row]
-        assert "🇮🇷 فارسی" in btn_texts and "🇬🇧 English" in btn_texts and "✖️ بستن" in btn_texts
+        assert "فارسی 🇮🇷" in btn_texts and "🇬🇧 English" in btn_texts and "✖️ بستن" in btn_texts
         for row in kb_rows:
             for b in row:
                 assert len(b.callback_data.encode()) <= 64
@@ -213,7 +213,7 @@ async def main():
         edited_html, pmode, markup = q_ok.edits[0]
         assert pmode == "HTML"
         assert edited_html == "<blockquote>Hello &lt;world&gt; &amp; friends</blockquote>\nسلام &lt;دنیا&gt; و دوستان"
-        assert any("✅ 🇮🇷 فارسی" == b.text for row in markup.inline_keyboard for b in row)
+        assert any("✅ فارسی 🇮🇷" == b.text for row in markup.inline_keyboard for b in row)
 
         # 7) MessageNotModifiedError (BadRequest) نباید کرش کند
         q_same = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999, raise_not_modified=True)

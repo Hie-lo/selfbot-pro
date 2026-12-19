@@ -29,7 +29,7 @@ from telegram.ext import ContextTypes
 
 from bot.help_panel import _allowed_inline
 from bot.ui_theme import styled_button
-from core import ai_providers, entitlements, runtime
+from core import ai_context, ai_providers, entitlements, runtime
 from database import db
 
 
@@ -60,9 +60,9 @@ MAX_MESSAGE_CHARS = 3900
 
 DEFAULT_LANG_CODES = ("fa", "en")
 LANG_CATALOG: dict[str, tuple[str, str]] = {
-    "fa": ("🇮🇷 فارسی", "Persian (Farsi)"),
+    "fa": ("فارسی 🇮🇷", "Persian (Farsi)"),
     "en": ("🇬🇧 English", "English"),
-    "ar": ("🇸🇦 العربية", "Arabic"),
+    "ar": ("العربية 🇸🇦", "Arabic"),
     "tr": ("🇹🇷 Türkçe", "Turkish"),
     "de": ("🇩🇪 Deutsch", "German"),
     "fr": ("🇫🇷 Français", "French"),
@@ -167,7 +167,7 @@ def format_translation_output(original_text: str, translated_text: str) -> str:
     escaped_orig = html.escape(orig_snip)
     header = f"<blockquote>{escaped_orig}</blockquote>\n"
     max_body = max(200, MAX_MESSAGE_CHARS - len(header))
-    body_raw = (translated_text or "").strip()
+    body_raw = ai_context.normalize_ai_html_tags(translated_text)
     escaped_body = html.escape(body_raw)
     if len(escaped_body) > max_body:
         # کوتاه‌سازی ایمن پیش از escape تا تگ HTML شکسته نشود

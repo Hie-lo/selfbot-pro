@@ -32,7 +32,7 @@ TEXTS = {
     "login_invalid_code": "❌ کد نامعتبر.",
     "login_already": "⚠️ قبلاً متصل شده.",
     "panel_title": (
-        "⚙️ **پنل سلف‌بات**\n\n"
+        "⚙️ <b>پنل سلف‌بات</b>\n\n"
         "اکانت: {status}\n"
         "اشتراک: {plan}"
     ),
@@ -41,7 +41,7 @@ TEXTS = {
     "storage_set": "✅ مسیر «{feature}»: {target}",
     "storage_ask": (
         "📂 مسیر ذخیره «{feature}»:\n\n"
-        "۱. Saved Messages\n"
+        "۱. پیام‌های ذخیره‌شده (Saved Messages)\n"
         "۲. آیدی/یوزرنیم چنل/گروه"
     ),
     "status_connected": "🟢 متصل",
@@ -103,7 +103,7 @@ TEXTS = {
     ),
     "sub_receipt_received": (
         "✅ <b>درخواست شما ثبت شد!</b>\n\n"
-        "🆔 شماره درخواست: <code>{req_id}</code>\n"
+        "🔖 شماره درخواست: <code>{req_id}</code>\n"
         "💎 پلن: {title}\n"
         "💰 مبلغ: {price} تومان\n\n"
         "⏳ در انتظار تایید ادمین. نتیجه به شما اطلاع داده می‌شود."
@@ -126,7 +126,7 @@ TEXTS = {
     "sub_no_request": "📭 هنوز درخواست اشتراکی ثبت نکرده‌اید.",
     "sub_my_requests": (
         "🧾 <b>درخواست‌های اشتراک شما</b>\n\n"
-        "🆔 {req_id} | 💎 {title} | {status} | {date}"
+        "🔖 {req_id} | 💎 {title} | {status} | {date}"
     ),
     "status_pending": "⏳ در انتظار بررسی",
     "status_approved": "✅ تایید شده",
@@ -155,7 +155,7 @@ TEXTS = {
     ),
     "admin_user_title": (
         "👤 <b>{name}</b>{username}\n\n"
-        "🆔 عددی: <code>{tg_id}</code>\n"
+        "🔖 عددی: <code>{tg_id}</code>\n"
         "📦 پلن: <b>{plan}</b>\n"
         "📅 انقضا: <b>{expires}</b>\n"
         "📊 وضعیت: {status}\n"
@@ -174,9 +174,9 @@ TEXTS = {
     "admin_req_ask_reject": "علت رد درخواست را بنویسید:\n(یا /cancel بزنید)",
     "admin_req_new": (
         "🔔 <b>درخواست اشتراک جدید</b>\n\n"
-        "🆔 درخواست: <code>{req_id}</code>\n"
+        "🔖 درخواست: <code>{req_id}</code>\n"
         "👤 کاربر: {name}{username}\n"
-        "🆔 عددی: <code>{tg_id}</code>\n"
+        "🔖 عددی: <code>{tg_id}</code>\n"
         "💎 پلن: <b>{title}</b> ({days} روز)\n"
         "💰 مبلغ: <b>{price} تومان</b>\n"
         "📅 تاریخ: {date}\n\n"
@@ -233,7 +233,7 @@ TEXTS = {
         "<code>@channel</code>\n"
         "<code>-1001234567890</code>\n"
         "<code>https://t.me/channel</code>\n\n"
-        "/cancel برای انصراف"
+        "برای انصراف /cancel بزنید"
     ),
     "fwd_src_manual_note": (
         "✍️ <b>مبدأ را دستی وارد کنید</b>\n\n"

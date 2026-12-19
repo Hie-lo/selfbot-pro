@@ -193,7 +193,7 @@ def build_stake_picker_card(
 
     if user is None:
         text = (
-            f"🎮 <b>{safe_title}</b>\n\n"
+            f"🎮 بازی <b>{safe_title}</b>\n\n"
             "برای شروع بازی شرطی در <b>Xp</b>، ابتدا حساب خودت را در ربات ثبت کن."
         )
         kb = InlineKeyboardMarkup(
@@ -203,7 +203,7 @@ def build_stake_picker_card(
 
     if bool(user.get("is_banned", False)):
         text = (
-            f"🎮 <b>{safe_title}</b>\n\n"
+            f"🎮 بازی <b>{safe_title}</b>\n\n"
             "⛔ حساب کاربری شما در حال حاضر مسدود است و امکان ثبت شرط وجود ندارد."
         )
         return text, InlineKeyboardMarkup([])
@@ -215,7 +215,7 @@ def build_stake_picker_card(
 
     if net_prof >= policy.daily_net_profit_cap:
         text = (
-            f"🎮 <b>{safe_title}</b>\n\n"
+            f"🎮 بازی <b>{safe_title}</b>\n\n"
             f"🛑 سقف سود روزانه شما تکمیل شده است (<b>{policy.daily_net_profit_cap:,}</b> سکه).\n"
             "⏰ ریست در ۰۰:۰۰ تهران انجام می‌شود."
         )
@@ -223,7 +223,7 @@ def build_stake_picker_card(
 
     if coins < GLOBAL_MIN_BET:
         text = (
-            f"🎮 <b>{safe_title}</b>\n\n"
+            f"🎮 بازی <b>{safe_title}</b>\n\n"
             f"🪙 موجودی شما کافی نیست (حداقل <b>{GLOBAL_MIN_BET}</b> سکه لازم است).\n"
             f"موجودی فعلی: <b>{coins:,} سکه</b>"
         )
@@ -249,7 +249,7 @@ def build_stake_picker_card(
         rows.append(cur_row)
 
     lines = [
-        f"🎮 <b>{safe_title}</b> | <b>Xp</b>",
+        f"🎮 بازی <b>{safe_title}</b> | <b>Xp</b>",
         f"🪙 موجودی: <b>{coins:,} سکه</b>  |  📈 سود امروز: <b>{net_prof:+,}/{policy.daily_net_profit_cap:,}</b>",
         "مبلغ شرط خود را انتخاب کنید:",
     ]

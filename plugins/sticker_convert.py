@@ -166,7 +166,9 @@ class StickerConvertPlugin(BasePlugin):
 
             except ImportError:
                 await self.client.send_message(
-                    event.chat_id, "❌ Pillow نصب نیست: `pip install Pillow`"
+                    event.chat_id,
+                    "❌ Pillow نصب نیست: <code>pip install Pillow</code>",
+                    parse_mode="html",
                 )
             except Exception as e:
                 self.logger.error(f"Convert error: {e}")
