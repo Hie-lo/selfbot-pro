@@ -30,6 +30,13 @@ from bot.inline_panel_kit import (
 )
 from bot.ui_theme import styled_button
 from core import entitlements, loyalty
+from core.betting_engine import (
+    get_bet_tier_policy,
+    get_session_lock,
+    release_session_lock,
+    user_level_from_tier_slug,
+)
+from core.economy_config import get_tier_economy
 from core.games_engine import (
     MINES_BETS,
     MINES_COUNTS,
@@ -651,22 +658,43 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
 def render_mines_config_card(
     owner_db_id: int,
     owner_name: str,
-    bet: int = 50,
+    bet: int = 0,
     mines: int = 5,
     balance: int | None = None,
     *,
+    tier_order: int = 1,
     owner_gender: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     owner = sanitize_display_name(owner_name, gender=owner_gender)
+    policy = get_bet_tier_policy(tier_order)
+    presets: list[int] = list(policy.presets)
+    if balance is not None and int(balance) < presets[0]:
+        for low in (5, 10, 15):
+            if low <= min(int(balance), policy.max_bet) and low not in presets:
+                presets.append(low)
+        presets.sort()
+    if int(bet) != 0 and not (policy.min_bet <= int(bet) <= policy.max_bet):
+        bet = 0
+
     bal_seg = f"  |  🪙 موجودی: <code>{int(balance):,}</code>" if balance is not None else ""
     if int(bet) == 0:
         stat_line = f"حالت: <b>بازی آزاد (بدون سکه)</b> 🆓  |  💣 بمب: <code>{mines}</code>{bal_seg}"
     else:
         stat_line = f"💰 شرط: <code>{bet:,}</code> سکه  |  💣 بمب: <code>{mines}</code>{bal_seg}"
 
+    l1_hint = ""
+    if int(policy.level) == 1:
+        eco1 = get_tier_economy(1)
+        eco2 = get_tier_economy(2)
+        l1_hint = (
+            f"\n🔒 سقف شرط سطح ۱: <code>{eco1.bet_max:,}</code> و سقف برد "
+            f"<code>{eco1.bet_max_payout:,}</code> سکه (ارتقا به سطح ۲ ← تا "
+            f"<code>{eco2.bet_max:,}</code> / <code>{eco2.bet_max_payout:,}</code>)"
+        )
+
     text = (
         f"💣 <b>مین‌روب شرطی</b> • <b>{owner}</b>\n\n"
-        f"<blockquote>{stat_line}</blockquote>\n\n"
+        f"<blockquote>{stat_line}</blockquote>{l1_hint}\n\n"
         "👇 مبلغ شرط و تعداد بمب را انتخاب و بازی را شروع کنید:"
     )
 
@@ -680,8 +708,8 @@ def render_mines_config_card(
             style="primary" if (b == 0 and bet == 0) else None,
         )
 
-    bet_row1 = [_bet_btn(0), _bet_btn(25), _bet_btn(50)]
-    bet_row2 = [_bet_btn(100), _bet_btn(250), _bet_btn(500)]
+    bet_row1 = [_bet_btn(0)] + [_bet_btn(p) for p in presets[:2]]
+    bet_row2 = [_bet_btn(p) for p in presets[2:]]
     mine_row = [
         styled_button(
             f"{'✅ ' if m == mines else ''}💣 {m}",
@@ -694,7 +722,11 @@ def render_mines_config_card(
         styled_button(start_lbl, callback_data=f"gm:mn:g:{bet}:{mines}:{owner_db_id}", style="success"),
         styled_button("❌ بستن", callback_data=f"gm:mn:k:{owner_db_id}", style="danger"),
     ]
-    return text, InlineKeyboardMarkup([bet_row1, bet_row2, mine_row, act_row])
+    kb_rows = [bet_row1]
+    if bet_row2:
+        kb_rows.append(bet_row2)
+    kb_rows.extend([mine_row, act_row])
+    return text, InlineKeyboardMarkup(kb_rows)
 
 
 def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -797,6 +829,7 @@ def _game_articles_for_user(
     first_name: str,
     balance: int | None,
     *,
+    tier_order: int = 1,
     host_gender: str | None = None,
 ) -> list[tuple[str, InlineQueryResultArticle]]:
     items: list[tuple[str, InlineQueryResultArticle]] = []
@@ -852,9 +885,10 @@ def _game_articles_for_user(
     t_mn, kb_mn = render_mines_config_card(
         db_uid,
         first_name,
-        bet=50,
+        bet=0,
         mines=5,
         balance=balance,
+        tier_order=tier_order,
         owner_gender=host_gender,
     )
     items.append((
@@ -904,11 +938,13 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     first_name = _actor_name(iq.from_user) or str(actor.get("first_name") or "بازیکن")
     bal = int(actor.get("loyalty_points") or 0)
+    tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
     articles = _game_articles_for_user(
         db_uid,
         iq.from_user.id,
         first_name,
         bal,
+        tier_order=tier_order,
         host_gender=actor.get("gender"),
     )
     results = _match_game_articles(articles, iq.query or "")
@@ -931,6 +967,7 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
 
     if await _is_inline_games_enabled(db_uid):
         bal = int(actor.get("loyalty_points") or 0)
+        tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
         results.extend(
             art
             for _, art in _game_articles_for_user(
@@ -938,6 +975,7 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
                 iq.from_user.id,
                 first_name,
                 bal,
+                tier_order=tier_order,
                 host_gender=actor.get("gender"),
             )
         )
@@ -960,7 +998,7 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
         return None
     text = (
         "🎮 <b>بازی‌های گروهی و شرطی داخل چت</b>\n\n"
-        "<blockquote>🪙 سقف روزانه: <code>200</code> سکه اشتراک / <code>60</code> سکه تست</blockquote>\n\n"
+        "<blockquote>🪙 سقف روزانه: <code>۱۵۰</code> تا <code>۹۰۰</code> سکه بر اساس سطح</blockquote>\n\n"
         "▫️ 🕵️ <b>جاسوس کیه؟</b> (۳ تا ۸ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
         "▫️ 🔥 <b>جرأت یا حقیقت</b> (۲ تا ۱۰ نفر) — میزبان <code>+30</code> • اعضا <code>+20</code> سکه\n"
         "▫️ 🔴 <b>چهار در یک ردیف</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
@@ -1239,14 +1277,33 @@ async def _apply_mines_open_result(
         await query.answer(msg, show_alert=True)
         return
     final_bal = None
+    alert_flag = kind in ("boom", "auto_win")
     if not g.is_free_play:
-        if kind == "auto_win":
-            res = await loyalty.settle_mines_cashout(actor_tg, g.payout_amount, is_win=True)
-            final_bal = int(res["balance"])
+        if (
+            kind == "safe"
+            and g.max_payout_cap is not None
+            and g.current_payout >= int(g.max_payout_cap)
+        ):
+            g.cashed_out = True
+            g.finished = True
+            g.settled = True
+            g.payout_amount = int(g.max_payout_cap)
+            res = await loyalty.settle_mines_cashout(
+                actor_tg, g.payout_amount, bet=g.bet_amount, is_win=True
+            )
+            final_bal = int(res.get("balance") or 0)
+            msg = f"🏆 سقف برد این سطح تکمیل شد و جایزه واریز شد! (+{g.payout_amount:,} سکه)"
+            alert_flag = True
+        elif kind == "auto_win":
+            res = await loyalty.settle_mines_cashout(
+                actor_tg, g.payout_amount, bet=g.bet_amount, is_win=True
+            )
+            final_bal = int(res.get("balance") or 0)
         elif kind == "boom":
+            await loyalty.record_mines_loss(actor_tg, g.bet_amount)
             u_now = await db.get_user(actor_tg)
             final_bal = int((u_now or {}).get("loyalty_points") or 0)
-    await query.answer(msg, show_alert=(kind in ("boom", "auto_win")))
+    await query.answer(msg, show_alert=alert_flag)
     t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
     await _safe_edit(query, t_txt, t_kb)
 
@@ -1809,6 +1866,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     unregister_game(old)
             clicker = await db.get_user(actor_tg)
             bal = int((clicker or {}).get("loyalty_points") or 0)
+            tier_order = user_level_from_tier_slug((clicker or {}).get("tier_slug"))
             if clicker and clicker.get("gender") is not None:
                 owner_gender = clicker.get("gender")
             await query.answer("🔁 آماده‌سازی دست جدید!")
@@ -1818,6 +1876,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 bet=prev_bet,
                 mines=prev_mines,
                 balance=bal,
+                tier_order=tier_order,
                 owner_gender=owner_gender,
             )
             await _safe_edit(query, t_txt, t_kb)
@@ -1841,6 +1900,15 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.answer("⛔ فقط شروع‌کننده‌ی این بازی می‌تواند تنظیم کند.", show_alert=True)
                 return
 
+            tier_order = user_level_from_tier_slug(clicker.get("tier_slug"))
+            policy = get_bet_tier_policy(tier_order)
+            if bet > 0 and not (policy.min_bet <= bet <= policy.max_bet):
+                await query.answer(
+                    f"🔒 سقف شرط مجاز در سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
+                    show_alert=True,
+                )
+                return
+
             if act == "c":
                 if is_msg_cancelled(msg_key) or get_game_by_msg_key(msg_key) is not None:
                     await query.answer("این بازی قبلاً شروع یا بسته شده است.", show_alert=True)
@@ -1853,6 +1921,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     bet=bet,
                     mines=mines,
                     balance=bal,
+                    tier_order=tier_order,
                     owner_gender=clicker.get("gender"),
                 )
                 await _safe_edit(query, t_txt, t_kb)
@@ -1891,6 +1960,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     mines_count=mines,
                     now_mono=now,
                     allow_free_play=True,
+                    max_payout_cap=policy.max_payout_per_game if bet > 0 else None,
                     host_gender=clicker.get("gender"),
                 )
                 register_game(g, now_mono=now)
@@ -1904,54 +1974,74 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         if act in ("o", "rnd", "w", "x") and len(parts) >= 4:
-            g = get_game(parts[3])
+            gid = parts[3]
+            g = get_game(gid)
             if not isinstance(g, MinesGame):
                 await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
                 await _safe_edit(query, "⏳ مهلت این بازی به پایان رسیده است.", None)
                 return
 
-            async with g.lock:
-                if act == "o" and len(parts) == 5:
-                    try:
-                        tile_idx = int(parts[4])
-                    except ValueError:
-                        await query.answer("❌ نامعتبر", show_alert=True)
-                        return
-                    ok, kind, msg = g.open_tile(actor_tg, tile_idx)
-                    await _apply_mines_open_result(query, g, actor_tg, ok, kind, msg)
-                    return
+            sess_lock = get_session_lock(f"mines:{gid}")
+            finished_after = False
+            try:
+                async with sess_lock:
+                    async with g.lock:
+                        if g.settled:
+                            await query.answer("این دست قبلاً تسویه شده است.", show_alert=True)
+                            finished_after = g.finished
+                            return
+                        if act == "o" and len(parts) == 5:
+                            try:
+                                tile_idx = int(parts[4])
+                            except ValueError:
+                                await query.answer("❌ نامعتبر", show_alert=True)
+                                return
+                            ok, kind, msg = g.open_tile(actor_tg, tile_idx)
+                            await _apply_mines_open_result(query, g, actor_tg, ok, kind, msg)
+                            finished_after = g.finished
+                            return
 
-                if act == "rnd" and len(parts) == 4:
-                    ok, kind, msg = g.open_random_tile(actor_tg)
-                    await _apply_mines_open_result(query, g, actor_tg, ok, kind, msg)
-                    return
+                        if act == "rnd" and len(parts) == 4:
+                            ok, kind, msg = g.open_random_tile(actor_tg)
+                            await _apply_mines_open_result(query, g, actor_tg, ok, kind, msg)
+                            finished_after = g.finished
+                            return
 
-                if act == "w" and len(parts) == 4:
-                    ok, payout, msg = g.prepare_cashout(actor_tg)
-                    if not ok:
-                        await query.answer(msg, show_alert=True)
-                        return
-                    final_bal = None
-                    if not g.is_free_play and payout > 0:
-                        res = await loyalty.settle_mines_cashout(actor_tg, payout, is_win=True)
-                        final_bal = int(res["balance"])
-                    await query.answer(msg, show_alert=True)
-                    t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
-                    await _safe_edit(query, t_txt, t_kb)
-                    return
+                        if act == "w" and len(parts) == 4:
+                            ok, payout, msg = g.prepare_cashout(actor_tg)
+                            if not ok:
+                                await query.answer(msg, show_alert=True)
+                                return
+                            final_bal = None
+                            if not g.is_free_play and payout > 0:
+                                res = await loyalty.settle_mines_cashout(
+                                    actor_tg, payout, bet=g.bet_amount, is_win=True
+                                )
+                                final_bal = int(res.get("balance") or 0)
+                            await query.answer(msg, show_alert=True)
+                            t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
+                            await _safe_edit(query, t_txt, t_kb)
+                            finished_after = g.finished
+                            return
 
-                if act == "x" and len(parts) == 4:
-                    ok, refund, msg = g.prepare_cancel_refund(actor_tg)
-                    if not ok:
-                        await query.answer(msg, show_alert=True)
-                        return
-                    final_bal = None
-                    if not g.is_free_play and refund > 0:
-                        res = await loyalty.settle_mines_cashout(actor_tg, refund, is_win=False)
-                        final_bal = int(res["balance"])
-                    await query.answer(msg, show_alert=True)
-                    t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
-                    await _safe_edit(query, t_txt, t_kb)
-                    return
+                        if act == "x" and len(parts) == 4:
+                            ok, refund, msg = g.prepare_cancel_refund(actor_tg)
+                            if not ok:
+                                await query.answer(msg, show_alert=True)
+                                return
+                            final_bal = None
+                            if not g.is_free_play and refund > 0:
+                                res = await loyalty.settle_mines_cashout(
+                                    actor_tg, refund, bet=g.bet_amount, is_win=False
+                                )
+                                final_bal = int(res.get("balance") or 0)
+                            await query.answer(msg, show_alert=True)
+                            t_txt, t_kb = render_mines_board_card(g, final_balance=final_bal)
+                            await _safe_edit(query, t_txt, t_kb)
+                            finished_after = g.finished
+                            return
+            finally:
+                if finished_after or g.finished:
+                    release_session_lock(f"mines:{gid}")
 
     await query.answer("❌ دستور نامعتبر", show_alert=True)

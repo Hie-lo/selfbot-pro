@@ -24,6 +24,7 @@ os.environ.setdefault("SESSION_SECRET_KEY", "test_secret_key_for_ci_32_bytes_min
 os.environ.setdefault("BOT_USERNAME", "SelfBotProHelperBot")
 
 from core import entitlements, loyalty, runtime  # noqa: E402
+from core.economy_config import tehran_day_key  # noqa: E402
 from core.feature_registry import FEATURES, get_feature, list_controllable_features  # noqa: E402
 from core.games_engine import (  # noqa: E402
     IDLE_EXPIRY_SECONDS,
@@ -167,7 +168,7 @@ async def test_economy_rebalance_and_migration_v9():
     assert rules["streak_bonus_points"] == 75
     assert rules["referral_points"] == 300
 
-    lk = await db.set_global_feature_point_lock("save_from_link", True)
+    lk = await db.set_global_feature_point_lock("anti_edit", True)
     assert lk["unlock_point_cost"] == 250
 
     # Pre-9 SQLite DB migration test (run twice to guarantee idempotency)
@@ -371,26 +372,28 @@ async def test_daily_caps_and_antifarm():
     unreg = await loyalty.grant_game_reward(999404, 35, game_type="c4", won=True, is_host=False, now_ts=day_ts)
     assert unreg["awarded"] == 0 and unreg["reason"] == "unregistered_or_banned"
 
-    # Host bonus cap (3 per day):
-    for i in range(4):
+    # Host bonus cap (5 per day) & active tier 1.25x multiplier (host 20 -> round(20 * 1.25) = 25):
+    for i in range(6):
         res_h = await loyalty.grant_game_reward(
             401, 20, game_type="spyfall", won=False, is_host=True, host_bonus_portion=20, now_ts=day_ts + i
         )
-        if i < 3:
-            assert res_h["awarded"] == 20
+        if i < 5:
+            assert res_h["awarded"] == 25
         else:
             assert res_h["awarded"] == 0 and res_h["reason"] == "host_cap"
 
-    # Pairwise anti-farm cap (2 per opponent/day):
+    # Pairwise anti-farm cap (3 per opponent/day, starter 1.0x mult, cap=150/day):
     p1 = await loyalty.grant_game_reward(402, 35, game_type="rps", won=True, is_host=False, opponent_key="tg:500", now_ts=day_ts)
     p2 = await loyalty.grant_game_reward(402, 35, game_type="rps", won=True, is_host=False, opponent_key="tg:500", now_ts=day_ts)
     p3 = await loyalty.grant_game_reward(402, 35, game_type="rps", won=True, is_host=False, opponent_key="tg:500", now_ts=day_ts)
+    p4 = await loyalty.grant_game_reward(402, 35, game_type="rps", won=True, is_host=False, opponent_key="tg:500", now_ts=day_ts)
     assert p1["awarded"] == 35
-    assert p2["awarded"] == 25  # capped by Free/Trial 60/day daily cap (35 + 25 == 60)!
-    assert p3["awarded"] == 0 and p3["reason"] in ("pairwise_cap", "daily_cap_reached")
+    assert p2["awarded"] == 35
+    assert p3["awarded"] == 35
+    assert p4["awarded"] == 0 and p4["reason"] == "pairwise_cap"
 
-    # Concurrent calls on Paid user respect exact 200 cap (starting from 60 already earned from 3 host bonuses):
-    # Remaining paid cap = 200 - 60 = 140
+    # Concurrent calls on active user respect exact 300 cap (starting from 125 already earned from 5 host bonuses):
+    # Remaining active cap = 300 - 125 = 175
     results = await asyncio.gather(
         *[
             loyalty.grant_game_reward(
@@ -400,14 +403,14 @@ async def test_daily_caps_and_antifarm():
         ]
     )
     added_sum = sum(r["awarded"] for r in results)
-    assert added_sum == 140
-    assert (await db.get_user_by_id(u_paid["id"]))["loyalty_points"] == 200
+    assert added_sum == 175
+    assert (await db.get_user_by_id(u_paid["id"]))["loyalty_points"] == 300
 
     # Pairwise tracker pruning: stale day_key != today_key MUST be pruned even when len <= _PAIRWISE_MAX_KEYS
     assert len(loyalty._PAIRWISE_GAME_REWARDS) <= loyalty._PAIRWISE_MAX_KEYS
     assert len(loyalty._PAIRWISE_GAME_REWARDS) > 0
     next_day_ts = day_ts + 86400.0
-    next_day_key = loyalty._utc_day_str(next_day_ts)
+    next_day_key = tehran_day_key(datetime.fromtimestamp(next_day_ts, tz=timezone.utc))
     await loyalty.grant_game_reward(
         401, 20, game_type="c4", won=True, is_host=False, opponent_key="tg:700", now_ts=next_day_ts
     )
@@ -560,9 +563,9 @@ async def test_mines_concurrency_and_eviction():
     await ig_mod.cb_inline_games(_cb_upd(q_refund), _Ctx())
     assert (await db.get_user_by_id(uid))["loyalty_points"] == 500
 
-    # New Mines round even when daily free-game cap (200) is ALREADY maxed out -> Mines cashout MUST still pay!
-    await loyalty.grant_game_reward(601, 200, game_type="c4", won=True, is_host=False, opponent_key="tg:999")
-    pts_before_mines = (await db.get_user_by_id(uid))["loyalty_points"]  # 500 + 200 = 700
+    # New Mines round even when daily free-game cap (300 at L2) is ALREADY maxed out -> Mines cashout MUST still pay!
+    await loyalty.grant_game_reward(601, 240, game_type="c4", won=True, is_host=False, opponent_key="tg:999")
+    pts_before_mines = (await db.get_user_by_id(uid))["loyalty_points"]  # 500 + 300 = 800
     mk2 = "imid_mn_2"
     await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:100:3:{uid}", 601, inline_message_id=mk2)), _Ctx())
     gm2 = get_game_by_msg_key(mk2)
@@ -797,11 +800,8 @@ async def test_mines_free_play_random_and_rematch():
         raise AssertionError("place_mines_bet must reject 0")
     except ValueError:
         pass
-    try:
-        await loyalty.settle_mines_cashout(801, 0, is_win=True)
-        raise AssertionError("settle_mines_cashout must reject 0")
-    except ValueError:
-        pass
+    res_noop = await loyalty.settle_mines_cashout(801, 0, is_win=True)
+    assert res_noop["ok"] is False and res_noop["error"] == "invalid_bet" and res_noop["payout_amount"] == 0
     try:
         MinesGame.create_board(
             game_id="badfree", msg_key="mk_bf", host_db_id=uid0, host_tg_id=801,
@@ -827,8 +827,8 @@ async def test_mines_free_play_random_and_rematch():
     loyalty.place_mines_bet = _spy_place
     loyalty.settle_mines_cashout = _spy_settle
     try:
-        # Invalid bet rejection (10, -25)
-        for bad_bet in (10, -25):
+        # Invalid bet rejection (-25, 33)
+        for bad_bet in (-25, 33):
             q_bad = _FakeQuery(f"gm:mn:g:{bad_bet}:5:{uid0}", 801, inline_message_id="mk_fp_bad")
             await ig_mod.cb_inline_games(_cb_upd(q_bad), _Ctx())
             assert q_bad.answers[-1][1] is True and get_game_by_msg_key("mk_fp_bad") is None
@@ -894,9 +894,10 @@ async def test_mines_free_play_random_and_rematch():
         loyalty.place_mines_bet = orig_place
         loyalty.settle_mines_cashout = orig_settle
 
-    # Paid Mines auto-win settles ONCE & random button respects non-owner block
+    # Paid Mines (tier active L2: max_bet=100) auto-win settles ONCE & random button respects non-owner block
     u_paid = await db.create_user(802, "PaidMines", "pm")
     uid_p = u_paid["id"]
+    await db.update_user(802, tier_slug="active")
     await loyalty.adjust_user_loyalty_points(uid_p, 200)
     mk_pm = "mk_paid_mn"
     await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:50:12:{uid_p}", 802, inline_message_id=mk_pm)), _Ctx())

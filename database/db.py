@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from config import ADMIN_TELEGRAM_ID, DB_DSN
+from core.economy_config import DEFAULT_FEATURE_POINT_LOCKS, TIER_ECONOMY
 from core.feature_registry import (
     default_features_for_tier_order,
     get_feature,
@@ -138,6 +139,8 @@ _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("referral_profile_month", "VARCHAR(7)"),
     ("referral_profile_month_count", "INTEGER DEFAULT 0"),
     ("renewal_notified_expiry_utc", "TEXT"),
+    ("ai_token_shop_day", "VARCHAR(10) DEFAULT ''"),
+    ("ai_token_shop_count", "INTEGER DEFAULT 0"),
 )
 
 _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -169,13 +172,9 @@ DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
     "prompt_cost_video": "3",
 }
 
-DEFAULT_LOYALTY_TIERS: tuple[tuple[str, str, int, int, int], ...] = (
-    ("starter", "ساده", 1, 0, 0),
-    ("active", "فعال", 2, 7000, 3),
-    ("loyal", "وفادار", 3, 2700, 5),
-    ("regular", "مشتری ثابت", 4, 3600, 8),
-    ("pro", "حرفه‌ای", 5, 4800, 12),
-    ("vip", "ویژه", 6, 6000, 20),
+DEFAULT_LOYALTY_TIERS: tuple[tuple[str, str, int, int, int], ...] = tuple(
+    (p.slug, p.title_fa, p.tier_order, p.upgrade_cost, p.token_reward)
+    for p in (TIER_ECONOMY[o] for o in sorted(TIER_ECONOMY))
 )
 
 _V9_TIERS_BY_ORDER: dict[int, int] = {
@@ -277,6 +276,15 @@ async def init_db() -> None:
             )
         )
 
+        udgs_info = await conn.execute(sa_text("PRAGMA table_info(user_daily_game_stats)"))
+        existing_udgs_cols = {row[1] for row in udgs_info.fetchall()}
+        if "bonus_cap" not in existing_udgs_cols:
+            await conn.execute(
+                sa_text(
+                    "ALTER TABLE user_daily_game_stats ADD COLUMN bonus_cap INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+
     if ADMIN_TELEGRAM_ID:
         try:
             async with _engine.begin() as conn:
@@ -314,11 +322,17 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .on_conflict_do_nothing(index_elements=["slug"])
             )
 
-        # ۲) پرچم‌های سراسری قابلیت‌ها (پیش‌فرض فعال)
+        # ۲) پرچم‌های سراسری قابلیت‌ها (پیش‌فرض فعال + قفل سکه‌ای پایه)
         for feat in list_controllable_features():
+            lock_cost = int(DEFAULT_FEATURE_POINT_LOCKS.get(feat.key, 0))
             await s.execute(
                 sqlite_insert(GlobalFeatureFlag)
-                .values(feature_key=feat.key, enabled=True)
+                .values(
+                    feature_key=feat.key,
+                    enabled=True,
+                    is_point_locked=lock_cost > 0,
+                    unlock_point_cost=lock_cost,
+                )
                 .on_conflict_do_nothing(index_elements=["feature_key"])
             )
 
@@ -715,6 +729,32 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v16_betting_escrow", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۳) مهاجرت یک‌باره‌ی Phase 18A (قفل سکه‌ای ۱۰ قابلیت پیش‌فرض بدون دست‌زدن به قیمت‌های سفارشی و AI)
+        migrated_v18a = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v18a_economy_and_locks"
+            )
+        )
+        if migrated_v18a != "1":
+            for fkey, lock_cost in DEFAULT_FEATURE_POINT_LOCKS.items():
+                await s.execute(
+                    update(GlobalFeatureFlag)
+                    .where(
+                        GlobalFeatureFlag.feature_key == fkey,
+                        GlobalFeatureFlag.is_point_locked.is_(False),
+                        GlobalFeatureFlag.unlock_point_cost == 0,
+                    )
+                    .values(
+                        is_point_locked=True,
+                        unlock_point_cost=int(lock_cost),
+                    )
+                )
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v18a_economy_and_locks", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 

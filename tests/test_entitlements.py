@@ -256,7 +256,7 @@ async def test_precedence_and_fail_closed():
         "allowed": True,
         "source": "override_allow",
         "override_mode": "allow",
-        "unlock_point_cost": 0,
+        "unlock_point_cost": 4500,
     }
 
     # Global kill-switch overrides user override 'allow' AND tier template
@@ -266,7 +266,7 @@ async def test_precedence_and_fail_closed():
         "allowed": False,
         "source": "global_disabled",
         "override_mode": "allow",
-        "unlock_point_cost": 0,
+        "unlock_point_cost": 4500,
     }
 
     # Admin stays allowed even when global kill-switch is False
@@ -285,7 +285,7 @@ async def test_precedence_and_fail_closed():
 
     # Tier promotion unlocks tier features (without AI)
     await db.update_user(10001, tier_slug="vip")
-    assert await ent.is_feature_allowed(uid, "channel_monitor") is True
+    assert await ent.is_feature_allowed(uid, "anti_edit") is True
     assert await ent.is_feature_allowed(uid, "ai_reply") is False
 
     # Unknown tier slug fails closed
@@ -330,7 +330,7 @@ async def test_cache_hits_and_invalidation_bridges():
             assert await ent.is_feature_allowed(uid, "dice") is True
             eff = await ent.get_effective_features(uid)
             assert "dice" in eff and "panel" in eff
-            detail = await ent.get_feature_resolution_detail(uid, "save_from_link")
+            detail = await ent.get_feature_resolution_detail(uid, "anti_edit")
             assert detail["allowed"] is False
         assert db_reads == 1
 
@@ -356,8 +356,8 @@ async def test_cache_hits_and_invalidation_bridges():
         assert db_reads == 5
 
         # Tier feature edit invalidates all cached users immediately
-        await db.set_tier_feature("starter", "save_from_link", True)
-        assert await ent.is_feature_allowed(uid, "save_from_link") is True
+        await db.set_tier_feature("starter", "anti_edit", True)
+        assert await ent.is_feature_allowed(uid, "anti_edit") is True
         assert db_reads == 6
     finally:
         db.get_user_by_db_id = orig_get_user_by_db_id

@@ -17,6 +17,12 @@ from telegram.ext import ContextTypes
 from bot.subscription import check_subscription
 from bot.ui_theme import styled_button
 from core import entitlements, loyalty
+from core.economy_config import (
+    AI_TOKEN_COIN_PRICE,
+    get_tier_economy,
+    tehran_day_key,
+    tier_order_from_slug,
+)
 from core.feature_registry import get_feature, is_core_feature
 from database import db
 
@@ -230,14 +236,18 @@ def profile_kb(
                 style="success",
             )
         ])
-    if purchasable_count > 0:
-        rows.append([
-            styled_button(
-                f"🛒 فروشگاه سکه ({int(purchasable_count):,})",
-                callback_data="up:shop",
-                style="primary",
-            )
-        ])
+    shop_lbl = (
+        f"🛒 فروشگاه سکه ({int(purchasable_count):,})"
+        if purchasable_count > 0
+        else "🛒 فروشگاه سکه و توکن"
+    )
+    rows.append([
+        styled_button(
+            shop_lbl,
+            callback_data="up:shop",
+            style="primary",
+        )
+    ])
     rows.append([styled_button("👤 پروفایل کاربری / ویرایش", callback_data="pf:open", style="primary")])
     rows.append([styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary")])
     rows.append([
@@ -287,41 +297,82 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
 
 
 async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    u_fresh = await db.get_user_by_id(db_user_id)
-    lp = int((u_fresh or {}).get("loyalty_points") or 0)
-    items = await entitlements.list_purchasable_features(db_user_id)
-    if not items:
-        text = (
-            "🛒 <b>فروشگاه سکه</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"🪙 موجودی فعلی: <b>{lp:,} سکه</b>\n\n"
-            "✅ در سطح فعلی شما قابلیت قفل‌داری برای خرید وجود ندارد."
-        )
-        kb = InlineKeyboardMarkup([
-            [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
-        ])
-        return text, kb
+    u_fresh = await db.get_user_by_id(db_user_id) or {}
+    lp = int(u_fresh.get("loyalty_points") or 0)
+    ai_tokens = int(u_fresh.get("ai_tokens") or 0)
+    tier_slug = str(u_fresh.get("tier_slug") or "starter")
+    tier_row = await db.get_tier(tier_slug)
+    tier_order = (
+        int(tier_row["sort_order"])
+        if isinstance(tier_row, dict) and tier_row.get("sort_order") is not None
+        else tier_order_from_slug(tier_slug)
+    )
+    eco = get_tier_economy(tier_order)
+    tok_cap = int(eco.ai_token_daily_buy_cap)
+    day_key = tehran_day_key()
+    used_today = (
+        int(u_fresh.get("ai_token_shop_count") or 0)
+        if str(u_fresh.get("ai_token_shop_day") or "") == day_key
+        else 0
+    )
+    tok_remaining = max(0, tok_cap - used_today)
+    ai_prompt_ok = await entitlements.is_feature_allowed(db_user_id, "ai_prompt")
 
+    items = await entitlements.list_purchasable_features(db_user_id)
     lines = [
         "🛒 <b>فروشگاه سکه</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"🪙 موجودی قابل خرج شما: <b>{lp:,} سکه</b>",
         "",
-        "با خرج سکه، می‌توانید قابلیت‌های زیر را برای همیشه روی اکانت خود باز کنید:",
     ]
     rows: list[list] = []
-    for item in items:
-        fkey = str(item["feature_key"])
-        title = str(item["title_fa"])
-        cost = int(item.get("unlock_point_cost") or 0)
-        affordable = lp >= cost and cost > 0
-        rows.append([
-            styled_button(
-                f"🔓 {title} — 🪙 {cost:,} سکه",
-                callback_data=f"up:buy:{fkey}",
-                style="primary" if affordable else None,
-            )
-        ])
+    if items:
+        lines.append("🔓 <b>قابلیت‌های قابل باز کردن:</b>")
+        for item in items:
+            fkey = str(item["feature_key"])
+            title = str(item["title_fa"])
+            cost = int(item.get("unlock_point_cost") or 0)
+            affordable = lp >= cost and cost > 0
+            rows.append([
+                styled_button(
+                    f"🔓 {title} — 🪙 {cost:,} سکه",
+                    callback_data=f"up:buy:{fkey}",
+                    style="primary" if affordable else None,
+                )
+            ])
+    else:
+        lines.append("✅ در سطح فعلی همه قابلیت‌های سکه‌ای شما باز هستند.")
+
+    lines.extend([
+        "",
+        "🤖 <b>تبدیل سکه به توکن هوش مصنوعی</b>",
+        f"💳 موجودی توکن فعلی: <b>{ai_tokens:,}</b>  |  💰 قیمت: <b>{AI_TOKEN_COIN_PRICE:,} سکه / توکن</b>",
+    ])
+    if tok_cap <= 0:
+        lines.append("🔒 خرید توکن هوش مصنوعی از سطح ۲ فعال میشه")
+    else:
+        lines.append(f"📊 سهمیه باقی‌مانده امروز: <b>{tok_remaining}/{tok_cap}</b> توکن")
+        if tok_remaining == 0:
+            lines.append("⏳ سهمیه خرید امروزت تکمیل شده — ریست در ۰۰:۰۰ تهران")
+        else:
+            rows.append([
+                styled_button(
+                    f"🪙 خرید ۱ توکن هوش مصنوعی ({AI_TOKEN_COIN_PRICE:,} سکه)",
+                    callback_data="up:buy_tok:1",
+                    style="primary" if lp >= AI_TOKEN_COIN_PRICE else None,
+                )
+            ])
+            if tok_remaining >= 3 and lp >= (AI_TOKEN_COIN_PRICE * 3):
+                rows.append([
+                    styled_button(
+                        f"🪙 خرید ۳ توکن هوش مصنوعی ({AI_TOKEN_COIN_PRICE * 3:,} سکه)",
+                        callback_data="up:buy_tok:3",
+                        style="success",
+                    )
+                ])
+    if not ai_prompt_ok:
+        lines.append("💡 مصرف توکن پس از فعال بودن قابلیت پرامپت هوش مصنوعی انجام میشه")
+
     rows.append([styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -544,6 +595,35 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         )
         await query.answer(f"✅ {meta.title_fa} فعال شد!")
         await _safe_edit(query, text, InlineKeyboardMarkup(rows))
+        return
+
+    if action == "buy_tok" and len(parts) >= 3:
+        try:
+            qty = int(parts[2])
+        except ValueError:
+            await query.answer("❌ تعداد نامعتبر است.", show_alert=True)
+            return
+        res = await loyalty.purchase_ai_tokens_with_coins(tg_user.id, qty)
+        if res.get("ok"):
+            await query.answer(
+                f"✅ {res['qty']} توکن اضافه شد! (موجودی: {res['new_balance']:,} سکه)",
+                show_alert=False,
+            )
+        else:
+            err = res.get("error")
+            if err == "tier_locked":
+                await query.answer("🔒 خرید توکن هوش مصنوعی از سطح ۲ فعال میشه.", show_alert=True)
+            elif err == "daily_token_cap_reached":
+                await query.answer("⏳ سهمیه خرید امروزت تکمیل شده — ریست در ۰۰:۰۰ تهران.", show_alert=True)
+            elif err == "insufficient_balance":
+                await query.answer(
+                    f"❌ سکه کافی نداری! ({int(res.get('required') or AI_TOKEN_COIN_PRICE):,} سکه لازمه)",
+                    show_alert=True,
+                )
+            else:
+                await query.answer("❌ خرید ناموفق بود.", show_alert=True)
+        text, kb = await _build_point_shop_view(db_user_id)
+        await _safe_edit(query, text, kb)
         return
 
     # ── دعوت دوستان ──

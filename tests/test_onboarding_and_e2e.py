@@ -352,7 +352,8 @@ async def run_all():
         _TR_RE = r"^\.(?:ترجمه|tr)(?:\s+([\s\S]+))?$"
         _PR_RE = r"^\.(?:ai|پرامپت)(?:\s+([\s\S]+))?$"
 
-        # At starter: translate IS allowed (Tier 1), ai_prompt & save_from_link silently blocked + hidden
+        # At starter (with translate unlocked): translate IS allowed (Tier 1), ai_prompt & save_from_link silently blocked + hidden
+        await db.set_global_feature_point_lock("translate", False)
         ev_tr_ok0 = _FakeSBEvent(".ترجمه hello", pattern=_TR_RE, chat_id=e2e_tg)
         await tr_cmd(ev_tr_ok0)
         assert len(sb.inline_queries) == 1
@@ -389,6 +390,9 @@ async def run_all():
         assert len(await loyalty.list_pending_upgrade_requests()) == 0
 
         # Immediately without restart: Tier-2 features unlocked in .راهنما & Bot panels!
+        active_eff_default = await entitlements.get_effective_features(e2e_id)
+        assert "name_clock" in active_eff_default
+        await db.set_global_feature_point_lock("save_from_link", False)
         active_eff = await entitlements.get_effective_features(e2e_id)
         assert "save_from_link" in active_eff
         assert "ذخیره از لینک / استیکر" in help_content.text_index_for_user(active_eff, is_admin=False)

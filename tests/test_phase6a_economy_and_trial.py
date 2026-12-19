@@ -262,7 +262,7 @@ async def test_free_trial_lifecycle_and_anti_abuse():
         u_d3 = await db.get_user_by_id(uid)
         assert access.eligible(u_d3)[0] is True
         eff = await entitlements.get_effective_features(uid)
-        assert {"dice", "heart_animation", "typing_animation", "translate"}.issubset(eff)
+        assert {"dice", "heart_animation", "inline_games"}.issubset(eff)
 
         await db.update_session_status(uid, access.ST_EXPIRED, "old dead")
         q_reconn_d3 = _FakeQuery("connect", 10201)
@@ -436,26 +436,27 @@ async def test_point_locked_features_engine():
     except ValueError:
         pass
 
-    lock_auto = await db.set_global_feature_point_lock("save_from_link", True)
+    lock_auto = await db.set_global_feature_point_lock("anti_edit", True)
     assert lock_auto["is_point_locked"] is True and lock_auto["unlock_point_cost"] == 250
-    lock_upd = await db.set_global_feature_point_lock("save_from_link", True, 40)
+    lock_upd = await db.set_global_feature_point_lock("anti_edit", True, 40)
     assert lock_upd["unlock_point_cost"] == 40
     # Preserves cost when disabling lock without cost arg
-    un_lock = await db.set_global_feature_point_lock("save_from_link", False)
+    un_lock = await db.set_global_feature_point_lock("anti_edit", False)
     assert un_lock["is_point_locked"] is False and un_lock["unlock_point_cost"] == 40
     await db.set_global_feature_point_lock("save_from_link", True, 30)
 
     # Zero Tier-1 leak: Tier 1 ('starter') user does NOT see Tier 2 feature as purchasable or source='point_locked'!
     det_t1 = await entitlements.get_feature_resolution_detail(uid, "save_from_link")
     assert det_t1["allowed"] is False and det_t1["source"] == "tier"
-    assert await entitlements.list_purchasable_features(uid) == []
+    assert "save_from_link" not in {f["feature_key"] for f in await entitlements.list_purchasable_features(uid)}
 
     # Tier 2 ('active') user sees 'point_locked' and purchasable list
     await loyalty.set_user_tier_manual(uid, "active")
     det_t2 = await entitlements.get_feature_resolution_detail(uid, "save_from_link")
     assert det_t2["allowed"] is False and det_t2["source"] == "point_locked" and det_t2["unlock_point_cost"] == 30
     purch_list = await entitlements.list_purchasable_features(uid)
-    assert len(purch_list) == 1 and purch_list[0]["feature_key"] == "save_from_link" and purch_list[0]["unlock_point_cost"] == 30
+    sfl_entry = next((f for f in purch_list if f["feature_key"] == "save_from_link"), None)
+    assert sfl_entry is not None and sfl_entry["unlock_point_cost"] == 30
 
     # Admin bypasses point lock cleanly
     assert await entitlements.is_feature_allowed(adm["id"], "save_from_link") is True
@@ -480,7 +481,7 @@ async def test_point_locked_features_engine():
     assert ok_r[0]["points_spent"] == 30 and ok_r[0]["remaining_points"] == 5
     assert (await db.get_user_by_id(uid))["loyalty_points"] == 5
     assert (await entitlements.get_feature_resolution_detail(uid, "save_from_link"))["source"] == "purchased"
-    assert await entitlements.list_purchasable_features(uid) == []
+    assert "save_from_link" not in {f["feature_key"] for f in await entitlements.list_purchasable_features(uid)}
 
     # Purchased feature still obeys global kill-switch and user override 'deny'
     await db.set_global_feature_flag("save_from_link", False)

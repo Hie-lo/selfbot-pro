@@ -271,8 +271,8 @@ def test_pve_escrow_stale_forfeit_double_down_and_races():
         st2 = await db.get_user_daily_bet_stat(7201, day)
         assert st2["net_profit"] == 50  # 70 - 20 (forfeit loss)
 
-        # سقف سود روزانه (برای سطح ۱ = 120): رساندن سود روزانه به 120 -> رد شرط بعدی
-        await db.settle_pve_session(s_new["session"]["id"], 95, pol2.max_payout_per_game, day)  # +70 net -> total 120
+        # سقف سود روزانه (برای سطح ۱ = 150): رساندن سود روزانه به 150 -> رد شرط بعدی
+        await db.settle_pve_session(s_new["session"]["id"], 125, pol2.max_payout_per_game, day)  # +100 net -> total 150
         assert (await db.start_pve_betting_session("pve_cap", "mines", 7201, 10, pol1, day))["error"] == "daily_cap_reached"
 
     asyncio.run(run())
@@ -440,7 +440,7 @@ def test_startup_recovery_and_stateless_stake_picker():
             "mines",
             "مین‌روب",
             {"telegram_id": 1, "tier_slug": "starter", "loyalty_points": 500},
-            daily_net_profit=120,
+            daily_net_profit=150,
         )
         assert "ریست در ۰۰:۰۰ تهران" in txt_cap and kb_cap.inline_keyboard == ()
 
@@ -471,7 +471,7 @@ def test_startup_recovery_and_stateless_stake_picker():
             "مین‌روب",
             {"telegram_id": big_tg, "tier_slug": "starter", "loyalty_points": 25},
         )
-        assert "سقف شرط سطح ۱: ۲۵ سکه" in txt_l1
+        assert "سقف شرط سطح ۱: 25 سکه" in txt_l1
         assert [be.parse_stake_callback(b.callback_data)["amount"] for row in kb_l1.inline_keyboard for b in row] == [5, 10, 15, 25]
 
         after_sessions = con_check.execute("SELECT COUNT(*) FROM betting_sessions").fetchone()[0]

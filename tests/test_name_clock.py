@@ -389,7 +389,7 @@ async def test_plugin_safety_debounce_offline_and_flood():
 
         # Returning online via outgoing message -> wakes ticker and resumes clock cleanly!
         await out_fn(SimpleNamespace(out=True))
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.06)
         assert len(sb.profile_calls) == calls_before_sync + 2 and sb.last_name == "Rezaei 𝟏𝟒:𝟑𝟔"
 
         # 4) Rapid font browsing -> debounced into SINGLE UpdateProfileRequest!

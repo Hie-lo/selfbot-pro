@@ -19,7 +19,12 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from core.reminder_parser import TEHRAN_TZ
+from core.economy_config import (
+    TIER_ECONOMY,
+    get_tier_economy,
+    tehran_day_key,
+    tier_order_from_slug,
+)
 
 GLOBAL_MIN_BET = 5
 PVP_RAKE_PERCENT = 10
@@ -68,62 +73,27 @@ class BetTierPolicy:
 
 
 _POLICIES: dict[int, BetTierPolicy] = {
-    1: BetTierPolicy(
-        level=1,
-        min_bet=GLOBAL_MIN_BET,
-        max_bet=25,
-        presets=(5, 10, 15, 25),
-        max_payout_per_game=150,
-        daily_net_profit_cap=120,
-    ),
-    2: BetTierPolicy(
-        level=2,
-        min_bet=GLOBAL_MIN_BET,
-        max_bet=100,
-        presets=(10, 25, 50, 100),
-        max_payout_per_game=1500,
-        daily_net_profit_cap=800,
-    ),
-    3: BetTierPolicy(
-        level=3,
-        min_bet=GLOBAL_MIN_BET,
-        max_bet=250,
-        presets=(25, 50, 100, 250),
-        max_payout_per_game=3500,
-        daily_net_profit_cap=2000,
-    ),
-    4: BetTierPolicy(
-        level=4,
-        min_bet=GLOBAL_MIN_BET,
-        max_bet=500,
-        presets=(25, 100, 250, 500),
-        max_payout_per_game=7500,
-        daily_net_profit_cap=4000,
-    ),
+    order: BetTierPolicy(
+        level=prof.tier_order,
+        min_bet=prof.bet_min,
+        max_bet=prof.bet_max,
+        presets=prof.bet_presets,
+        max_payout_per_game=prof.bet_max_payout,
+        daily_net_profit_cap=prof.bet_daily_net_cap,
+    )
+    for order, prof in TIER_ECONOMY.items()
 }
-
-
-def tehran_day_key(now_utc: datetime | None = None) -> str:
-    """کلید روز به وقت تهران (`YYYY-MM-DD`)."""
-    dt = now_utc or datetime.now(timezone.utc)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(TEHRAN_TZ).strftime("%Y-%m-%d")
 
 
 def user_level_from_tier_slug(tier_slug: str | None) -> int:
     """تبدیل slug سطح وفاداری به عدد سطح (پیش‌فرض ایمن ۱)."""
-    return _TIER_SLUG_TO_LEVEL.get(str(tier_slug or "").strip().lower(), 1)
+    return tier_order_from_slug(tier_slug)
 
 
 def get_bet_tier_policy(user_level: int) -> BetTierPolicy:
-    """سیاست شرط‌بندی بر اساس سطح کاربر (سطوح ۴ به بالا سیاست سطح ۴ را دارند)."""
-    lvl = int(user_level)
-    if lvl <= 1:
-        return _POLICIES[1]
-    if lvl in _POLICIES:
-        return _POLICIES[lvl]
-    return _POLICIES[4]
+    """سیاست شرط‌بندی بر اساس سطح کاربر (L1..L6)."""
+    lvl = max(1, min(6, int(user_level)))
+    return _POLICIES[lvl]
 
 
 def get_session_lock(key: str | int) -> asyncio.Lock:
@@ -254,8 +224,11 @@ def build_stake_picker_card(
         "مبلغ شرط خود را انتخاب کنید:",
     ]
     if policy.level == 1:
+        eco1 = get_tier_economy(1)
+        eco2 = get_tier_economy(2)
         lines.append(
-            "🔒 سقف شرط سطح ۱: ۲۵ سکه | با ارتقا به سطح ۲ سقف شرط تا ۱۰۰ و سود روزانه تا ۸۰۰ سکه باز میشه"
+            f"🔒 سقف شرط سطح ۱: {eco1.bet_max:,} سکه | با ارتقا به سطح ۲ سقف شرط تا "
+            f"{eco2.bet_max:,} و سود روزانه تا {eco2.bet_daily_net_cap:,} سکه باز میشه"
         )
 
     return "\n".join(lines), InlineKeyboardMarkup(rows)

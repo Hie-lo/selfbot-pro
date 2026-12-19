@@ -226,6 +226,7 @@ async def test_upgrade_workflow_races_rewards_and_overrides():
     assert req_loyal_id != req_active_id
 
     # Race two concurrent approvals on req_loyal_id -> strictly 1 succeeds, 1 raises ValueError!
+    await db.set_global_feature_point_lock("anti_delete", False)
     race = await asyncio.gather(
         loyalty.approve_upgrade_request(req_loyal_id),
         loyalty.approve_upgrade_request(req_loyal_id),
@@ -299,7 +300,7 @@ async def test_upgrade_workflow_races_rewards_and_overrides():
     assert auto_res["status"] == "auto_approved"
     assert auto_res["to_tier"] == "active"
     assert auto_res["tokens_awarded"] == 3
-    assert "save_from_link" in auto_res["newly_unlocked"]
+    assert "name_clock" in auto_res["newly_unlocked"]
     assert (await db.get_user_by_db_id(usr2["id"]))["tier_slug"] == "active"
     print("  ✓ test_upgrade_workflow_races_rewards_and_overrides")
 

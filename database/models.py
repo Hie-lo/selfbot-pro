@@ -149,6 +149,8 @@ class User(Base):
     photo_file_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     profile_bonus_claimed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     renewal_notified_expiry_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    ai_token_shop_day: Mapped[str] = mapped_column(String(10), default="", server_default="")
+    ai_token_shop_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
@@ -668,6 +670,7 @@ class UserDailyGameStat(Base):
     points_earned: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     games_rewarded: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     host_bonuses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    bonus_cap: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class Reminder(Base):

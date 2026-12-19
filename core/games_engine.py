@@ -22,6 +22,8 @@ import time
 import weakref
 from dataclasses import dataclass, field
 
+from core.economy_config import MINES_PAID_STAKES, MINES_VALID_STAKES, get_tier_economy
+
 IDLE_EXPIRY_SECONDS = 600.0
 MAX_ACTIVE_GAMES = 500
 CANCELLED_TTL_SECONDS = 600.0
@@ -117,8 +119,8 @@ DARE_PROMPTS: tuple[str, ...] = (
 
 MINES_COUNTS: tuple[int, ...] = (3, 5, 8, 12)
 MINES_FREE_BET: int = 0
-MINES_PAID_BETS: tuple[int, ...] = (25, 50, 100, 250, 500)
-MINES_BETS: tuple[int, ...] = (0, 25, 50, 100, 250, 500)
+MINES_PAID_BETS: tuple[int, ...] = MINES_PAID_STAKES
+MINES_BETS: tuple[int, ...] = MINES_VALID_STAKES
 
 
 def calc_mines_multiplier(mines_count: int, safe_opened: int) -> float:
@@ -137,15 +139,25 @@ def calc_mines_multiplier(mines_count: int, safe_opened: int) -> float:
     return min(25.0, max(1.05, round(0.94 * prob_inv, 2)))
 
 
-def calc_mines_payout(bet_amount: int, mines_count: int, safe_opened: int) -> int:
+def calc_mines_payout(
+    bet_amount: int,
+    mines_count: int,
+    safe_opened: int,
+    max_payout: int | None = None,
+) -> int:
     """محاسبه جایزه برداشت در مین‌روب؛ برای بازی آزاد (`bet <= 0`) همیشه `0` برمی‌گرداند."""
     bet = int(bet_amount)
     if bet <= 0:
         return 0
+    cap = (
+        int(get_tier_economy(6).bet_max_payout)
+        if max_payout is None
+        else max(1, int(max_payout))
+    )
     if safe_opened <= 0:
-        return bet
+        return min(bet, cap)
     mult = calc_mines_multiplier(mines_count, safe_opened)
-    return min(12_500, max(bet + 1, round(bet * mult)))
+    return min(cap, max(bet + 1, round(bet * mult)))
 
 
 # ═══════════════════════════════════════════════════
@@ -854,6 +866,7 @@ class MinesGame(BaseGameSession):
     bet_amount: int = 50
     mines_count: int = 5
     allow_free_play: bool = True
+    max_payout_cap: int | None = None
     mine_positions: frozenset[int] = field(default_factory=frozenset)
     opened_tiles: set[int] = field(default_factory=set)
     hit_mine: int | None = None
@@ -877,6 +890,7 @@ class MinesGame(BaseGameSession):
         mines_count: int,
         now_mono: float,
         allow_free_play: bool = True,
+        max_payout_cap: int | None = None,
         host_gender: str | None = None,
     ) -> "MinesGame":
         bet = int(bet_amount)
@@ -903,6 +917,7 @@ class MinesGame(BaseGameSession):
             bet_amount=bet,
             mines_count=mines_c,
             allow_free_play=allow_free_play,
+            max_payout_cap=max_payout_cap,
             mine_positions=mines,
         )
 
@@ -916,7 +931,12 @@ class MinesGame(BaseGameSession):
 
     @property
     def current_payout(self) -> int:
-        return calc_mines_payout(self.bet_amount, self.mines_count, self.safe_opened)
+        return calc_mines_payout(
+            self.bet_amount,
+            self.mines_count,
+            self.safe_opened,
+            max_payout=self.max_payout_cap,
+        )
 
     def open_tile(self, tg_id: int, tile_idx: int) -> tuple[bool, str, str]:
         """خروجی: (ok, event_kind ['safe'|'boom'|'auto_win'|'err'], alert_msg)."""

@@ -289,8 +289,8 @@ async def test_global_tiers_and_economy_flows():
     # Toggle approval & tier feature
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:te:active:appr", 42)), ctx)
     assert (await db.get_tier("active"))["requires_admin_approval"] is False
-    await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:tft:starter:save_from_link:0", 42)), ctx)
-    assert await entitlements.is_feature_allowed(uid, "save_from_link") is True
+    await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:tft:starter:name_clock:0", 42)), ctx)
+    assert await entitlements.is_feature_allowed(uid, "name_clock") is True
 
     # 5) Economy rules editing
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery("ae:ec:prompt_cost_video", 42, message_id=79, chat_id=42)), ctx)
@@ -344,6 +344,7 @@ async def test_user_tristate_manual_tier_and_deltas():
         assert expected_word in btn.text and btn.to_dict().get("style") == expected_style
 
     # Manual tier promote -> congratulation DM sent; manual demote -> ZERO congratulation DM
+    await db.set_global_feature_point_lock("anti_delete", False)
     bot.sent.clear()
     await ae.cb_admin_entitlements(_cb_upd(_FakeQuery(f"ae:uts:{uid}:loyal", 42)), ctx)
     assert len(bot.sent) == 1 and bot.sent[0]["chat_id"] == 7003
@@ -403,6 +404,7 @@ async def test_upgrades_list_push_and_subscription_hook():
     assert "صفحه 1/1" in q_l.edits[-1]["text"]
 
     # Approve users[0] via standalone push alert (:n), with deny override check + double-click dead button
+    await db.set_global_feature_point_lock("anti_delete", False)
     u0 = users[0]
     await db.set_user_feature_override(u0["id"], "anti_edit", "deny")
     req0_id = pending[0]["id"]

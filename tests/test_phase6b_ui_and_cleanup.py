@@ -166,14 +166,15 @@ async def test_admin_point_lock_and_price_ui():
     await ae.cb_admin_entitlements(_cb_upd(q_em), _Ctx())
     assert q_em.answers[-1][1] is True
 
-    # Toggle translate point-lock ON -> defaults cost to 25, shows 🔒 + ⚡ 25
+    # Toggle translate OFF then ON preserves seeded cost 750, shows 🔒 + ⚡ 750
+    await db.set_global_feature_point_lock("translate", False)
     q_pl_on = _FakeQuery("ae:pl:translate", 42)
     await ae.cb_admin_entitlements(_cb_upd(q_pl_on), _Ctx())
     kb_on = q_pl_on.edits[-1][1]
     _validate_markup(kb_on, max_ae_bytes)
     cbs_on = {b.callback_data: b for row in kb_on.inline_keyboard for b in row}
     assert cbs_on["ae:pl:translate"].text == "🔒" and cbs_on["ae:pl:translate"].to_dict().get("style") == "danger"
-    assert "250" in cbs_on["ae:pc:translate"].text and cbs_on["ae:pc:translate"].to_dict().get("style") == "primary"
+    assert "750" in cbs_on["ae:pc:translate"].text and cbs_on["ae:pc:translate"].to_dict().get("style") == "primary"
 
     # Edit price via ae:pc:translate + text input (reject 0 / -3 / garbage, accept Persian digits ۶۰)
     bot = _FakeBot()
@@ -229,15 +230,16 @@ async def test_user_profile_upgrade_shop_and_referral():
         await user_profile.cb_user_profile_actions(_cb_upd(q_miss), _Ctx())
         assert q_miss.answers[-1] == ("ابتدا ربات را با /start راه‌اندازی کنید.", True)
 
-    # Starter user with 0 pts & no point-locked features -> profile_kb hides both up:upg & up:shop
+    # Starter user with 0 pts -> profile_kb hides up:upg, always keeps up:shop (AI token sink) & up:ref
     txt0, kb0 = await user_profile.render_user_profile_for_user(
         SimpleNamespace(id=777001, first_name="پروفایل <A>"), usr
     )
     _validate_markup(kb0, max_up_bytes)
-    assert "up:upg" not in str(kb0) and "up:shop" not in str(kb0) and "up:ref" in str(kb0)
+    assert "up:upg" not in str(kb0) and "up:shop" in str(kb0) and "up:ref" in str(kb0)
     assert "تاس" not in txt0  # clean baseline
 
-    # Point-lock 1 Tier-1 feature ('translate', 40 pts) + 1 Tier-2 feature ('save_from_link', 30 pts)
+    # Point-lock ONLY 1 Tier-1 feature ('translate', 40 pts) + 1 Tier-2 feature ('save_from_link', 30 pts)
+    await db.set_global_feature_point_lock("typing_animation", False)
     await db.set_global_feature_point_lock("translate", True, 40)
     await db.set_global_feature_point_lock("save_from_link", True, 30)
     # Give user 7150 pts (eligible for 'active' upgrade at 7000 pts AND purchasable 'translate' at 40 pts)
@@ -309,7 +311,7 @@ async def test_user_profile_upgrade_shop_and_referral():
     q_auto = _FakeQuery("up:upgc", 777003)
     await user_profile.cb_user_profile_actions(_cb_upd(q_auto), _Ctx(bot=bot_ok))
     auto_txt = q_auto.edits[-1][0]
-    assert "تبریک" in auto_txt and "فعال" in auto_txt and "تبدیل استیکر" in auto_txt and "+3 توکن" in auto_txt
+    assert "تبریک" in auto_txt and "فعال" in auto_txt and "ساعت کنار اسم" in auto_txt and "+3 توکن" in auto_txt
 
     # Referral Hub (up:ref): uses canonical User.id (NOT telegram_id), shows live referral_points & share URL
     await loyalty.set_loyalty_rule("referral_points", 25)

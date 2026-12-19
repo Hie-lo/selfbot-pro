@@ -213,7 +213,8 @@ async def test_silent_fail_closed_and_instant_activation():
     await ae_edit(ev_ed)
     assert len(sb_ae.sent) == 1 and "before" in sb_ae.sent[0][1]
 
-    # 3) translate: tier 1 (starter) -> allowed by default in Phase 6A; deny override -> silent; allow -> works
+    # 3) translate: tier 1 (starter) -> allowed when not point-locked; deny override -> silent; allow -> works
+    await db.set_global_feature_point_lock("translate", False)
     await db.update_user(6001, tier_slug="starter")
     runtime.bot_username = "helper_bot"
     sb_tr = _FakeClient()
