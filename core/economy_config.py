@@ -176,6 +176,139 @@ def tier_order_from_slug(slug: str | None) -> int:
     return TIER_ORDER_BY_SLUG.get(str(slug or "").strip().lower(), 1)
 
 
+@dataclass(frozen=True, slots=True)
+class MissionSpec:
+    key: str
+    title_fa: str
+    period: str
+    target: int
+    weight_pct: int = 0
+    fixed_coins: int = 0
+
+
+DAILY_MISSION_SPECS: tuple[MissionSpec, ...] = (
+    MissionSpec(
+        key="daily_checkin",
+        title_fa="حضور روزانه",
+        period="daily",
+        target=1,
+        weight_pct=20,
+    ),
+    MissionSpec(
+        key="daily_play_2",
+        title_fa="۲ دست بازی معتبر",
+        period="daily",
+        target=2,
+        weight_pct=35,
+    ),
+    MissionSpec(
+        key="daily_win_1",
+        title_fa="۱ برد در بازی گروهی یا شرطی",
+        period="daily",
+        target=1,
+        weight_pct=45,
+    ),
+)
+
+MILESTONE_MISSION_SPECS: tuple[MissionSpec, ...] = (
+    MissionSpec(
+        key="ms_first_game",
+        title_fa="اولین بازی کامل",
+        period="once",
+        target=1,
+        fixed_coins=40,
+    ),
+    MissionSpec(
+        key="ms_ten_games",
+        title_fa="۱۰ دست بازی معتبر",
+        period="once",
+        target=10,
+        fixed_coins=120,
+    ),
+    MissionSpec(
+        key="ms_five_wins",
+        title_fa="۵ برد در بازی‌ها",
+        period="once",
+        target=5,
+        fixed_coins=150,
+    ),
+    MissionSpec(
+        key="ms_first_shop",
+        title_fa="اولین خرید از فروشگاه سکه",
+        period="once",
+        target=1,
+        fixed_coins=80,
+    ),
+    MissionSpec(
+        key="ms_first_reminder",
+        title_fa="ثبت اولین یادآور",
+        period="once",
+        target=1,
+        fixed_coins=60,
+    ),
+    MissionSpec(
+        key="ms_first_referral",
+        title_fa="دعوت اولین دوست",
+        period="once",
+        target=1,
+        fixed_coins=150,
+    ),
+)
+
+MISSION_SPECS_BY_KEY: dict[str, MissionSpec] = {
+    spec.key: spec for spec in (*DAILY_MISSION_SPECS, *MILESTONE_MISSION_SPECS)
+}
+
+MISSION_EVENT_TARGETS: dict[str, tuple[tuple[str, str], ...]] = {
+    "game_played": (
+        ("daily_play_2", "daily"),
+        ("ms_first_game", "once"),
+        ("ms_ten_games", "once"),
+    ),
+    "game_won": (
+        ("daily_win_1", "daily"),
+        ("ms_five_wins", "once"),
+    ),
+    "shop_purchase": (("ms_first_shop", "once"),),
+    "reminder_created": (("ms_first_reminder", "once"),),
+    "referral_completed": (("ms_first_referral", "once"),),
+}
+
+
+def get_daily_mission_reward(tier_order: int, mission_key: str) -> tuple[int, int]:
+    """تقسیم دقیق پاداش روزانه و افزایش سقف بازی بین ۳ ماموریت بدون خطای گرد کردن."""
+    eco = get_tier_economy(tier_order)
+    direct = int(eco.mission_direct_daily)
+    boost = int(eco.mission_boost_cap)
+
+    m1_c = (direct * 20) // 100
+    m2_c = (direct * 35) // 100
+    m3_c = direct - m1_c - m2_c
+
+    m1_b = (boost * 20) // 100
+    m2_b = (boost * 35) // 100
+    m3_b = boost - m1_b - m2_b
+
+    mapping = {
+        "daily_checkin": (m1_c, m1_b),
+        "daily_play_2": (m2_c, m2_b),
+        "daily_win_1": (m3_c, m3_b),
+    }
+    if mission_key not in mapping:
+        raise ValueError(f"Unknown daily mission key: {mission_key!r}")
+    return mapping[mission_key]
+
+
+def get_mission_reward(tier_order: int, mission_key: str) -> tuple[int, int]:
+    """دریافت `(coin_reward, cap_boost)` برای ماموریت روزانه یا دستاورد یک‌بارمصرف."""
+    spec = MISSION_SPECS_BY_KEY.get(mission_key)
+    if spec is None:
+        raise ValueError(f"Unknown mission key: {mission_key!r}")
+    if spec.period == "daily":
+        return get_daily_mission_reward(tier_order, mission_key)
+    return int(spec.fixed_coins), 0
+
+
 def tehran_day_key(now_utc: datetime | None = None) -> str:
     """کلید روز به وقت تهران (`YYYY-MM-DD`)."""
     dt = now_utc or datetime.now(timezone.utc)

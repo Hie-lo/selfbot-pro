@@ -875,3 +875,34 @@ class UserDailyBetStat(Base):
     rake_paid: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+
+
+class UserMissionProgress(Base):
+    __tablename__ = "user_missions"
+    __table_args__ = (
+        UniqueConstraint("user_id", "mission_key", "period_key", name="uq_user_mission_period"),
+        Index("idx_user_missions_user_period", "user_id", "period_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    mission_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    period_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    progress: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    target: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
+    coins_awarded: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    bonus_cap_awarded: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    claimed_at_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    updated_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )

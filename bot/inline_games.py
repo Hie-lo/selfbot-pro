@@ -1044,6 +1044,7 @@ async def _settle_spyfall_rewards(g: SpyfallGame) -> list[str]:
             game_type="spyfall",
             won=won,
             is_host=is_host,
+            is_win=bool(won),
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )
@@ -1072,6 +1073,7 @@ async def _settle_tod_rewards(g: TodGame) -> list[str]:
             game_type="tod",
             won=None,
             is_host=is_host,
+            is_win=False,
             host_bonus_portion=host_extra,
             opponent_key=opp_key,
         )
@@ -1108,6 +1110,7 @@ async def _settle_c4_rewards(g: Connect4Game) -> list[str]:
             game_type="c4",
             won=bool(won),
             is_host=is_host,
+            is_win=bool(g.winner_slot is not None and g.total_moves >= 7 and won),
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )
@@ -1139,6 +1142,7 @@ async def _settle_rps_rewards(g: RpsGame) -> list[str]:
             game_type="rps",
             won=bool(won),
             is_host=is_host,
+            is_win=bool(won),
             host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
             opponent_key=opp_key,
         )

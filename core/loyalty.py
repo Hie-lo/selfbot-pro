@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 import weakref
@@ -46,6 +47,25 @@ from database.models import (
 )
 
 _ADMIN_ONLY_FEATURES: frozenset[str] = frozenset({"emoji_id"})
+logger = logging.getLogger("loyalty")
+
+
+async def _fire_mission_event(
+    user_id_or_tg: int,
+    event_type: str,
+    *,
+    by_telegram_id: bool = False,
+) -> None:
+    try:
+        from core.missions import record_mission_event
+
+        await record_mission_event(
+            int(user_id_or_tg),
+            event_type,
+            by_telegram_id=by_telegram_id,
+        )
+    except Exception as exc:
+        logger.warning(f"Post-commit mission hook failed ({event_type}, u={user_id_or_tg}): {exc}")
 
 ALLOWED_LOYALTY_RULE_KEYS: tuple[str, ...] = (
     "points_per_month",
@@ -944,6 +964,7 @@ async def purchase_locked_feature(
 
         entitlements.invalidate_user(uid)
 
+    await _fire_mission_event(uid, "shop_purchase")
     return {
         "feature_key": fkey,
         "points_spent": cost,
@@ -957,6 +978,8 @@ async def award_referral_loyalty(invitee_user_id: int) -> dict | None:
     rules = await get_loyalty_rules()
     pts = max(0, int(rules["referral_points"]))
 
+    ref_payload: dict | None = None
+    ref_credited_uid: int | None = None
     async with _tx() as s:
         res_inv = await s.execute(
             update(User)
@@ -985,13 +1008,18 @@ async def award_referral_loyalty(invitee_user_id: int) -> dict | None:
         if ref_row is None:
             return None
 
-        return {
-            "referrer_user_id": int(ref_id),
+        ref_credited_uid = int(ref_id)
+        ref_payload = {
+            "referrer_user_id": ref_credited_uid,
             "referrer_telegram_id": int(ref_row[0]),
             "points_awarded": pts,
             "referral_count": int(ref_row[2]),
             "new_points": int(ref_row[1]),
         }
+
+    if ref_credited_uid is not None:
+        await _fire_mission_event(ref_credited_uid, "referral_completed")
+    return ref_payload
 
 
 async def approve_upgrade_request(
@@ -1457,6 +1485,7 @@ async def grant_game_reward(
     game_type: str,
     won: bool | None,
     is_host: bool,
+    is_win: bool = False,
     host_bonus_portion: int | None = None,
     opponent_key: str | None = None,
     now_ts: float | int | datetime | None = None,
@@ -1483,6 +1512,10 @@ async def grant_game_reward(
     ts_f = _to_utc_ts(now_ts)
     today = tehran_day_key(datetime.fromtimestamp(ts_f, tz=timezone.utc))
     opp_norm = str(opponent_key).strip() if opponent_key else None
+
+    fire_play = False
+    fire_win = False
+    result_payload: dict
 
     async with _get_user_lock(db_uid):
         async with _tx() as s:
@@ -1546,6 +1579,10 @@ async def grant_game_reward(
                         "balance": cur_bal,
                     }
 
+            # رویداد بازی پس از commit فقط برای بازی غیر-مسدود و با امتیاز پایه > ۰ ثبت می‌شود (حتی اگر سقف روزانه پر باشد).
+            fire_play = True
+            fire_win = bool(is_win)
+
             host_part = 0
             if is_host:
                 default_host_part = GAME_REWARD_HOST_COMPLETION if host_bonus_portion is None else int(host_bonus_portion)
@@ -1557,86 +1594,94 @@ async def grant_game_reward(
                 if cur_host_cnt >= MAX_DAILY_HOST_BONUSES:
                     effective_raw = max(0, req_pts - host_part)
                     if effective_raw == 0:
-                        return {
+                        result_payload = {
                             "awarded": 0,
                             "reason": "host_cap",
                             "daily_earned": cur_earned,
                             "daily_cap": daily_cap,
                             "balance": cur_bal,
                         }
+                        effective_raw = -1
                 else:
                     host_bonus_counted = True
 
-            if effective_raw <= 0:
-                return {
+            if effective_raw == 0:
+                result_payload = {
                     "awarded": 0,
                     "reason": "no_reward",
                     "daily_earned": cur_earned,
                     "daily_cap": daily_cap,
                     "balance": cur_bal,
                 }
+            elif effective_raw > 0:
+                scaled_pts = round(effective_raw * eco.game_reward_mult)
+                if scaled_pts <= 0:
+                    result_payload = {
+                        "awarded": 0,
+                        "reason": "no_reward",
+                        "daily_earned": cur_earned,
+                        "daily_cap": daily_cap,
+                        "balance": cur_bal,
+                    }
+                else:
+                    awarded = max(0, min(scaled_pts, daily_cap - cur_earned))
+                    if awarded == 0:
+                        result_payload = {
+                            "awarded": 0,
+                            "reason": "daily_cap_reached",
+                            "daily_earned": cur_earned,
+                            "daily_cap": daily_cap,
+                            "balance": cur_bal,
+                        }
+                    else:
+                        host_inc = 1 if host_bonus_counted else 0
+                        await s.execute(
+                            sqlite_insert(UserDailyGameStat)
+                            .values(
+                                user_id=db_uid,
+                                day_key=today,
+                                points_earned=awarded,
+                                games_rewarded=1,
+                                host_bonuses_count=host_inc,
+                            )
+                            .on_conflict_do_update(
+                                index_elements=["user_id", "day_key"],
+                                set_={
+                                    "points_earned": UserDailyGameStat.points_earned + awarded,
+                                    "games_rewarded": UserDailyGameStat.games_rewarded + 1,
+                                    "host_bonuses_count": UserDailyGameStat.host_bonuses_count + host_inc,
+                                },
+                            )
+                        )
+                        res_bal = await s.execute(
+                            update(User)
+                            .where(User.id == db_uid)
+                            .values(
+                                loyalty_points=func.coalesce(User.loyalty_points, 0) + awarded,
+                                activity_points_total=func.coalesce(User.activity_points_total, 0) + awarded,
+                            )
+                            .returning(User.loyalty_points)
+                        )
+                        new_bal = int(res_bal.scalar_one())
 
-            scaled_pts = round(effective_raw * eco.game_reward_mult)
-            if scaled_pts <= 0:
-                return {
-                    "awarded": 0,
-                    "reason": "no_reward",
-                    "daily_earned": cur_earned,
-                    "daily_cap": daily_cap,
-                    "balance": cur_bal,
-                }
+                        if opp_norm:
+                            pkey = (db_uid, opp_norm, today)
+                            _PAIRWISE_GAME_REWARDS[pkey] = _PAIRWISE_GAME_REWARDS.get(pkey, 0) + 1
 
-            awarded = max(0, min(scaled_pts, daily_cap - cur_earned))
-            if awarded == 0:
-                return {
-                    "awarded": 0,
-                    "reason": "daily_cap_reached",
-                    "daily_earned": cur_earned,
-                    "daily_cap": daily_cap,
-                    "balance": cur_bal,
-                }
+                        result_payload = {
+                            "awarded": awarded,
+                            "reason": "ok",
+                            "daily_earned": cur_earned + awarded,
+                            "daily_cap": daily_cap,
+                            "balance": new_bal,
+                        }
 
-            host_inc = 1 if host_bonus_counted else 0
-            await s.execute(
-                sqlite_insert(UserDailyGameStat)
-                .values(
-                    user_id=db_uid,
-                    day_key=today,
-                    points_earned=awarded,
-                    games_rewarded=1,
-                    host_bonuses_count=host_inc,
-                )
-                .on_conflict_do_update(
-                    index_elements=["user_id", "day_key"],
-                    set_={
-                        "points_earned": UserDailyGameStat.points_earned + awarded,
-                        "games_rewarded": UserDailyGameStat.games_rewarded + 1,
-                        "host_bonuses_count": UserDailyGameStat.host_bonuses_count + host_inc,
-                    },
-                )
-            )
-            res_bal = await s.execute(
-                update(User)
-                .where(User.id == db_uid)
-                .values(
-                    loyalty_points=func.coalesce(User.loyalty_points, 0) + awarded,
-                    activity_points_total=func.coalesce(User.activity_points_total, 0) + awarded,
-                )
-                .returning(User.loyalty_points)
-            )
-            new_bal = int(res_bal.scalar_one())
+    if fire_play:
+        await _fire_mission_event(db_uid, "game_played")
+    if fire_win:
+        await _fire_mission_event(db_uid, "game_won")
 
-            if opp_norm:
-                pkey = (db_uid, opp_norm, today)
-                _PAIRWISE_GAME_REWARDS[pkey] = _PAIRWISE_GAME_REWARDS.get(pkey, 0) + 1
-
-        return {
-            "awarded": awarded,
-            "reason": "ok",
-            "daily_earned": cur_earned + awarded,
-            "daily_cap": daily_cap,
-            "balance": new_bal,
-        }
+    return result_payload
 
 
 async def place_mines_bet(telegram_user_id: int, bet_amount: int) -> dict:
@@ -1773,6 +1818,11 @@ async def settle_mines_cashout(
                 .values(wins_count=UserGameStat.wins_count + 1)
             )
 
+    if is_win:
+        await _fire_mission_event(db_uid, "game_played")
+        if pay > bet_int:
+            await _fire_mission_event(db_uid, "game_won")
+
     return {"ok": True, "user_id": db_uid, "payout_amount": pay, "balance": new_bal}
 
 
@@ -1784,12 +1834,14 @@ async def record_mines_loss(telegram_id: int, bet: int) -> dict:
     tg_uid = int(telegram_id)
     today = tehran_day_key()
 
+    recorded_uid: int | None = None
     async with db._begin_immediate_session() as s:
         user = (
             await s.execute(select(User).where(User.telegram_id == tg_uid))
         ).scalar_one_or_none()
         if user is None:
             return {"ok": False, "recorded": False}
+        recorded_uid = int(user.id)
         await s.execute(
             sqlite_insert(UserDailyBetStat)
             .values(
@@ -1810,6 +1862,8 @@ async def record_mines_loss(telegram_id: int, bet: int) -> dict:
                 },
             )
         )
+
+    await _fire_mission_event(recorded_uid, "game_played")
     return {"ok": True, "recorded": True, "bet": bet_int}
 
 
@@ -1889,7 +1943,8 @@ async def purchase_ai_tokens_with_coins(
                 "balance": int(user.loyalty_points or 0),
             }
 
-        return {
+        purchased_uid = int(user.id)
+        tok_result = {
             "ok": True,
             "qty": q_int,
             "cost": total_cost,
@@ -1899,6 +1954,9 @@ async def purchase_ai_tokens_with_coins(
             "remaining_today": max(0, cap - int(row[2])),
             "daily_cap": cap,
         }
+
+    await _fire_mission_event(purchased_uid, "shop_purchase")
+    return tok_result
 
 
 # ═══════ 7. Phase 10 User Profile Completion Bonus & Gender Lock ═══════
@@ -2094,6 +2152,9 @@ async def claim_profile_completion_bonus(
                             referrer_new_balance = int(rrow[0])
                             referrer_telegram_id = int(rrow[1])
                             referrer_month_used = new_cnt
+
+    if referrer_id is not None and referrer_awarded > 0:
+        await _fire_mission_event(referrer_id, "referral_completed")
 
     awarded_total = PROFILE_COMPLETION_BONUS + invitee_referral_bonus
     return {

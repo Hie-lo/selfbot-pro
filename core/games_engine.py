@@ -136,7 +136,7 @@ def calc_mines_multiplier(mines_count: int, safe_opened: int) -> float:
         prob_inv *= (25 - i) / (25 - m - i)
     if not math.isfinite(prob_inv):
         return 25.0
-    return min(25.0, max(1.05, round(0.94 * prob_inv, 2)))
+    return min(25.0, round(0.94 * prob_inv, 2))
 
 
 def calc_mines_payout(
@@ -145,19 +145,24 @@ def calc_mines_payout(
     safe_opened: int,
     max_payout: int | None = None,
 ) -> int:
-    """محاسبه جایزه برداشت در مین‌روب؛ برای بازی آزاد (`bet <= 0`) همیشه `0` برمی‌گرداند."""
+    """محاسبه دقیق جایزه منصفانه در مین‌روب بدون خطای اعشاری؛ برای بازی آزاد یا ۰ خانه امن `0` برمی‌گرداند."""
     bet = int(bet_amount)
-    if bet <= 0:
+    k = int(safe_opened)
+    m = int(mines_count)
+    if bet <= 0 or k <= 0 or m < 1 or m >= 25 or k > (25 - m):
         return 0
+    num = 94 * bet
+    den = 100
+    for i in range(k):
+        num *= 25 - i
+        den *= 25 - m - i
+    fair_payout = min(25 * bet, num // den)
     cap = (
         int(get_tier_economy(6).bet_max_payout)
         if max_payout is None
         else max(1, int(max_payout))
     )
-    if safe_opened <= 0:
-        return min(bet, cap)
-    mult = calc_mines_multiplier(mines_count, safe_opened)
-    return min(cap, max(bet + 1, round(bet * mult)))
+    return min(cap, fair_payout)
 
 
 # ═══════════════════════════════════════════════════

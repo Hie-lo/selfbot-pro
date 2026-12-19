@@ -75,6 +75,7 @@ from database.models import (
     UserDirectory,
     UserFeatureOverride,
     UserGameStat,
+    UserMissionProgress,
     UserPurchasedFeature,
     row_to_dict,
     utcnow,
@@ -755,6 +756,124 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v18a_economy_and_locks", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۴) مهاجرت یک‌باره‌ی Phase 18B-1 (ساخت ایندکس ماموریت‌ها و بک‌فیل یک‌باره‌ی دستاوردهای تاریخی)
+        migrated_v18b = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v18b_missions"
+            )
+        )
+        if migrated_v18b != "1":
+            await s.execute(
+                sa_text(
+                    "CREATE INDEX IF NOT EXISTS idx_user_missions_user_period "
+                    "ON user_missions(user_id, period_key)"
+                )
+            )
+            now_v18b = utcnow()
+
+            async def _backfill_ms(uid: int, mkey: str, prog: int, targ: int) -> None:
+                await s.execute(
+                    sqlite_insert(UserMissionProgress)
+                    .values(
+                        user_id=int(uid),
+                        mission_key=mkey,
+                        period_key="once",
+                        progress=min(int(targ), max(0, int(prog))),
+                        target=int(targ),
+                        coins_awarded=0,
+                        bonus_cap_awarded=0,
+                        claimed_at_utc=None,
+                        updated_at_utc=now_v18b,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=["user_id", "mission_key", "period_key"]
+                    )
+                )
+
+            gs_rows = (
+                await s.execute(
+                    select(
+                        UserGameStat.user_id,
+                        func.coalesce(func.sum(UserGameStat.plays_count), 0),
+                        func.coalesce(func.sum(UserGameStat.wins_count), 0),
+                    )
+                    .where(UserGameStat.user_id.in_(select(User.id)))
+                    .group_by(UserGameStat.user_id)
+                )
+            ).all()
+            for g_uid, plays_sum, wins_sum in gs_rows:
+                p_cnt = int(plays_sum or 0)
+                w_cnt = int(wins_sum or 0)
+                if p_cnt > 0:
+                    await _backfill_ms(int(g_uid), "ms_first_game", 1, 1)
+                    await _backfill_ms(int(g_uid), "ms_ten_games", min(10, p_cnt), 10)
+                if w_cnt > 0:
+                    await _backfill_ms(int(g_uid), "ms_five_wins", min(5, w_cnt), 5)
+
+            shop_feat_uids = {
+                int(r[0])
+                for r in (
+                    await s.execute(
+                        select(distinct(UserPurchasedFeature.user_id)).where(
+                            UserPurchasedFeature.user_id.in_(select(User.id))
+                        )
+                    )
+                ).all()
+                if r[0] is not None
+            }
+            shop_tok_uids = {
+                int(r[0])
+                for r in (
+                    await s.execute(
+                        select(User.id).where(
+                            func.coalesce(User.ai_token_shop_count, 0) > 0
+                        )
+                    )
+                ).all()
+                if r[0] is not None
+            }
+            for s_uid in sorted(shop_feat_uids | shop_tok_uids):
+                await _backfill_ms(s_uid, "ms_first_shop", 1, 1)
+
+            rem_uids = [
+                int(r[0])
+                for r in (
+                    await s.execute(
+                        select(distinct(Reminder.user_id)).where(
+                            Reminder.user_id.in_(select(User.id))
+                        )
+                    )
+                ).all()
+                if r[0] is not None
+            ]
+            for r_uid in rem_uids:
+                await _backfill_ms(r_uid, "ms_first_reminder", 1, 1)
+
+            ref_uids = [
+                int(r[0])
+                for r in (
+                    await s.execute(
+                        select(distinct(User.referred_by_user_id)).where(
+                            User.referred_by_user_id.is_not(None),
+                            User.referred_by_user_id.in_(select(User.id)),
+                            or_(
+                                User.referral_profile_rewarded.is_(True),
+                                User.referral_rewarded.is_(True),
+                            ),
+                        )
+                    )
+                ).all()
+                if r[0] is not None
+            ]
+            for rf_uid in ref_uids:
+                await _backfill_ms(rf_uid, "ms_first_referral", 1, 1)
+
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v18b_missions", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -3679,7 +3798,16 @@ async def create_reminder_atomic(
         )
         s.add(rem)
         await s.flush()
-        return _reminder_to_dict(rem)
+        rem_dict = _reminder_to_dict(rem)
+
+    try:
+        from core.missions import record_mission_event
+
+        await record_mission_event(uid, "reminder_created", by_telegram_id=False)
+    except Exception as exc:
+        logger.warning(f"Post-commit reminder mission hook failed (user={uid}): {exc}")
+
+    return rem_dict
 
 
 async def cancel_reminder(reminder_id: int, user_id: int) -> bool:
@@ -5084,13 +5212,24 @@ async def settle_pve_session(
             rake_delta=0,
         )
         await s.flush()
-        return {
+        pve_result = {
             "ok": True,
             "session": row_to_dict(sess),
             "payout": payout,
             "stake": stake,
             "net_profit": payout - stake,
         }
+
+    try:
+        from core.missions import record_mission_event
+
+        await record_mission_event(uid, "game_played", by_telegram_id=True)
+        if payout > stake:
+            await record_mission_event(uid, "game_won", by_telegram_id=True)
+    except Exception as exc:
+        logger.warning(f"Post-commit PvE mission hook failed (tg={uid}): {exc}")
+
+    return pve_result
 
 
 async def settle_pvp_session(
@@ -5174,8 +5313,9 @@ async def settle_pvp_session(
                 rake_delta=rake if is_win else 0,
             )
 
+        participant_ids = [int(ent.user_id) for ent in entries]
         await s.flush()
-        return {
+        pvp_result = {
             "ok": True,
             "session_id": sid,
             "winner_user_id": win_uid,
@@ -5183,6 +5323,17 @@ async def settle_pvp_session(
             "rake_burned": rake,
             "payout": net_payout,
         }
+
+    try:
+        from core.missions import record_mission_event
+
+        for part_tg_id in participant_ids:
+            await record_mission_event(part_tg_id, "game_played", by_telegram_id=True)
+        await record_mission_event(win_uid, "game_won", by_telegram_id=True)
+    except Exception as exc:
+        logger.warning(f"Post-commit PvP mission hook failed (session={sid}): {exc}")
+
+    return pvp_result
 
 
 async def refund_betting_session(session_id: int, status: str = "refunded") -> dict:

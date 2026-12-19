@@ -536,11 +536,12 @@ async def test_mines_concurrency_and_eviction():
     other = await db.create_user(602, "Snatcher", "sn")
     await loyalty.adjust_user_loyalty_points(uid, 500)
 
-    # Multiplier bounds: first safe tile strictly > 1.0x, capped <= 25.0x, payout >= bet+1 and <= 12500
+    # Multiplier bounds: house-edge 0.94 preserved (mines=1 stays <= 0.94*bet; mines=3 tile 1 > 1.0x), capped <= 25.0x / 11250
     assert calc_mines_multiplier(5, 0) == 1.0
-    assert calc_mines_multiplier(1, 1) > 1.0 and calc_mines_payout(50, 1, 1) >= 51
+    assert calc_mines_payout(50, 1, 1) <= 48  # 0.96 * 48 = 46.08 <= 0.94 * 50 = 47.0
+    assert calc_mines_multiplier(3, 1) > 1.0 and calc_mines_payout(50, 3, 1) >= 51
     assert calc_mines_multiplier(15, 10) <= 25.0
-    assert calc_mines_payout(500, 15, 10) <= 12_500
+    assert calc_mines_payout(500, 15, 10) <= 11_250
 
     # Concurrent gm:mn:g double-click guard: strictly 1 succeeds, balance 500 -> 450 (NEVER 400!)
     mk1 = "imid_mn_1"
