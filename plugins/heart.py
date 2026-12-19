@@ -19,10 +19,11 @@
 ویرایش فقط بعد از سین زدنِ طرف مقابل شروع میشه (فقط پی‌وی). اگه تا ۱۲ ساعت سین نزنه، انیمیشن اجرا نمیشه
 """
 import asyncio
+import html
 import time
 from collections import deque
 from telethon import events, functions, types
-from telethon.errors import MessageNotModifiedError, FloodWaitError
+from telethon.errors import FloodWaitError, MessageIdInvalidError, MessageNotModifiedError
 from plugins.base import BasePlugin
 from core.digits import to_ascii
 
@@ -297,6 +298,43 @@ def build_frames(arg: str) -> list | None:
     return fill_frames(color) if color else None
 
 
+# ── .گربه — انیمیشن ۱۰ فریمی گربه و قلب درون <pre> ──
+CAT_EDIT_DELAY = 0.5
+CAT_FRAMES: tuple[str, ...] = (
+    " /\\_/\\\n( •.• )\n > 🤍 >",
+    " /\\_/\\\n( -.- )\n > 🤍 >",
+    "   /\\_/\\\n  ( ^•^ )\n   > 💙 > ✨",
+    " /\\_/\\\n( ^•^ ) ✨\n >  ♥️ >",
+    "   /\\_/\\\n  ( ^•~ ) 💫\n   > 🩷 >",
+    " /\\_/\\\n( ˘•˘ )\n />🩷<\\",
+    " /\\_/\\\n( ^•^ )\n >  🤍 >  ✨",
+    " /\\_/\\\n( ^•^ )  💙\n >   ♥️ >  ✨",
+    " /\\_/\\   🩷\n( ^•~ )  💙\n >    ♥️ > 🤍",
+    " /\\_/\\   ✨\n( ^•^ ) 🤍💙\n >♥️>  🩷",
+)
+
+
+def render_cat_frame(frame: str) -> str:
+    """رندر امن فریم گربه در `<pre>` با escape کاراکترهای HTML."""
+    return f"<pre>{html.escape(frame)}</pre>"
+
+
+async def play_cat_frames(msg, pacer: EditPacer | None = None) -> None:
+    """پخش فریم‌های انیمیشن گربه با مکث ۰.۵ ثانیه و توقف امن در FloodWait یا حذف پیام."""
+    for frame in CAT_FRAMES[1:]:
+        await asyncio.sleep(CAT_EDIT_DELAY)
+        try:
+            await msg.edit(render_cat_frame(frame), parse_mode="html")
+        except MessageNotModifiedError:
+            continue
+        except FloodWaitError:
+            if pacer is not None:
+                pacer.flood()
+            return
+        except (MessageIdInvalidError, Exception):
+            return
+
+
 def _split(frame: str):
     """جدا کردن قلب‌های یک فریم (❤️ دو کاراکتر است)"""
     out = []
@@ -549,6 +587,48 @@ class HeartPlugin(BasePlugin):
             await anim(msg)
 
         pacer = EditPacer()   # یکی برای هر اکانت
+        cat_lock = asyncio.Lock()
+
+        async def cat_cmd(event):
+            if not event.out:
+                return
+            if not await self._is_entitled("heart_animation"):
+                return
+            if cat_lock.locked():
+                return
+
+            reply_to = None
+            if event.is_reply:
+                try:
+                    reply_msg = await event.get_reply_message()
+                    reply_to = reply_msg.id if reply_msg else None
+                except Exception:
+                    reply_to = None
+
+            try:
+                await event.delete()
+            except Exception:
+                pass
+
+            try:
+                msg = await self.client.send_message(
+                    event.chat_id,
+                    render_cat_frame(CAT_FRAMES[0]),
+                    reply_to=reply_to,
+                    parse_mode="html",
+                )
+            except FloodWaitError:
+                pacer.flood()
+                return
+            except Exception:
+                return
+
+            if not await wait_for_seen(msg, event):
+                return
+            if cat_lock.locked():
+                return
+            async with cat_lock:
+                await play_cat_frames(msg, pacer=pacer)
 
         async def build_cmd(event):
             # .قلب بساز / .قلب بساز 2 / .قلب بساز 3 / .قلب بساز ‹رنگ›
@@ -590,6 +670,10 @@ class HeartPlugin(BasePlugin):
         self._add_handler(
             heart_cmd,
             events.NewMessage(pattern=r"^\.قلب(?:\s*\d+)?$", outgoing=True),
+        )
+        self._add_handler(
+            cat_cmd,
+            events.NewMessage(pattern=r"^\.گربه$", outgoing=True),
         )
 
         self.logger.info("loaded")

@@ -62,7 +62,7 @@ FEATURES: dict[str, FeatureMeta] = {
         is_core=False,
         min_default_tier_order=1,
         plugin_names=("heart_animation",),
-        help_commands=(".قلب",),
+        help_commands=(".قلب", ".گربه"),
     ),
     "typing_animation": FeatureMeta(
         key="typing_animation",
