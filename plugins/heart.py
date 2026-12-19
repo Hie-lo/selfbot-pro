@@ -298,29 +298,29 @@ def build_frames(arg: str) -> list | None:
     return fill_frames(color) if color else None
 
 
-# ── .گربه — انیمیشن ۱۰ فریمی گربه و قلب درون <pre> ──
-CAT_EDIT_DELAY = 0.5
+# ── .گربه — انیمیشن ۱۰ فریمی گربه و قلب درون <code> ──
+CAT_EDIT_DELAY = 0.6
 CAT_FRAMES: tuple[str, ...] = (
-    " /\\_/\\\n( •.• )\n > 🤍 >",
-    " /\\_/\\\n( -.- )\n > 🤍 >",
-    "   /\\_/\\\n  ( ^•^ )\n   > 💙 > ✨",
-    " /\\_/\\\n( ^•^ ) ✨\n >  ♥️ >",
-    "   /\\_/\\\n  ( ^•~ ) 💫\n   > 🩷 >",
-    " /\\_/\\\n( ˘•˘ )\n />🩷<\\",
-    " /\\_/\\\n( ^•^ )\n >  🤍 >  ✨",
-    " /\\_/\\\n( ^•^ )  💙\n >   ♥️ >  ✨",
-    " /\\_/\\   🩷\n( ^•~ )  💙\n >    ♥️ > 🤍",
-    " /\\_/\\   ✨\n( ^•^ ) 🤍💙\n >♥️>  🩷",
+    "/\\_/\\\n(•.•)\n >🤍>",
+    "/\\_/\\\n(-.-)\n >🤍>",
+    "|\\_/| ✨\n(^•^)\n >💙>",
+    "/\\_/\\\n(^•~) ✨\n >♥️>",
+    "/\\_/\\\n(˘•˘)\n/>🩷<\\",
+    "|\\_/|\n(^•^) 💫\n >🤍>",
+    "/\\_/\\   🤍\n(^o^)\n >💙>",
+    "|\\_/|    🤍\n(^•^)  💙\n >♥️>",
+    "/\\_/\\   ✨🤍\n(^•~)  💙\n >🩷>  ♥️",
+    "/\\_/\\   ✨\n(^•^) 🤍💙\n >♥️>  🩷",
 )
 
 
 def render_cat_frame(frame: str) -> str:
-    """رندر امن فریم گربه در `<pre>` با escape کاراکترهای HTML."""
-    return f"<pre>{html.escape(frame)}</pre>"
+    """رندر امن فریم گربه در `<code>` با escape کاراکترهای HTML."""
+    return f"<code>{html.escape(frame)}</code>"
 
 
 async def play_cat_frames(msg, pacer: EditPacer | None = None) -> None:
-    """پخش فریم‌های انیمیشن گربه با مکث ۰.۵ ثانیه و توقف امن در FloodWait یا حذف پیام."""
+    """پخش فریم‌های انیمیشن گربه با مکث ۰.۶ ثانیه و توقف امن در FloodWait یا حذف پیام."""
     for frame in CAT_FRAMES[1:]:
         await asyncio.sleep(CAT_EDIT_DELAY)
         try:

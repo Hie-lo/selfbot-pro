@@ -74,19 +74,25 @@ class FakeClient:
 def test_cat_frames_and_html_escape():
     assert len(H.CAT_FRAMES) == 10
     for idx, frame in enumerate(H.CAT_FRAMES, start=1):
+        assert not frame.startswith((" ", "\t", "\n")), f"Frame {idx} starts with whitespace: {frame!r}"
         lines = frame.split("\n")
         assert len(lines) == 3, f"Frame {idx} must have 3 lines: {frame!r}"
+        assert not lines[0].startswith((" ", "\t")), f"Frame {idx} line 1 starts with space: {lines[0]!r}"
+        assert len(lines[0][:5]) == 5 and lines[0][:5] in ("/\\_/\\", "|\\_/|"), (
+            f"Frame {idx} ears misaligned: {lines[0]!r}"
+        )
         rendered = H.render_cat_frame(frame)
-        assert rendered.startswith("<pre>") and rendered.endswith("</pre>")
-        inner = rendered[len("<pre>"):-len("</pre>")]
+        assert "<pre>" not in rendered and "</pre>" not in rendered
+        assert rendered.startswith("<code>") and rendered.endswith("</code>")
+        inner = rendered[len("<code>"):-len("</code>")]
         assert "<" not in inner and ">" not in inner, f"Unescaped angle bracket in frame {idx}: {rendered!r}"
         assert html.unescape(inner) == frame
 
-    # تایید صریح Frame 6 و Frame 10
-    f6 = H.render_cat_frame(H.CAT_FRAMES[5])
-    assert "/>🩷<\\" in H.CAT_FRAMES[5]
-    assert "&lt;" in f6 and "&gt;" in f6
-    assert H.CAT_FRAMES[9] == " /\\_/\\   ✨\n( ^•^ ) 🤍💙\n >♥️>  🩷"
+    # تایید صریح Frame 5 (آغوش) و Frame 10 (فریم پایانی)
+    f5 = H.render_cat_frame(H.CAT_FRAMES[4])
+    assert "/>🩷<\\" in H.CAT_FRAMES[4]
+    assert "&lt;" in f5 and "&gt;" in f5
+    assert H.CAT_FRAMES[9] == "/\\_/\\   ✨\n(^•^) 🤍💙\n >♥️>  🩷"
 
 
 def test_cat_command_execution_and_pacing():
@@ -118,7 +124,7 @@ def test_cat_command_execution_and_pacing():
             assert len(msg.frames) == 10
             assert all(pm == "html" for _txt, pm in msg.frames)
             assert [txt for txt, _pm in msg.frames] == [H.render_cat_frame(f) for f in H.CAT_FRAMES]
-            assert sleeps == [0.5] * 9
+            assert sleeps == [0.6] * 9
 
             # پیام غیرخروجی اجرا نشود
             client.sent.clear()
@@ -161,7 +167,7 @@ def test_cat_error_handling_and_concurrency_lock():
             msg_fw.fail_on_edit = fw
             with patch.object(H.asyncio, "sleep", side_effect=_sleep_rec):
                 await H.play_cat_frames(msg_fw)
-            assert sleeps_flood == [0.5]
+            assert sleeps_flood == [0.6]
             assert len(msg_fw.frames) == 1
 
             # 2) MessageIdInvalidError باید امن و تمیز متوقف شود
