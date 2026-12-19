@@ -114,6 +114,7 @@ from core.security import (
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
 from bot.inline_games import (
     INLINE_GAME_FILTER_PATTERN,
+    cb_betting_games,
     cb_inline_games,
     inline_game_query,
     inline_popup_launcher,
@@ -2042,6 +2043,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_onboarding, pattern=r"^ob:"))
     app.add_handler(CallbackQueryHandler(cb_name_clock, pattern=r"^nc:"))
     app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
+    app.add_handler(CallbackQueryHandler(cb_betting_games, pattern=r"^bet:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))

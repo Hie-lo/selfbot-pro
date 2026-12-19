@@ -5041,14 +5041,18 @@ async def join_pvp_betting_lobby(
         return {"ok": False, "error": "already_joined"}
 
 
-async def touch_betting_session(session_id: int) -> None:
-    """به‌روزرسانی `updated_at_utc` برای جلوگیری از منقضی‌شدن جلسه فعال."""
+async def touch_betting_session(session_id: int) -> bool:
+    """به‌روزرسانی `updated_at_utc` منحصراً روی جلسه فعال (مسدودسازی بازی روی جلسه منقضی‌شده)."""
     async with _session() as s:
-        await s.execute(
+        res = await s.execute(
             update(BettingSession)
-            .where(BettingSession.id == int(session_id))
+            .where(
+                BettingSession.id == int(session_id),
+                BettingSession.status == "active",
+            )
             .values(updated_at_utc=utcnow())
         )
+        return (res.rowcount or 0) == 1
 
 
 async def add_bet_stake(session_id: int, user_id: int, extra_amount: int) -> dict:
@@ -5194,11 +5198,41 @@ async def settle_pve_session(
         entry.payout_amount = payout
         entry.settled_at_utc = now_utc
 
+        final_bal: int | None = None
         if payout > 0:
-            await s.execute(
+            res_u = await s.execute(
                 update(User)
                 .where(User.telegram_id == uid)
                 .values(loyalty_points=User.loyalty_points + payout)
+                .returning(User.loyalty_points)
+            )
+            final_bal = res_u.scalar_one_or_none()
+        if final_bal is None:
+            final_bal = await s.scalar(
+                select(User.loyalty_points).where(User.telegram_id == uid)
+            )
+
+        db_uid = await s.scalar(select(User.id).where(User.telegram_id == uid))
+        if db_uid is not None:
+            win_inc = 1 if payout > stake else 0
+            ts_now = now_utc.timestamp()
+            await s.execute(
+                sqlite_insert(UserGameStat)
+                .values(
+                    user_id=int(db_uid),
+                    game_key=str(sess.game_type),
+                    plays_count=1,
+                    wins_count=win_inc,
+                    last_played_at=ts_now,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id", "game_key"],
+                    set_={
+                        "plays_count": UserGameStat.plays_count + 1,
+                        "wins_count": UserGameStat.wins_count + win_inc,
+                        "last_played_at": ts_now,
+                    },
+                )
             )
 
         await _upsert_daily_bet_stat_in_tx(
@@ -5218,6 +5252,7 @@ async def settle_pve_session(
             "payout": payout,
             "stake": stake,
             "net_profit": payout - stake,
+            "balance": int(final_bal or 0),
         }
 
     try:

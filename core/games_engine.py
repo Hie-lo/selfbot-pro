@@ -872,6 +872,7 @@ class MinesGame(BaseGameSession):
     mines_count: int = 5
     allow_free_play: bool = True
     max_payout_cap: int | None = None
+    escrow_session_id: int | None = None
     mine_positions: frozenset[int] = field(default_factory=frozenset)
     opened_tiles: set[int] = field(default_factory=set)
     hit_mine: int | None = None
@@ -1017,6 +1018,248 @@ class MinesGame(BaseGameSession):
         if self.is_free_play:
             return True, 0, "↩️ بازی آزاد بسته شد."
         return True, self.bet_amount, f"↩️ بازی لغو شد و {self.bet_amount:,} سکه بازگشت."
+
+
+# ═══════════════════════════════════════════════════
+# موتور خالص بلک‌جک (Blackjack PvE علیه بانک)
+# ═══════════════════════════════════════════════════
+
+BLACKJACK_RANKS: tuple[str, ...] = ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
+BLACKJACK_SUITS: tuple[str, ...] = ("♠", "♥", "♦", "♣")
+MAX_BLACKJACK_GAMES: int = 1000
+BLACKJACK_STALE_SECONDS: float = 900.0
+
+
+def eval_blackjack_hand(cards: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> tuple[int, bool]:
+    """ارزیابی دست بلک‌جک و برگرداندن `(مجموع_بهینه, is_soft)` بدون هیچ وضعیت سراسری."""
+    total = 0
+    aces = 0
+    for rank, _suit in cards:
+        if rank == "A":
+            total += 11
+            aces += 1
+        elif rank in ("J", "Q", "K"):
+            total += 10
+        else:
+            total += int(rank)
+    while total > 21 and aces > 0:
+        total -= 10
+        aces -= 1
+    return total, (aces > 0)
+
+
+def is_natural_blackjack(cards: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> bool:
+    """بررسی بلک‌جک طبیعی دقیقاً روی ۲ کارت اولیه."""
+    if len(cards) != 2:
+        return False
+    tot, _soft = eval_blackjack_hand(cards)
+    return tot == 21
+
+
+def dealer_visible_score(dealer_cards: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> tuple[int, bool]:
+    """محاسبه امتیاز فقط از روی کارت اول (رو) بانک — بدون نشت ارزش کارت مخفی."""
+    if not dealer_cards:
+        return 0, False
+    return eval_blackjack_hand([dealer_cards[0]])
+
+
+def calc_blackjack_natural_payout(base_stake: int, max_payout_cap: int | None = None) -> int:
+    """پرداخت دقیق ۶:۵ (۲.۲ برابر) برای بلک‌جک طبیعی ۲ کارته با کلمپ سقف سطح."""
+    payout = (max(0, int(base_stake)) * 11) // 5
+    if max_payout_cap is not None:
+        payout = min(payout, max(0, int(max_payout_cap)))
+    return payout
+
+
+@dataclass
+class BlackjackGame:
+    session_id: int
+    host_user_id: int
+    host_name: str
+    base_stake: int
+    total_stake: int
+    max_payout_cap: int
+    deck: list[tuple[str, str]]
+    player_cards: list[tuple[str, str]]
+    dealer_cards: list[tuple[str, str]]
+    doubled: bool = False
+    hole_revealed: bool = False
+    finished: bool = False
+    settled: bool = False
+    outcome: str = ""
+    payout: int = 0
+    created_at: float = 0.0
+    last_activity_at: float = 0.0
+    host_gender: str | None = None
+
+    def __post_init__(self) -> None:
+        now = time.monotonic()
+        if self.created_at <= 0.0:
+            self.created_at = now
+        if self.last_activity_at <= 0.0:
+            self.last_activity_at = self.created_at
+
+    @classmethod
+    def deal_new(
+        cls,
+        *,
+        session_id: int,
+        host_user_id: int,
+        host_name: str,
+        base_stake: int,
+        max_payout_cap: int,
+        now_mono: float | None = None,
+        host_gender: str | None = None,
+    ) -> "BlackjackGame":
+        stake = int(base_stake)
+        cap = max(1, int(max_payout_cap))
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        deck = [(r, s) for r in BLACKJACK_RANKS for s in BLACKJACK_SUITS]
+        _RNG.shuffle(deck)
+        player_cards = [deck.pop(), deck.pop()]
+        dealer_cards = [deck.pop(), deck.pop()]
+
+        g = cls(
+            session_id=int(session_id),
+            host_user_id=int(host_user_id),
+            host_name=str(host_name or "بازیکن"),
+            base_stake=stake,
+            total_stake=stake,
+            max_payout_cap=cap,
+            deck=deck,
+            player_cards=player_cards,
+            dealer_cards=dealer_cards,
+            created_at=now,
+            last_activity_at=now,
+            host_gender=host_gender,
+        )
+
+        p_nat = is_natural_blackjack(player_cards)
+        d_nat = is_natural_blackjack(dealer_cards)
+        if p_nat and d_nat:
+            g.hole_revealed = True
+            g.finished = True
+            g.outcome = "natural_push"
+            g.payout = stake
+        elif p_nat:
+            g.hole_revealed = True
+            g.finished = True
+            g.outcome = "natural_bj"
+            g.payout = calc_blackjack_natural_payout(stake, cap)
+        elif d_nat:
+            g.hole_revealed = True
+            g.finished = True
+            g.outcome = "dealer_bj"
+            g.payout = 0
+        return g
+
+    @property
+    def can_double(self) -> bool:
+        return (
+            not self.finished
+            and not self.settled
+            and not self.doubled
+            and len(self.player_cards) == 2
+        )
+
+    def _resolve_dealer(self) -> None:
+        self.hole_revealed = True
+        d_tot, d_soft = eval_blackjack_hand(self.dealer_cards)
+        while d_tot < 17 or (d_tot == 17 and d_soft):
+            self.dealer_cards.append(self.deck.pop())
+            d_tot, d_soft = eval_blackjack_hand(self.dealer_cards)
+
+        p_tot, _ = eval_blackjack_hand(self.player_cards)
+        if d_tot > 21:
+            self.outcome = "dealer_bust"
+            self.payout = min(self.max_payout_cap, self.total_stake * 2)
+        elif p_tot > d_tot:
+            self.outcome = "player_win"
+            self.payout = min(self.max_payout_cap, self.total_stake * 2)
+        elif p_tot == d_tot:
+            self.outcome = "push"
+            self.payout = self.total_stake
+        else:
+            self.outcome = "dealer_win"
+            self.payout = 0
+        self.finished = True
+
+    def hit(self) -> str:
+        if self.finished or self.settled:
+            return "finished"
+        self.player_cards.append(self.deck.pop())
+        self.last_activity_at = time.monotonic()
+        p_tot, _ = eval_blackjack_hand(self.player_cards)
+        if p_tot > 21:
+            self.hole_revealed = True
+            self.finished = True
+            self.outcome = "player_bust"
+            self.payout = 0
+            return "bust"
+        if p_tot == 21:
+            self._resolve_dealer()
+            return "auto_stand"
+        return "active"
+
+    def stand(self) -> str:
+        if self.finished or self.settled:
+            return "finished"
+        self.last_activity_at = time.monotonic()
+        self._resolve_dealer()
+        return "resolved"
+
+    def apply_double_down(self) -> str:
+        """فقط پس از کسر موفق اتمیک `add_bet_stake` صدا زده شود."""
+        if not self.can_double:
+            return "invalid"
+        self.doubled = True
+        self.total_stake = self.base_stake * 2
+        self.player_cards.append(self.deck.pop())
+        self.last_activity_at = time.monotonic()
+        p_tot, _ = eval_blackjack_hand(self.player_cards)
+        if p_tot > 21:
+            self.hole_revealed = True
+            self.finished = True
+            self.outcome = "player_bust"
+            self.payout = 0
+            return "bust"
+        self._resolve_dealer()
+        return "resolved"
+
+
+_blackjack_games: dict[int, BlackjackGame] = {}
+
+
+def evict_expired_blackjack_games(now_mono: float | None = None) -> int:
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    stale_sids = [
+        sid
+        for sid, gm in _blackjack_games.items()
+        if gm.settled or (now - gm.last_activity_at) >= BLACKJACK_STALE_SECONDS
+    ]
+    for sid in stale_sids:
+        _blackjack_games.pop(sid, None)
+    removed = len(stale_sids)
+    while len(_blackjack_games) >= MAX_BLACKJACK_GAMES:
+        oldest_sid = min(_blackjack_games, key=lambda k: _blackjack_games[k].last_activity_at)
+        _blackjack_games.pop(oldest_sid, None)
+        removed += 1
+    return removed
+
+
+def register_blackjack_game(game: BlackjackGame, now_mono: float | None = None) -> BlackjackGame:
+    evict_expired_blackjack_games(now_mono)
+    _blackjack_games[int(game.session_id)] = game
+    return game
+
+
+def get_blackjack_game(session_id: int, now_mono: float | None = None) -> BlackjackGame | None:
+    evict_expired_blackjack_games(now_mono)
+    return _blackjack_games.get(int(session_id))
+
+
+def unregister_blackjack_game(session_id: int) -> BlackjackGame | None:
+    return _blackjack_games.pop(int(session_id), None)
 
 
 # ═══════════════════════════════════════════════════

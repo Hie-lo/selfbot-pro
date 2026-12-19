@@ -272,10 +272,10 @@ async def test_inline_popup_launcher():
     u = await db.create_user(301, "Gamer", "g1")
     uid = u["id"]
     # Need an active trial/sub or starter? Starter has inline_games=True!
-    # Empty query -> 5 games + 1 help article (total 6)
+    # Empty query -> 6 games + 1 help article (total 7)
     iq_empty = _FakeInlineQuery("", 301, first_name="Gamer")
     await ig_mod.inline_popup_launcher(_iq_upd(iq_empty), _Ctx())
-    assert iq_empty.results is not None and len(iq_empty.results) == 6
+    assert iq_empty.results is not None and len(iq_empty.results) == 7
     ids = [r.id for r in iq_empty.results]
     assert len(set(ids)) == len(ids)
     for r in iq_empty.results:
@@ -559,14 +559,21 @@ async def test_mines_concurrency_and_eviction():
     await ig_mod.cb_inline_games(_cb_upd(q_hijack), _Ctx())
     assert q_hijack.answers[-1][1] is True and len(gm1.opened_tiles) == 0
 
-    # Pre-tile cancel refund restores full 50 bet -> balance 500
+    # Paid Mines strictly forbids 0-revealed cancel/refund -> balance remains 450
     q_refund = _FakeQuery(f"gm:mn:x:{gm1.game_id}", 601, inline_message_id=mk1)
     await ig_mod.cb_inline_games(_cb_upd(q_refund), _Ctx())
-    assert (await db.get_user_by_id(uid))["loyalty_points"] == 500
+    assert (await db.get_user_by_id(uid))["loyalty_points"] == 450 and q_refund.answers[-1][1] is True
+
+    # Open 1 safe tile and cash out gm1 so the active PvE slot closes cleanly before next paid Mines round
+    safe1 = next(i for i in range(25) if i not in gm1.mine_positions)
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:o:{gm1.game_id}:{safe1}", 601, inline_message_id=mk1)), _Ctx())
+    pay1 = gm1.current_payout
+    await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:w:{gm1.game_id}", 601, inline_message_id=mk1)), _Ctx())
+    assert (await db.get_user_by_id(uid))["loyalty_points"] == 450 + pay1
 
     # New Mines round even when daily free-game cap (300 at L2) is ALREADY maxed out -> Mines cashout MUST still pay!
     await loyalty.grant_game_reward(601, 240, game_type="c4", won=True, is_host=False, opponent_key="tg:999")
-    pts_before_mines = (await db.get_user_by_id(uid))["loyalty_points"]  # 500 + 300 = 800
+    pts_before_mines = (await db.get_user_by_id(uid))["loyalty_points"]  # 450 + pay1 + 300
     mk2 = "imid_mn_2"
     await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:100:3:{uid}", 601, inline_message_id=mk2)), _Ctx())
     gm2 = get_game_by_msg_key(mk2)
@@ -593,30 +600,14 @@ async def test_mines_concurrency_and_eviction():
     assert gm3.finished and gm3.hit_mine == mine_idx and "💥" in q_boom.edits[-1][0]
     assert (await db.get_user_by_id(uid))["loyalty_points"] == bal_after_bet3
 
-    # Concurrent race between hitting a mine on move 1 (gm:mn:o) and cancel/refund (gm:mn:x) under g.lock
-    mk4 = "imid_mn_race"
-    pre_race_bal = (await db.get_user_by_id(uid))["loyalty_points"]
+    # Abandoned-game eviction (IDLE_EXPIRY_SECONDS) on an unfinished Mines board
+    mk4 = "imid_mn_evict"
     await ig_mod.cb_inline_games(_cb_upd(_FakeQuery(f"gm:mn:g:25:5:{uid}", 601, inline_message_id=mk4)), _Ctx())
     gm4 = get_game_by_msg_key(mk4)
-    mine4 = next(iter(gm4.mine_positions))
-    q_r_boom = _FakeQuery(f"gm:mn:o:{gm4.game_id}:{mine4}", 601, inline_message_id=mk4)
-    q_r_cancel = _FakeQuery(f"gm:mn:x:{gm4.game_id}", 601, inline_message_id=mk4)
-    await asyncio.gather(
-        ig_mod.cb_inline_games(_cb_upd(q_r_boom), _Ctx()),
-        ig_mod.cb_inline_games(_cb_upd(q_r_cancel), _Ctx()),
-    )
-    post_race_bal = (await db.get_user_by_id(uid))["loyalty_points"]
-    assert gm4.finished and gm4.settled
-    assert post_race_bal in (pre_race_bal - 25, pre_race_bal)
-    if gm4.hit_mine is not None:
-        assert gm4.cancelled is False and post_race_bal == pre_race_bal - 25
-    else:
-        assert gm4.cancelled is True and post_race_bal == pre_race_bal
-
-    # Abandoned-game eviction (IDLE_EXPIRY_SECONDS)
-    now_after = gm3.last_activity_at + IDLE_EXPIRY_SECONDS + 5.0
+    assert gm4 is not None
+    now_after = gm4.last_activity_at + IDLE_EXPIRY_SECONDS + 5.0
     evicted = evict_expired_games(now_after)
-    assert evicted >= 1 and get_game(gm3.game_id, now_after) is None
+    assert evicted >= 1 and get_game(gm4.game_id, now_after) is None
     assert MAX_ACTIVE_GAMES == 500
     assert other["id"] != uid
     print("  ✓ test_mines_concurrency_and_eviction")
