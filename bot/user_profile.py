@@ -16,9 +16,11 @@ from telegram.ext import ContextTypes
 
 from bot.subscription import check_subscription
 from bot.ui_theme import styled_button
-from core import entitlements, loyalty
+from core import entitlements, loyalty, missions
+from core.betting_engine import get_session_lock
 from core.economy_config import (
     AI_TOKEN_COIN_PRICE,
+    MISSION_SPECS_BY_KEY,
     get_tier_economy,
     tehran_day_key,
     tier_order_from_slug,
@@ -88,6 +90,7 @@ async def _safe_edit(
     reply_markup: InlineKeyboardMarkup,
     *,
     disable_web_page_preview: bool = True,
+    context: ContextTypes.DEFAULT_TYPE | None = None,
 ) -> None:
     try:
         await query.edit_message_text(
@@ -97,8 +100,38 @@ async def _safe_edit(
             disable_web_page_preview=disable_web_page_preview,
         )
     except BadRequest as exc:
-        if "not modified" not in str(exc).lower():
-            raise
+        low = str(exc).lower()
+        if "not modified" in low or "message to edit not found" in low:
+            return
+        if "no text in the message" in low or "there is no text" in low or "message can't be edited" in low:
+            msg = getattr(query, "message", None)
+            chat_id = getattr(msg, "chat_id", None) or getattr(getattr(query, "from_user", None), "id", None)
+            if msg is not None and hasattr(msg, "delete"):
+                try:
+                    await msg.delete()
+                except BadRequest:
+                    pass
+                except Exception:
+                    pass
+            bot = getattr(context, "bot", None) if context else None
+            if bot is not None and hasattr(bot, "send_message") and chat_id is not None:
+                await bot.send_message(
+                    chat_id=int(chat_id),
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=disable_web_page_preview,
+                )
+                return
+            if msg is not None and hasattr(msg, "reply_text"):
+                await msg.reply_text(
+                    text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=disable_web_page_preview,
+                )
+                return
+        raise
 
 
 def format_user_profile_card(
@@ -111,13 +144,20 @@ def format_user_profile_card(
     pending_tier_title_fa: str | None = None,
     prompt_costs: dict[str, int] | None = None,
 ) -> str:
-    """قالب‌بندی متن HTML داشبورد «پروفایل من» بدون افشای فیچرهای قفل‌شده."""
+    """قالب‌بندی متن HTML داشبورد «پروفایل من» بدون افشای فیچرهای قفل‌شده و ایمن تا ۱۰۲۴ کاراکتر."""
     first_name = getattr(tg_user, "first_name", None) or user.get("first_name") or "کاربر"
+    raw_name = str(first_name).strip() or "کاربر"
+    if len(raw_name) > 36:
+        raw_name = raw_name[:35] + "…"
     username = getattr(tg_user, "username", None) or user.get("username")
-    safe_name = html.escape(str(first_name))
+    safe_name = html.escape(raw_name)
     user_line = f"<b>{safe_name}</b>"
     if username:
-        user_line += f" (@{html.escape(str(username).lstrip('@'))})"
+        raw_un = str(username).lstrip("@").strip()
+        if len(raw_un) > 28:
+            raw_un = raw_un[:27] + "…"
+        if raw_un:
+            user_line += f" (@{html.escape(raw_un)})"
 
     tier = summary.get("tier") or {}
     tier_badge = html.escape(str(tier.get("badge") or "🔰"))
@@ -203,11 +243,23 @@ def format_user_profile_card(
 
     total_played = int(summary.get("total_games_played") or 0)
     total_won = int(summary.get("total_games_won") or 0)
+    daily_earned = int(summary.get("daily_game_earned") or 0)
+    daily_cap = int(summary.get("daily_game_cap") or 0)
+    bonus_cap = int(
+        summary.get("daily_game_bonus_cap")
+        if summary.get("daily_game_bonus_cap") is not None
+        else (summary.get("bonus_cap") or 0)
+    )
     games = list(summary.get("games") or [])[:6]
     lines.extend([
         "",
         f"🎮 آمار بازی‌ها: <b>{total_played:,}</b> بازی  |  🏆 برد: <b>{total_won:,}</b>",
     ])
+    if daily_cap > 0:
+        cap_line = f"🪙 سقف بازی امروز: <b>{daily_earned:,} از {daily_cap:,} سکه</b>"
+        if bonus_cap > 0:
+            cap_line += f" (+{bonus_cap:,} بوست امروز)"
+        lines.append(cap_line)
     if games:
         for g in games:
             lbl = _game_label(g.get("game_key", ""))
@@ -216,6 +268,9 @@ def format_user_profile_card(
             lines.append(f"   • {lbl}: {plays:,} بازی ({wins:,} برد)")
     else:
         lines.append("   • هنوز بازی ثبت نشده است.")
+
+    while len("\n".join(lines)) > 1024 and len(lines) > 1 and lines[-1].startswith("   • "):
+        lines.pop()
 
     return "\n".join(lines)
 
@@ -226,6 +281,7 @@ def profile_kb(
     next_tier_title_fa: str = "",
     next_tier_cost: int = 0,
     purchasable_count: int = 0,
+    claimable_missions_count: int = 0,
 ) -> InlineKeyboardMarkup:
     rows: list[list] = []
     if can_request_upgrade and next_tier_title_fa:
@@ -236,6 +292,18 @@ def profile_kb(
                 style="success",
             )
         ])
+    mis_lbl = (
+        f"🎯 ماموریت‌ها ({int(claimable_missions_count):,})"
+        if claimable_missions_count > 0
+        else "🎯 ماموریت‌ها"
+    )
+    rows.append([
+        styled_button(
+            mis_lbl,
+            callback_data="up:missions",
+            style="success" if claimable_missions_count > 0 else "primary",
+        )
+    ])
     shop_lbl = (
         f"🛒 فروشگاه سکه ({int(purchasable_count):,})"
         if purchasable_count > 0
@@ -277,6 +345,16 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
         else None
     )
 
+    claimable_missions_count = 0
+    tg_id_val = getattr(tg_user, "id", None) or user.get("telegram_id")
+    if tg_id_val is not None:
+        try:
+            ms_snap = await missions.get_user_missions_snapshot(int(tg_id_val))
+            if ms_snap.get("ok"):
+                claimable_missions_count = int(ms_snap.get("claimable_count") or 0)
+        except Exception as exc:
+            logger.debug(f"missions snapshot badge skipped: {exc}")
+
     text = format_user_profile_card(
         tg_user,
         user,
@@ -292,8 +370,95 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
         next_tier_title_fa=str(next_tier.get("title_fa") or ""),
         next_tier_cost=int(summary.get("next_tier_upgrade_cost") or 0),
         purchasable_count=int(summary.get("purchasable_features_count") or 0),
+        claimable_missions_count=claimable_missions_count,
     )
     return text, kb
+
+
+async def render_missions_view(telegram_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """رندر کارت و دکمه‌های بخش ماموریت‌های روزانه و دستاوردهای یک‌باره (`up:missions`)."""
+    snap = await missions.get_user_missions_snapshot(int(telegram_id))
+    if not snap.get("ok"):
+        err = snap.get("error")
+        err_txt = (
+            "⛔ حساب کاربری شما در حال حاضر مسدود است."
+            if err == "user_banned"
+            else "⚠️ ابتدا ربات را با /start راه‌اندازی کنید."
+        )
+        kb_err = InlineKeyboardMarkup([
+            [styled_button("🔙 بازگشت", callback_data="up:home")],
+        ])
+        return err_txt, kb_err
+
+    tier_order = int(snap.get("tier_order") or 1)
+    safe_tier = html.escape(str(snap.get("tier_title_fa") or f"سطح {tier_order}"))
+    points_earned = int(snap.get("points_earned") or 0)
+    effective_cap = int(snap.get("effective_daily_cap") or 0)
+    bonus_cap = int(snap.get("bonus_cap") or 0)
+    boost_seg = f" (+{bonus_cap:,} بوست امروز)" if bonus_cap > 0 else ""
+
+    lines = [
+        "🎯 <b>ماموریت‌های امروز و دستاوردها</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🏅 سطح فعلی: <b>{safe_tier}</b>",
+        f"🪙 سقف بازی امروز: <b>{points_earned:,} از {effective_cap:,} سکه</b>{boost_seg}",
+        "⏰ ریست روزانه: <b>۰۰:۰۰ تهران</b>",
+        "",
+        "📅 <b>ماموریت‌های روزانه:</b>",
+    ]
+
+    rows: list[list] = []
+    for item in snap.get("daily") or []:
+        icon = "✅" if item.get("claimed") else ("🎁" if item.get("claimable") else "⏳")
+        safe_t = html.escape(str(item.get("title_fa") or ""))
+        prog = int(item.get("progress") or 0)
+        targ = int(item.get("target") or 1)
+        coins_r = int(item.get("coins_reward") or 0)
+        boost_r = int(item.get("cap_boost") or 0)
+        lines.append(
+            f"{icon} {safe_t} ({prog:,} از {targ:,}) ← +{coins_r:,} سکه و +{boost_r:,} سقف"
+        )
+        if item.get("can_checkin"):
+            rows.append([
+                styled_button(
+                    f"☀️ ثبت حضور روزانه (+{coins_r:,} سکه و +{boost_r:,} سقف)",
+                    callback_data="up:mis_checkin",
+                    style="success",
+                )
+            ])
+        elif item.get("claimable"):
+            mkey = str(item.get("key") or "")
+            rows.append([
+                styled_button(
+                    f"🎁 دریافت: {item.get('title_fa')}",
+                    callback_data=f"up:mis_claim:{mkey}",
+                    style="success",
+                )
+            ])
+
+    lines.extend(["", "🏆 <b>دستاوردهای یک‌باره:</b>"])
+    for item in snap.get("milestones") or []:
+        icon = "✅" if item.get("claimed") else ("🎁" if item.get("claimable") else "⏳")
+        safe_t = html.escape(str(item.get("title_fa") or ""))
+        prog = int(item.get("progress") or 0)
+        targ = int(item.get("target") or 1)
+        coins_r = int(item.get("coins_reward") or 0)
+        lines.append(f"{icon} {safe_t} ({prog:,} از {targ:,}) ← +{coins_r:,} سکه")
+        if item.get("claimable"):
+            mkey = str(item.get("key") or "")
+            rows.append([
+                styled_button(
+                    f"🎁 دریافت: {item.get('title_fa')}",
+                    callback_data=f"up:mis_claim:{mkey}",
+                    style="success",
+                )
+            ])
+
+    rows.append([
+        styled_button("🔄 بروزرسانی", callback_data="up:missions"),
+        styled_button("🔙 بازگشت", callback_data="up:home"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -407,13 +572,14 @@ async def cb_user_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⛔ حساب شما مسدود است.", show_alert=True)
         return
 
-    text, markup = await render_user_profile_for_user(tg_user, user)
-    await _safe_edit(query, text, markup)
-    await query.answer()
+    async with get_session_lock(f"up_ui:{tg_user.id}"):
+        text, markup = await render_user_profile_for_user(tg_user, user)
+        await query.answer()
+        await _safe_edit(query, text, markup, context=context)
 
 
 async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """مسیریاب دکمه‌های ارتقا، فروشگاه امتیاز و معرفی دوستان (up:*)."""
+    """مسیریاب دکمه‌های ارتقا، ماموریت‌ها، فروشگاه امتیاز و معرفی دوستان (up:*)."""
     query = update.callback_query
     if not query:
         return
@@ -434,6 +600,71 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
     data = query.data or ""
     parts = data.split(":")
     action = parts[1] if len(parts) > 1 else ""
+
+    if action == "home":
+        async with get_session_lock(f"up_ui:{tg_user.id}"):
+            text, markup = await render_user_profile_for_user(tg_user, user)
+            await query.answer()
+            await _safe_edit(query, text, markup, context=context)
+        return
+
+    # ── ماموریت‌ها و دستاوردها ──
+    if action == "missions":
+        async with get_session_lock(f"up_ui:{tg_user.id}"):
+            await query.answer()
+            text, kb = await render_missions_view(tg_user.id)
+            await _safe_edit(query, text, kb, context=context)
+        return
+
+    if action == "mis_checkin":
+        async with get_session_lock(f"up_ui:{tg_user.id}"):
+            res = await missions.checkin_daily_mission(tg_user.id)
+            if res.get("ok"):
+                toast = (
+                    f"☀️ حضور روزانه ثبت شد! +{int(res['coins_awarded']):,} سکه و "
+                    f"+{int(res['bonus_cap_awarded']):,} سقف امروز"
+                )
+                await query.answer(toast[:200], show_alert=False)
+            elif res.get("error") == "already_claimed":
+                await query.answer("حضور روزانه امروزت قبلاً ثبت شده است.", show_alert=False)
+            else:
+                await query.answer("⛔ امکان ثبت حضور روزانه وجود ندارد.", show_alert=True)
+                return
+            text, kb = await render_missions_view(tg_user.id)
+            await _safe_edit(query, text, kb, context=context)
+        return
+
+    if action == "mis_claim" and len(parts) >= 3:
+        mkey = parts[2].strip()
+        async with get_session_lock(f"up_ui:{tg_user.id}"):
+            if mkey == "daily_checkin":
+                res = await missions.checkin_daily_mission(tg_user.id)
+            elif mkey not in MISSION_SPECS_BY_KEY:
+                await query.answer("❌ ماموریت نامعتبر است.", show_alert=True)
+                text, kb = await render_missions_view(tg_user.id)
+                await _safe_edit(query, text, kb, context=context)
+                return
+            else:
+                res = await missions.claim_mission_reward(tg_user.id, mkey)
+
+            if res.get("ok"):
+                coins_a = int(res.get("coins_awarded") or 0)
+                boost_a = int(res.get("bonus_cap_awarded") or 0)
+                if boost_a > 0:
+                    toast = f"🎁 جایزه دریافت شد! +{coins_a:,} سکه و +{boost_a:,} سقف امروز"
+                else:
+                    toast = f"🎁 جایزه دریافت شد! +{coins_a:,} سکه به حسابت اضافه شد"
+                await query.answer(toast[:200], show_alert=False)
+            elif res.get("error") == "already_claimed":
+                await query.answer("جایزه این ماموریت قبلاً دریافت شده است.", show_alert=False)
+            elif res.get("error") == "not_completed":
+                await query.answer("⏳ این ماموریت هنوز تکمیل نشده است.", show_alert=True)
+            else:
+                await query.answer("⛔ امکان دریافت جایزه وجود ندارد.", show_alert=True)
+                return
+            text, kb = await render_missions_view(tg_user.id)
+            await _safe_edit(query, text, kb, context=context)
+        return
 
     # ── درخواست ارتقا: پیش‌نمایش تایید ──
     if action == "upg":

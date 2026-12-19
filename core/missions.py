@@ -383,6 +383,10 @@ async def get_user_missions_snapshot(
         uid = int(user.id)
         tier_order = await _resolve_tier_order_in_tx(s, user.tier_slug)
         eco = get_tier_economy(tier_order)
+        tier_title_raw = await s.scalar(
+            select(LoyaltyTier.title_fa).where(LoyaltyTier.slug == str(user.tier_slug or "").strip()).limit(1)
+        )
+        tier_title_fa = str(tier_title_raw or "").strip() or eco.title_fa or f"سطح {tier_order}"
 
         daily_stat = await s.scalar(
             select(UserDailyGameStat).where(
@@ -467,6 +471,7 @@ async def get_user_missions_snapshot(
     return {
         "ok": True,
         "tier_order": tier_order,
+        "tier_title_fa": tier_title_fa,
         "day_key": day_key,
         "base_game_daily_cap": base_cap,
         "bonus_cap": bonus_cap,

@@ -1452,7 +1452,9 @@ async def get_user_profile_summary(user_id: int) -> dict:
         "games": games,
         "daily_game_earned": daily_game_earned,
         "daily_game_cap": daily_game_cap,
+        "base_game_daily_cap": int(tier_eco.base_game_daily_cap),
         "daily_game_bonus_cap": daily_game_bonus_cap,
+        "bonus_cap": daily_game_bonus_cap,
     }
 
 
