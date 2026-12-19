@@ -133,6 +133,7 @@ _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("referral_profile_rewarded", "BOOLEAN DEFAULT 0"),
     ("referral_profile_month", "VARCHAR(7)"),
     ("referral_profile_month_count", "INTEGER DEFAULT 0"),
+    ("renewal_notified_expiry_utc", "TEXT"),
 )
 
 _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -948,6 +949,34 @@ async def has_any_session(user_id: int) -> bool:
             .limit(1)
         )
         return sid is not None
+
+
+async def claim_renewal_notice(user_id: int, expires_at_utc: datetime) -> bool:
+    """ثبت اتمیک هشدار تمدید برای تاریخ انقضای فعلی (حداکثر یک بار در هر چرخه)."""
+    uid = int(user_id)
+    exp = _cp_as_utc(expires_at_utc)
+    async with _session() as s:
+        prev = await s.scalar(
+            select(User.renewal_notified_expiry_utc).where(User.id == uid)
+        )
+        if prev is not None:
+            prev_u = _cp_as_utc(prev)
+            if abs((exp - prev_u).total_seconds()) <= 1.0:
+                return False
+            cond = User.renewal_notified_expiry_utc == prev
+        else:
+            # Verify user row exists before claiming
+            exists = await s.scalar(select(User.id).where(User.id == uid).limit(1))
+            if exists is None:
+                return False
+            cond = User.renewal_notified_expiry_utc.is_(None)
+
+        res = await s.execute(
+            update(User)
+            .where(User.id == uid, cond)
+            .values(renewal_notified_expiry_utc=exp)
+        )
+        return (res.rowcount or 0) == 1
 
 
 async def count_users() -> dict:

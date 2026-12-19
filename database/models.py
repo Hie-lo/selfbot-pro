@@ -148,6 +148,7 @@ class User(Base):
     bio: Mapped[str | None] = mapped_column(String(140), nullable=True)
     photo_file_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     profile_bonus_claimed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    renewal_notified_expiry_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)

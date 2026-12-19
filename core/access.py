@@ -288,21 +288,51 @@ async def sync_user(user_db_id: int, notify: bool = True) -> str:
 # ═══════════════════════════════════
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if getattr(dt, "tzinfo", None) is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _same_expiry_cycle(a: datetime | str | None, b: datetime | None) -> bool:
+    if a is None or b is None:
+        return False
+    if isinstance(a, str):
+        try:
+            a = datetime.fromisoformat(a)
+        except ValueError:
+            return False
+    return abs((_as_utc(a) - _as_utc(b)).total_seconds()) <= 1.0
+
+
 async def _warn_expiry(user: dict) -> None:
     if EXPIRY_WARN_DAYS <= 0:
         return
     expires = user.get("plan_expires_at")
     if not expires:
         return
-    if getattr(expires, "tzinfo", None) is None:
-        expires = expires.replace(tzinfo=timezone.utc)
+    if isinstance(expires, str):
+        try:
+            expires = datetime.fromisoformat(expires)
+        except ValueError:
+            return
+    expires = _as_utc(expires)
     left = expires - datetime.now(timezone.utc)
     if left.total_seconds() <= 0 or left.days >= EXPIRY_WARN_DAYS:
         return
-    key = expires.isoformat()
-    if _warned.get(user["id"]) == key:
+
+    uid = int(user["id"])
+    if _same_expiry_cycle(user.get("renewal_notified_expiry_utc"), expires):
         return
-    _warned[user["id"]] = key
+    key = expires.isoformat()
+    if _warned.get(uid) == key:
+        return
+
+    claimed = await db.claim_renewal_notice(uid, expires)
+    _warned[uid] = key
+    if not claimed:
+        return
+
     hours = int(left.total_seconds() // 3600)
     when = f"{left.days} روز" if left.days >= 1 else f"{max(1, hours)} ساعت"
     await runtime.notify_user(
