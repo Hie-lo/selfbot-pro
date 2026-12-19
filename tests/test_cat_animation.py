@@ -88,11 +88,11 @@ def test_cat_frames_and_html_escape():
         assert "<" not in inner and ">" not in inner, f"Unescaped angle bracket in frame {idx}: {rendered!r}"
         assert html.unescape(inner) == frame
 
-    # تایید صریح Frame 5 (آغوش) و Frame 10 (فریم پایانی)
-    f5 = H.render_cat_frame(H.CAT_FRAMES[4])
-    assert "/>🩷<\\" in H.CAT_FRAMES[4]
-    assert "&lt;" in f5 and "&gt;" in f5
-    assert H.CAT_FRAMES[9] == "/\\_/\\   ✨\n(^•^) 🤍💙\n >♥️>  🩷"
+    # تایید صریح Frame 6 (آغوش) و Frame 10 (فریم پایانی)
+    f6 = H.render_cat_frame(H.CAT_FRAMES[5])
+    assert "/>🩷<\\" in H.CAT_FRAMES[5]
+    assert "&lt;" in f6 and "&gt;" in f6
+    assert H.CAT_FRAMES[9] == "/\\_/\\   ✨\n( ^•^ ) 🤍💙\n >♥️>  🩷"
 
 
 def test_cat_command_execution_and_pacing():
