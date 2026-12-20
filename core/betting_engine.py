@@ -223,6 +223,8 @@ def build_stake_picker_card(
         f"🪙 موجودی: <b>{coins:,} سکه</b>  |  📈 سود امروز: <b>{net_prof:+,}/{policy.daily_net_profit_cap:,}</b>",
         "مبلغ شرط خود را انتخاب کنید:",
     ]
+    if game_type in ("penalty", "roulette"):
+        lines.append(f"💸 کارمزد میز: <b>{PVP_RAKE_PERCENT}٪</b> ({100 - PVP_RAKE_PERCENT}٪ کل میز برای برنده)")
     if policy.level == 1:
         eco1 = get_tier_economy(1)
         eco2 = get_tier_economy(2)

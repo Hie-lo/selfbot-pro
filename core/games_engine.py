@@ -1652,6 +1652,526 @@ def unregister_bridge_game(session_id: int) -> GlassBridgeGame | None:
 
 
 # ═══════════════════════════════════════════════════
+# موتورهای خالص PvP: پنالتی (Penalty 1v1) و رولت روسی (۲ تا ۶ نفر)
+# ═══════════════════════════════════════════════════
+
+PENALTY_ZONES: tuple[str, ...] = ("l", "c", "r")
+PENALTY_MAX_TOTAL_KICKS: int = 16
+PENALTY_TURN_TIMEOUT_SECONDS: float = 60.0
+PENALTY_LOCK_GRACE_SECONDS: float = 15.0
+MAX_PENALTY_GAMES: int = 500
+PENALTY_STALE_SECONDS: float = 900.0
+
+ROULETTE_MIN_PLAYERS: int = 2
+ROULETTE_MAX_PLAYERS: int = 6
+ROULETTE_CHAMBERS: int = 6
+ROULETTE_TURN_TIMEOUT_SECONDS: float = 45.0
+MAX_ROULETTE_GAMES: int = 500
+ROULETTE_STALE_SECONDS: float = 900.0
+
+
+@dataclass
+class PenaltyGame:
+    session_id: int
+    host_user_id: int
+    stake: int
+    players: list[tuple[int, str]]
+    max_players: int = 2
+    status: str = "open"  # open | active | finished
+    kick_idx: int = 0
+    score: list[int] = field(default_factory=lambda: [0, 0])
+    kicks: list[tuple[int, int, int, str, str, bool]] = field(default_factory=list)
+    picks: dict[int, str] = field(default_factory=dict)
+    kick_started_at: float = 0.0
+    first_lock_at: float | None = None
+    winner_id: int | None = None
+    result: str = ""  # win | timeout_win | draw_refund | cancelled
+    finished: bool = False
+    settled: bool = False
+    created_at: float = 0.0
+    last_activity_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        now = time.monotonic()
+        if self.created_at <= 0.0:
+            self.created_at = now
+        if self.last_activity_at <= 0.0:
+            self.last_activity_at = self.created_at
+
+    @classmethod
+    def create_lobby(
+        cls,
+        *,
+        session_id: int,
+        host_user_id: int,
+        host_name: str,
+        stake: int,
+        max_players: int = 2,
+        now_mono: float | None = None,
+    ) -> "PenaltyGame":
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        return cls(
+            session_id=int(session_id),
+            host_user_id=int(host_user_id),
+            stake=int(stake),
+            players=[(int(host_user_id), str(host_name or "بازیکن"))],
+            max_players=max(2, min(2, int(max_players))),
+            created_at=now,
+            last_activity_at=now,
+        )
+
+    @property
+    def player_ids(self) -> tuple[int, ...]:
+        return tuple(pid for pid, _ in self.players)
+
+    def player_name(self, tg_id: int) -> str:
+        uid = int(tg_id)
+        for pid, name in self.players:
+            if pid == uid:
+                return name
+        return "بازیکن"
+
+    @property
+    def current_shooter_index(self) -> int:
+        return self.kick_idx % 2
+
+    @property
+    def current_keeper_index(self) -> int:
+        return 1 - (self.kick_idx % 2)
+
+    @property
+    def current_shooter_id(self) -> int:
+        return self.players[self.current_shooter_index][0]
+
+    @property
+    def current_keeper_id(self) -> int:
+        return self.players[self.current_keeper_index][0]
+
+    @property
+    def round_number(self) -> int:
+        return (self.kick_idx // 2) + 1
+
+    def join(self, tg_id: int, name: str, now_mono: float | None = None) -> bool:
+        uid = int(tg_id)
+        if self.status != "open" or len(self.players) >= self.max_players:
+            return False
+        if any(pid == uid for pid, _ in self.players):
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self.players.append((uid, str(name or "بازیکن")))
+        self.last_activity_at = now
+        return True
+
+    def start(self, now_mono: float | None = None) -> None:
+        if len(self.players) != 2:
+            raise ValueError("PenaltyGame requires exactly 2 players to start")
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self.status = "active"
+        self.kick_idx = 0
+        self.kick_started_at = now
+        self.first_lock_at = None
+        self.picks.clear()
+        self.last_activity_at = now
+
+    def submit_pick(
+        self,
+        caller_id: int,
+        zone: str,
+        now_mono: float | None = None,
+    ) -> tuple[bool, str]:
+        """خروجی: `(accepted, kind ['waiting'|'resolved'|'finished'|'draw_refund'|'already_locked'|'invalid'])`."""
+        uid = int(caller_id)
+        if self.status != "active" or self.finished or len(self.players) != 2:
+            return False, "invalid"
+        if zone not in PENALTY_ZONES:
+            return False, "invalid"
+        if uid not in (self.current_shooter_id, self.current_keeper_id):
+            return False, "invalid"
+        if uid in self.picks:
+            return False, "already_locked"
+
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self.picks[uid] = zone
+        self.last_activity_at = now
+
+        if len(self.picks) == 1:
+            self.first_lock_at = now
+            return True, "waiting"
+
+        s_idx = self.current_shooter_index
+        s_id = self.players[s_idx][0]
+        k_id = self.players[self.current_keeper_index][0]
+        s_pick = self.picks[s_id]
+        k_pick = self.picks[k_id]
+        goal = (s_pick != k_pick)
+        if goal:
+            self.score[s_idx] += 1
+        self.kicks.append((self.kick_idx, s_id, k_id, s_pick, k_pick, goal))
+
+        completed = self.kick_idx + 1
+        self.kick_idx += 1
+        self.picks.clear()
+        self.first_lock_at = None
+        self.kick_started_at = now
+
+        if completed <= 6:
+            p0_taken = (completed + 1) // 2
+            p1_taken = completed // 2
+            rem_p0 = 3 - p0_taken
+            rem_p1 = 3 - p1_taken
+            if self.score[0] > self.score[1] + rem_p1:
+                self.winner_id = self.players[0][0]
+                self.result = "win"
+                self.finished = True
+                self.status = "finished"
+                return True, "finished"
+            if self.score[1] > self.score[0] + rem_p0:
+                self.winner_id = self.players[1][0]
+                self.result = "win"
+                self.finished = True
+                self.status = "finished"
+                return True, "finished"
+        elif completed % 2 == 0:
+            if self.score[0] > self.score[1]:
+                self.winner_id = self.players[0][0]
+                self.result = "win"
+                self.finished = True
+                self.status = "finished"
+                return True, "finished"
+            if self.score[1] > self.score[0]:
+                self.winner_id = self.players[1][0]
+                self.result = "win"
+                self.finished = True
+                self.status = "finished"
+                return True, "finished"
+            if completed >= PENALTY_MAX_TOTAL_KICKS:
+                self.winner_id = None
+                self.result = "draw_refund"
+                self.finished = True
+                self.status = "finished"
+                return True, "draw_refund"
+
+        return True, "resolved"
+
+    def timeout_remaining(
+        self,
+        caller_id: int,
+        now_mono: float | None = None,
+    ) -> tuple[bool, int]:
+        uid = int(caller_id)
+        if (
+            self.status != "active"
+            or self.finished
+            or len(self.picks) != 1
+            or uid not in self.picks
+        ):
+            return False, int(PENALTY_TURN_TIMEOUT_SECONDS)
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        first_lock = self.first_lock_at if self.first_lock_at is not None else self.kick_started_at
+        deadline = max(
+            self.kick_started_at + PENALTY_TURN_TIMEOUT_SECONDS,
+            first_lock + PENALTY_LOCK_GRACE_SECONDS,
+        )
+        if now >= deadline:
+            return True, 0
+        return False, max(1, int(math.ceil(deadline - now)))
+
+    def forfeit_by_timeout(
+        self,
+        caller_id: int,
+        now_mono: float | None = None,
+    ) -> tuple[bool, int]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        ok, rem = self.timeout_remaining(caller_id, now)
+        if not ok:
+            return False, rem
+        self.winner_id = int(caller_id)
+        self.result = "timeout_win"
+        self.finished = True
+        self.status = "finished"
+        self.last_activity_at = now
+        return True, 0
+
+
+@dataclass
+class RussianRouletteGame:
+    session_id: int
+    host_user_id: int
+    stake: int
+    players: list[tuple[int, str]]
+    min_players: int = ROULETTE_MIN_PLAYERS
+    max_players: int = ROULETTE_MAX_PLAYERS
+    status: str = "open"  # open | active | finished
+    alive_ids: list[int] = field(default_factory=list)
+    eliminated_ids: list[int] = field(default_factory=list)
+    chambers_left: int = ROULETTE_CHAMBERS
+    bullet_index: int = 0
+    turn_idx: int = 0
+    turn_seq: int = 0
+    turn_started_at: float = 0.0
+    winner_id: int | None = None
+    result: str = ""  # win | cancelled
+    last_event: str = ""  # click | hit | hit_win | afk | afk_win
+    last_actor_id: int | None = None
+    finished: bool = False
+    settled: bool = False
+    created_at: float = 0.0
+    last_activity_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        now = time.monotonic()
+        if self.created_at <= 0.0:
+            self.created_at = now
+        if self.last_activity_at <= 0.0:
+            self.last_activity_at = self.created_at
+
+    @classmethod
+    def create_lobby(
+        cls,
+        *,
+        session_id: int,
+        host_user_id: int,
+        host_name: str,
+        stake: int,
+        max_players: int = ROULETTE_MAX_PLAYERS,
+        now_mono: float | None = None,
+    ) -> "RussianRouletteGame":
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        cap = max(ROULETTE_MIN_PLAYERS, min(ROULETTE_MAX_PLAYERS, int(max_players)))
+        return cls(
+            session_id=int(session_id),
+            host_user_id=int(host_user_id),
+            stake=int(stake),
+            players=[(int(host_user_id), str(host_name or "بازیکن"))],
+            max_players=cap,
+            created_at=now,
+            last_activity_at=now,
+        )
+
+    @property
+    def player_ids(self) -> tuple[int, ...]:
+        return tuple(pid for pid, _ in self.players)
+
+    def player_name(self, tg_id: int) -> str:
+        uid = int(tg_id)
+        for pid, name in self.players:
+            if pid == uid:
+                return name
+        return "بازیکن"
+
+    @property
+    def current_turn_user_id(self) -> int | None:
+        if self.status != "active" or self.finished or not self.alive_ids:
+            return None
+        return self.alive_ids[self.turn_idx % len(self.alive_ids)]
+
+    def join(self, tg_id: int, name: str, now_mono: float | None = None) -> bool:
+        uid = int(tg_id)
+        if self.status != "open" or len(self.players) >= self.max_players:
+            return False
+        if any(pid == uid for pid, _ in self.players):
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self.players.append((uid, str(name or "بازیکن")))
+        self.last_activity_at = now
+        return True
+
+    def leave(self, tg_id: int, now_mono: float | None = None) -> bool:
+        uid = int(tg_id)
+        if self.status != "open" or uid == self.host_user_id:
+            return False
+        before = len(self.players)
+        self.players = [(pid, name) for pid, name in self.players if pid != uid]
+        if len(self.players) == before:
+            return False
+        self.last_activity_at = time.monotonic() if now_mono is None else float(now_mono)
+        return True
+
+    def start(self, now_mono: float | None = None) -> None:
+        if len(self.players) < self.min_players:
+            raise ValueError("RussianRouletteGame requires at least 2 players to start")
+        order = [pid for pid, _ in self.players]
+        _RNG.shuffle(order)
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self.status = "active"
+        self.alive_ids = order
+        self.eliminated_ids = []
+        self.chambers_left = ROULETTE_CHAMBERS
+        self.bullet_index = _RNG.randrange(ROULETTE_CHAMBERS)
+        self.turn_idx = 0
+        self.turn_seq = 0
+        self.turn_started_at = now
+        self.last_activity_at = now
+
+    def _eliminate_at_turn_idx(self, *, event_tag: str, win_tag: str, now: float) -> str:
+        victim_id = self.alive_ids.pop(self.turn_idx)
+        self.eliminated_ids.append(victim_id)
+        self.last_actor_id = victim_id
+        self.turn_seq += 1
+        self.turn_started_at = now
+        self.last_activity_at = now
+        if len(self.alive_ids) == 1:
+            self.winner_id = self.alive_ids[0]
+            self.result = "win"
+            self.last_event = win_tag
+            self.finished = True
+            self.status = "finished"
+            return win_tag
+        self.chambers_left = ROULETTE_CHAMBERS
+        self.bullet_index = _RNG.randrange(ROULETTE_CHAMBERS)
+        self.turn_idx = self.turn_idx % len(self.alive_ids)
+        self.last_event = event_tag
+        return event_tag
+
+    def pull_trigger(
+        self,
+        caller_id: int,
+        now_mono: float | None = None,
+    ) -> tuple[bool, str]:
+        """خروجی: `(accepted, kind ['click'|'hit'|'hit_win'|'not_your_turn'|'invalid'])`."""
+        uid = int(caller_id)
+        if self.status != "active" or self.finished or not self.alive_ids:
+            return False, "invalid"
+        if uid != self.current_turn_user_id:
+            return False, "not_your_turn"
+
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self.bullet_index == 0:
+            res = self._eliminate_at_turn_idx(event_tag="hit", win_tag="hit_win", now=now)
+            return True, res
+
+        self.last_actor_id = uid
+        self.chambers_left = max(1, self.chambers_left - 1)
+        self.bullet_index -= 1
+        self.turn_idx = (self.turn_idx + 1) % len(self.alive_ids)
+        self.turn_seq += 1
+        self.turn_started_at = now
+        self.last_activity_at = now
+        self.last_event = "click"
+        return True, "click"
+
+    def timeout_remaining(
+        self,
+        caller_id: int,
+        now_mono: float | None = None,
+    ) -> tuple[bool, int]:
+        uid = int(caller_id)
+        if (
+            self.status != "active"
+            or self.finished
+            or uid not in self.alive_ids
+            or uid == self.current_turn_user_id
+        ):
+            return False, int(ROULETTE_TURN_TIMEOUT_SECONDS)
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        elapsed = now - self.turn_started_at
+        if elapsed >= ROULETTE_TURN_TIMEOUT_SECONDS:
+            return True, 0
+        return False, max(1, int(math.ceil(ROULETTE_TURN_TIMEOUT_SECONDS - elapsed)))
+
+    def eliminate_afk_player(
+        self,
+        caller_id: int,
+        now_mono: float | None = None,
+    ) -> tuple[bool, str | int]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        ok, rem = self.timeout_remaining(caller_id, now)
+        if not ok:
+            return False, rem
+        res = self._eliminate_at_turn_idx(event_tag="afk", win_tag="afk_win", now=now)
+        return True, res
+
+
+_penalty_games: dict[int, PenaltyGame] = {}
+_roulette_games: dict[int, RussianRouletteGame] = {}
+
+
+def _evict_pvp_dict(
+    store: dict[int, PenaltyGame] | dict[int, RussianRouletteGame],
+    *,
+    max_items: int,
+    stale_seconds: float,
+    now_mono: float | None = None,
+) -> int:
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    stale_sids = [
+        sid
+        for sid, gm in store.items()
+        if gm.settled or (now - gm.last_activity_at) >= stale_seconds
+    ]
+    for sid in stale_sids:
+        store.pop(sid, None)
+    removed = len(stale_sids)
+    while len(store) >= max_items:
+        oldest_sid = min(store, key=lambda k: store[k].last_activity_at)
+        store.pop(oldest_sid, None)
+        removed += 1
+    return removed
+
+
+def register_penalty_game(game: PenaltyGame, now_mono: float | None = None) -> PenaltyGame:
+    _evict_pvp_dict(
+        _penalty_games,
+        max_items=MAX_PENALTY_GAMES,
+        stale_seconds=PENALTY_STALE_SECONDS,
+        now_mono=now_mono,
+    )
+    _penalty_games[int(game.session_id)] = game
+    return game
+
+
+def get_penalty_game(session_id: int, now_mono: float | None = None) -> PenaltyGame | None:
+    _evict_pvp_dict(
+        _penalty_games,
+        max_items=MAX_PENALTY_GAMES,
+        stale_seconds=PENALTY_STALE_SECONDS,
+        now_mono=now_mono,
+    )
+    return _penalty_games.get(int(session_id))
+
+
+def unregister_penalty_game(session_id: int) -> PenaltyGame | None:
+    return _penalty_games.pop(int(session_id), None)
+
+
+def register_roulette_game(game: RussianRouletteGame, now_mono: float | None = None) -> RussianRouletteGame:
+    _evict_pvp_dict(
+        _roulette_games,
+        max_items=MAX_ROULETTE_GAMES,
+        stale_seconds=ROULETTE_STALE_SECONDS,
+        now_mono=now_mono,
+    )
+    _roulette_games[int(game.session_id)] = game
+    return game
+
+
+def get_roulette_game(session_id: int, now_mono: float | None = None) -> RussianRouletteGame | None:
+    _evict_pvp_dict(
+        _roulette_games,
+        max_items=MAX_ROULETTE_GAMES,
+        stale_seconds=ROULETTE_STALE_SECONDS,
+        now_mono=now_mono,
+    )
+    return _roulette_games.get(int(session_id))
+
+
+def unregister_roulette_game(session_id: int) -> RussianRouletteGame | None:
+    return _roulette_games.pop(int(session_id), None)
+
+
+def evict_pvp_sessions(session_ids: list[int] | tuple[int, ...] | set[int]) -> int:
+    """حذف دسته‌ای جلسات منقضی یا پاک‌سازی‌شده PvP از حافظه ربات."""
+    removed = 0
+    for raw_sid in session_ids:
+        sid = int(raw_sid)
+        if _penalty_games.pop(sid, None) is not None:
+            removed += 1
+        if _roulette_games.pop(sid, None) is not None:
+            removed += 1
+    return removed
+
+
+# ═══════════════════════════════════════════════════
 # رجیستری محدود و امن بازی‌ها با TTL و قفل ساخت
 # ═══════════════════════════════════════════════════
 
@@ -1756,3 +2276,8 @@ def clear_all_games() -> None:
     _games_by_id.clear()
     _game_id_by_msg_key.clear()
     _cancelled_msg_keys.clear()
+    _blackjack_games.clear()
+    _hilo_games.clear()
+    _bridge_games.clear()
+    _penalty_games.clear()
+    _roulette_games.clear()

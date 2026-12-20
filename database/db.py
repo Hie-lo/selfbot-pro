@@ -4767,6 +4767,39 @@ async def start_pve_betting_session(
         return {"ok": False, "error": "duplicate_session"}
 
 
+async def _refund_expired_user_pvp_lobbies_in_tx(
+    s: AsyncSession,
+    uid: int,
+    *,
+    now_utc: datetime,
+    stale_lobby_seconds: int = 300,
+) -> int:
+    """بازپرداخت لابی‌های منقضی‌شده‌ای که کاربر در آن‌ها سکه قفل‌شده دارد تا سهمیه هم‌زمان کاذب پر نماند."""
+    cutoff = now_utc - timedelta(seconds=int(stale_lobby_seconds))
+    expired_sessions = list(
+        (
+            await s.execute(
+                select(BettingSession)
+                .join(BettingEntry, BettingEntry.session_id == BettingSession.id)
+                .where(
+                    BettingEntry.user_id == int(uid),
+                    BettingEntry.status == "locked",
+                    BettingSession.mode == "pvp",
+                    BettingSession.status == "lobby",
+                    BettingSession.updated_at_utc <= cutoff,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for exp_sess in expired_sessions:
+        await _refund_session_entries_in_tx(s, exp_sess, status="refunded", now_utc=now_utc)
+    if expired_sessions:
+        await s.flush()
+    return len(expired_sessions)
+
+
 async def create_pvp_betting_lobby(
     session_key: str,
     game_type: str,
@@ -4851,6 +4884,10 @@ async def create_pvp_betting_lobby(
                     s, open_lobby, status="refunded", now_utc=now_utc
                 )
                 await s.flush()
+
+            await _refund_expired_user_pvp_lobbies_in_tx(
+                s, uid, now_utc=now_utc, stale_lobby_seconds=stale_lobby_seconds
+            )
 
             pvp_count = await s.scalar(
                 select(func.count(BettingEntry.id))
@@ -4989,6 +5026,10 @@ async def join_pvp_betting_lobby(
             )
             if locked_count >= int(sess.max_players):
                 return {"ok": False, "error": "lobby_full"}
+
+            await _refund_expired_user_pvp_lobbies_in_tx(
+                s, uid, now_utc=now_utc, stale_lobby_seconds=stale_lobby_seconds
+            )
 
             pvp_count = int(
                 (
@@ -5300,7 +5341,7 @@ async def settle_pvp_session(
         total_pot = int(sess.total_pot or 0)
         rake_pct = int(sess.rake_percent or 0)
         rake = (total_pot * rake_pct) // 100
-        if rake_pct > 0 and total_pot >= 10:
+        if rake_pct > 0 and total_pot > 0:
             rake = max(1, rake)
         net_payout = max(0, total_pot - rake)
 
@@ -5323,23 +5364,40 @@ async def settle_pvp_session(
         if res.rowcount != 1:
             return {"ok": False, "error": "already_settled_or_invalid"}
 
+        winner_bal: int | None = None
         if net_payout > 0:
-            await s.execute(
+            res_win_bal = await s.execute(
                 update(User)
                 .where(User.telegram_id == win_uid)
                 .values(loyalty_points=User.loyalty_points + net_payout)
+                .returning(User.loyalty_points)
+            )
+            winner_bal = res_win_bal.scalar_one_or_none()
+        if winner_bal is None:
+            winner_bal = await s.scalar(
+                select(User.loyalty_points).where(User.telegram_id == win_uid)
             )
 
+        participant_ids = [int(ent.user_id) for ent in entries]
+        uid_map_rows = (
+            await s.execute(
+                select(User.telegram_id, User.id).where(User.telegram_id.in_(participant_ids))
+            )
+        ).all()
+        tg_to_db_uid = {int(tg): int(db_id) for tg, db_id in uid_map_rows}
+        ts_now = now_utc.timestamp()
+
         for ent in entries:
+            ent_tg = int(ent.user_id)
             stake = int(ent.stake_amount or 0)
-            is_win = int(ent.user_id) == win_uid
+            is_win = ent_tg == win_uid
             pay_amt = net_payout if is_win else 0
             ent.status = "settled"
             ent.payout_amount = pay_amt
             ent.settled_at_utc = now_utc
             await _upsert_daily_bet_stat_in_tx(
                 s,
-                int(ent.user_id),
+                ent_tg,
                 str(day_key),
                 games_delta=1,
                 wagered_delta=stake,
@@ -5347,8 +5405,28 @@ async def settle_pvp_session(
                 net_profit_delta=pay_amt - stake,
                 rake_delta=rake if is_win else 0,
             )
+            db_uid = tg_to_db_uid.get(ent_tg)
+            if db_uid is not None:
+                win_inc = 1 if is_win else 0
+                await s.execute(
+                    sqlite_insert(UserGameStat)
+                    .values(
+                        user_id=db_uid,
+                        game_key=str(sess.game_type),
+                        plays_count=1,
+                        wins_count=win_inc,
+                        last_played_at=ts_now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["user_id", "game_key"],
+                        set_={
+                            "plays_count": UserGameStat.plays_count + 1,
+                            "wins_count": UserGameStat.wins_count + win_inc,
+                            "last_played_at": ts_now,
+                        },
+                    )
+                )
 
-        participant_ids = [int(ent.user_id) for ent in entries]
         await s.flush()
         pvp_result = {
             "ok": True,
@@ -5357,6 +5435,7 @@ async def settle_pvp_session(
             "total_pot": total_pot,
             "rake_burned": rake,
             "payout": net_payout,
+            "winner_balance": int(winner_bal or 0),
         }
 
     try:
@@ -5445,8 +5524,12 @@ async def refund_single_lobby_entry(session_id: int, user_id: int) -> dict:
         return {"ok": True, "session_id": sid, "refunded_coins": amt}
 
 
-async def refund_stale_pvp_lobbies(max_age_seconds: int = 300) -> int:
-    """بازپرداخت خودکار لابی‌های PvP منقضی‌شده و بازگرداندن تعداد جلسات بازپرداخت‌شده."""
+async def refund_stale_pvp_lobbies(
+    max_age_seconds: int = 300,
+    *,
+    return_ids: bool = False,
+) -> int | list[int]:
+    """بازپرداخت خودکار لابی‌های PvP منقضی‌شده و بازگرداندن تعداد یا شناسه‌های بازپرداخت‌شده."""
     now_utc = utcnow()
     cutoff = now_utc - timedelta(seconds=int(max_age_seconds))
     async with _begin_immediate_session() as s:
@@ -5463,16 +5546,20 @@ async def refund_stale_pvp_lobbies(max_age_seconds: int = 300) -> int:
             .scalars()
             .all()
         )
-        count = 0
+        refunded_ids: list[int] = []
         for sess in rows:
             await _refund_session_entries_in_tx(
                 s, sess, status="refunded", now_utc=now_utc
             )
-            count += 1
-        return count
+            refunded_ids.append(int(sess.id))
+        return refunded_ids if return_ids else len(refunded_ids)
 
 
-async def refund_stale_active_pvp_sessions(max_age_seconds: int = 900) -> int:
+async def refund_stale_active_pvp_sessions(
+    max_age_seconds: int = 900,
+    *,
+    return_ids: bool = False,
+) -> int | list[int]:
     """بازپرداخت خودکار بازی‌های PvP فعال و رهاشده بیش از حد مجاز."""
     now_utc = utcnow()
     cutoff = now_utc - timedelta(seconds=int(max_age_seconds))
@@ -5490,13 +5577,13 @@ async def refund_stale_active_pvp_sessions(max_age_seconds: int = 900) -> int:
             .scalars()
             .all()
         )
-        count = 0
+        refunded_ids: list[int] = []
         for sess in rows:
             await _refund_session_entries_in_tx(
                 s, sess, status="refunded", now_utc=now_utc
             )
-            count += 1
-        return count
+            refunded_ids.append(int(sess.id))
+        return refunded_ids if return_ids else len(refunded_ids)
 
 
 async def recover_interrupted_betting_sessions(

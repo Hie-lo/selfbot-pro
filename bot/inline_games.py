@@ -32,6 +32,7 @@ from bot.inline_panel_kit import (
 from bot.ui_theme import styled_button
 from core import entitlements, loyalty, runtime
 from core.betting_engine import (
+    PVP_RAKE_PERCENT,
     BetTierPolicy,
     build_stake_picker_card,
     get_bet_tier_policy,
@@ -51,8 +52,10 @@ from core.games_engine import (
     GlassBridgeGame,
     HiLoGame,
     MinesGame,
+    PenaltyGame,
     PlayerInfo,
     RpsGame,
+    RussianRouletteGame,
     SpyfallGame,
     TodGame,
     calc_mines_multiplier,
@@ -66,6 +69,8 @@ from core.games_engine import (
     get_game,
     get_game_by_msg_key,
     get_hilo_game,
+    get_penalty_game,
+    get_roulette_game,
     is_msg_cancelled,
     mark_msg_cancelled,
     new_game_id,
@@ -73,10 +78,14 @@ from core.games_engine import (
     register_bridge_game,
     register_game,
     register_hilo_game,
+    register_penalty_game,
+    register_roulette_game,
     unregister_blackjack_game,
     unregister_bridge_game,
     unregister_game,
     unregister_hilo_game,
+    unregister_penalty_game,
+    unregister_roulette_game,
     valid_hilo_actions,
 )
 from database import db
@@ -86,7 +95,7 @@ logger = logging.getLogger("bot.inline_games")
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 INLINE_GAME_FILTER_PATTERN = re.compile(
-    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|شرط)(?:\s|$)",
+    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|پنالتی|فوتبال|شوت|penalty|pn|رولت|روسی|تفنگ|roulette|rr|شرط)(?:\s|$)",
     re.IGNORECASE,
 )
 
@@ -940,6 +949,20 @@ _PVE_ARTICLE_SPECS: dict[str, dict[str, str]] = {
         "tags": "پل شیشه شیشه‌ای bridge glass شرط",
         "id_prefix": "gm-br",
     },
+    "penalty": {
+        "picker_label": "پنالتی شرطی",
+        "title": "⚽ پنالتی شرطی (۲ نفره)",
+        "desc": "۲ نفره حذفی • ۹۰٪ مجموع میز برای برنده 🪙",
+        "tags": "پنالتی فوتبال شوت penalty pn شرط",
+        "id_prefix": "gm-pn",
+    },
+    "roulette": {
+        "picker_label": "رولت روسی",
+        "title": "🔫 رولت روسی شرطی (۲ تا ۶ نفره)",
+        "desc": "۲ تا ۶ نفره • آخرین بازمانده ۹۰٪ میز را می‌برد 🪙",
+        "tags": "رولت روسی تفنگ roulette rr شرط",
+        "id_prefix": "gm-rr",
+    },
 }
 
 
@@ -1108,6 +1131,236 @@ def render_bridge_card(
     return "\n".join(lines), kb_fin
 
 
+_PENALTY_ZONE_FA: dict[str, str] = {"l": "چپ", "c": "وسط", "r": "راست"}
+
+
+def _pvp_pot_and_net(stake: int, players_count: int) -> tuple[int, int, int]:
+    pot = max(0, int(stake)) * max(1, int(players_count))
+    rake = max(1, (pot * PVP_RAKE_PERCENT) // 100) if (PVP_RAKE_PERCENT > 0 and pot > 0) else 0
+    return pot, rake, max(0, pot - rake)
+
+
+def render_penalty_card(
+    g: PenaltyGame,
+    *,
+    winner_balance: int | None = None,
+    net_payout: int | None = None,
+    rake_burned: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """رندر لابی، ضربه فعال (مخفی‌نگه‌داشتن انتخاب) و پایان پنالتی PvP با بهداشت کامل HTML و BiDi."""
+    p0_safe = sanitize_display_name(g.players[0][1], max_len=24) if g.players else "بازیکن"
+    pot, rake, net_win = _pvp_pot_and_net(g.stake, max(2, len(g.players)))
+
+    if g.status == "open":
+        lines = [
+            f"⚽ <b>پنالتی شرطی (۲ نفره)</b> • میز <code>{g.session_id}</code>",
+            f"👤 میزبان: <b>{p0_safe}</b>",
+            f"💰 شرط نفر: <code>{g.stake:,}</code> سکه | مجموع میز: <code>{pot:,}</code> سکه",
+            f"🏆 جایزه برنده: <code>{net_win:,}</code> سکه (۱۰٪ کارمزد میز — ۹۰٪ کل میز برای برنده)",
+            "",
+            f"👥 بازیکنان (<code>{len(g.players)}/2</code>):",
+            f"▫️ بازیکن ۱: <b>{p0_safe}</b>",
+        ]
+        if len(g.players) >= 2:
+            p1_safe = sanitize_display_name(g.players[1][1], max_len=24)
+            lines.append(f"▫️ بازیکن ۲: <b>{p1_safe}</b>")
+        else:
+            lines.append("▫️ بازیکن ۲: ⏳ منتظر پیوستن حریف...")
+        kb = InlineKeyboardMarkup([
+            [
+                styled_button("✅ ورود به میز", callback_data=f"bet:pn:join:{g.session_id}", style="success"),
+                styled_button("❌ لغو میز", callback_data=f"bet:pn:can:{g.session_id}", style="danger"),
+            ]
+        ])
+        return "\n".join(lines), kb
+
+    p1_safe = sanitize_display_name(g.players[1][1], max_len=24) if len(g.players) > 1 else "حریف"
+    if not g.finished:
+        s_id = g.current_shooter_id
+        k_id = g.current_keeper_id
+        s_safe = sanitize_display_name(g.player_name(s_id), max_len=24)
+        k_safe = sanitize_display_name(g.player_name(k_id), max_len=24)
+        s_st = "✅ انتخاب ثبت شد" if s_id in g.picks else "⏳ در انتظار انتخاب"
+        k_st = "✅ انتخاب ثبت شد" if k_id in g.picks else "⏳ در انتظار انتخاب"
+        kick_hdr = (
+            f"🎯 ضربه <code>{g.kick_idx + 1}</code> از <code>6</code>"
+            if g.kick_idx < 6
+            else f"⚡ مرگ ناگهانی — ضربه <code>{g.kick_idx + 1}</code>"
+        )
+        lines = [
+            "⚽ <b>ضربات پنالتی شرطی</b>",
+            f"📊 نتیجه — بازیکن ۱ <b>{p0_safe}</b> <code>{g.score[0]}</code> : <code>{g.score[1]}</code> <b>{p1_safe}</b>",
+            f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه (۱۰٪ کارمزد)",
+            kick_hdr,
+            f"🎯 شوت‌زن: <b>{s_safe}</b> ({s_st})",
+            f"🧤 دروازه‌بان: <b>{k_safe}</b> ({k_st})",
+        ]
+        if g.kicks:
+            lines.append("")
+            for k_no, sh_uid, _kp_uid, s_pk, k_pk, is_goal in g.kicks[-4:]:
+                sh_nm = sanitize_display_name(g.player_name(sh_uid), max_len=24)
+                res_fa = "⚽ گل" if is_goal else "🧤 مهار"
+                lines.append(
+                    f"▫️ ضربه {k_no + 1} (<b>{sh_nm}</b>): شوت {_PENALTY_ZONE_FA[s_pk]} / مهار {_PENALTY_ZONE_FA[k_pk]} ← {res_fa}"
+                )
+
+        rows: list[list] = [
+            [
+                styled_button("⬅️ چپ", callback_data=f"bet:pn:k:{g.session_id}:{g.kick_idx}:l", style="primary"),
+                styled_button("⬆️ وسط", callback_data=f"bet:pn:k:{g.session_id}:{g.kick_idx}:c", style="primary"),
+                styled_button("➡️ راست", callback_data=f"bet:pn:k:{g.session_id}:{g.kick_idx}:r", style="primary"),
+            ]
+        ]
+        if len(g.picks) == 1:
+            rows.append([
+                styled_button(
+                    "⏱ اعلام انصراف حریف",
+                    callback_data=f"bet:pn:to:{g.session_id}:{g.kick_idx}",
+                    style="danger",
+                )
+            ])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    lines = [
+        "⚽ <b>پایان پنالتی شرطی</b>",
+        f"📊 نتیجه نهایی — بازیکن ۱ <b>{p0_safe}</b> <code>{g.score[0]}</code> : <code>{g.score[1]}</code> <b>{p1_safe}</b>",
+    ]
+    if g.kicks:
+        lines.append("")
+        for k_no, sh_uid, _kp_uid, s_pk, k_pk, is_goal in g.kicks[-6:]:
+            sh_nm = sanitize_display_name(g.player_name(sh_uid), max_len=24)
+            res_fa = "⚽ گل" if is_goal else "🧤 مهار"
+            lines.append(
+                f"▫️ ضربه {k_no + 1} (<b>{sh_nm}</b>): شوت {_PENALTY_ZONE_FA[s_pk]} / مهار {_PENALTY_ZONE_FA[k_pk]} ← {res_fa}"
+            )
+    lines.append("")
+    if g.result == "draw_refund":
+        lines.append(
+            f"🤝 <b>تساوی کامل پس از ۱۶ ضربه!</b>\n💸 مبلغ <code>{g.stake:,}</code> سکه هر دو بازیکن بدون کارمزد بازگشت."
+        )
+    else:
+        win_safe = sanitize_display_name(g.player_name(g.winner_id or g.host_user_id), max_len=24)
+        pay_show = net_payout if net_payout is not None else net_win
+        rake_show = rake_burned if rake_burned is not None else rake
+        hdr = "⏱ <b>برد با انصراف/تاخیر حریف!</b>" if g.result == "timeout_win" else "🏆 <b>پایان مسابقه!</b>"
+        lines.append(hdr)
+        lines.append(f"🏆 برنده: <b>{win_safe}</b>")
+        lines.append(f"💰 جایزه برنده: <code>{pay_show:,}</code> سکه (۱۰٪ کارمزد میز: <code>{rake_show:,}</code>)")
+        if winner_balance is not None:
+            lines.append(f"💳 موجودی برنده: <code>{int(winner_balance):,}</code> سکه")
+
+    kb_fin = InlineKeyboardMarkup([
+        [styled_button("⚽ میز جدید", callback_data=f"bet:pn:new:{g.host_user_id}", style="success")]
+    ])
+    return "\n".join(lines), kb_fin
+
+
+def render_roulette_card(
+    g: RussianRouletteGame,
+    *,
+    winner_balance: int | None = None,
+    net_payout: int | None = None,
+    rake_burned: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """رندر لابی، خشاب فعال و برنده نهایی رولت روسی PvP با بهداشت کامل HTML و BiDi."""
+    host_safe = sanitize_display_name(g.player_name(g.host_user_id), max_len=24)
+    pot, rake, net_win = _pvp_pot_and_net(g.stake, len(g.players))
+
+    if g.status == "open":
+        lines = [
+            f"🔫 <b>رولت روسی شرطی</b> (<code>{len(g.players)}/{g.max_players}</code> نفر)",
+            f"👤 میزبان: <b>{host_safe}</b>",
+            f"💰 شرط نفر: <code>{g.stake:,}</code> سکه | مجموع فعلی میز: <code>{pot:,}</code> سکه",
+            "💸 کارمزد میز: ۱۰٪ (۹۰٪ کل میز برای آخرین بازمانده)",
+            "",
+            "👥 بازیکنان حاضر:",
+        ]
+        for idx, (_pid, pname) in enumerate(g.players, start=1):
+            p_safe = sanitize_display_name(pname, max_len=24)
+            lines.append(f"▫️ بازیکن {idx}: <b>{p_safe}</b>")
+
+        rows: list[list] = [[
+            styled_button("✅ ورود به میز", callback_data=f"bet:rr:join:{g.session_id}", style="success"),
+            styled_button("🚪 خروج از میز", callback_data=f"bet:rr:lv:{g.session_id}", style="primary"),
+        ]]
+        if len(g.players) >= g.min_players:
+            rows.append([
+                styled_button("▶️ شروع بازی", callback_data=f"bet:rr:go:{g.session_id}", style="success"),
+                styled_button("❌ لغو میز", callback_data=f"bet:rr:can:{g.session_id}", style="danger"),
+            ])
+        else:
+            rows.append([
+                styled_button("❌ لغو میز", callback_data=f"bet:rr:can:{g.session_id}", style="danger"),
+            ])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    if not g.finished:
+        cur_uid = g.current_turn_user_id or g.host_user_id
+        cur_safe = sanitize_display_name(g.player_name(cur_uid), max_len=24)
+        lines = [
+            "🔫 <b>رولت روسی شرطی</b>",
+            f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه (۱۰٪ کارمزد)",
+            f"🔫 خشاب: <code>۱</code> گلوله در <code>{g.chambers_left}</code> خانه",
+            f"🎯 نوبت شلیک: <b>{cur_safe}</b>",
+        ]
+        if g.last_event and g.last_actor_id is not None:
+            act_safe = sanitize_display_name(g.player_name(g.last_actor_id), max_len=24)
+            if g.last_event == "click":
+                lines.append(f"😮‍💨 کلیک! بازیکن <b>{act_safe}</b> زنده ماند.")
+            elif g.last_event == "hit":
+                lines.append(f"💥 بنگ! بازیکن <b>{act_safe}</b> حذف شد و خشاب دوباره چرخید.")
+            elif g.last_event == "afk":
+                lines.append(f"⏱ تاخیر! بازیکن <b>{act_safe}</b> حذف شد و خشاب دوباره چرخید.")
+
+        lines.append("")
+        lines.append(f"✅ بازمانده‌ها (<code>{len(g.alive_ids)}</code>):")
+        for pid in g.alive_ids:
+            p_safe = sanitize_display_name(g.player_name(pid), max_len=24)
+            mark = " 👈 نوبت" if pid == cur_uid else ""
+            lines.append(f"▫️ بازیکن: <b>{p_safe}</b>{mark}")
+        if g.eliminated_ids:
+            elim_names = " | ".join(
+                f"<b>{sanitize_display_name(g.player_name(pid), max_len=24)}</b>"
+                for pid in g.eliminated_ids
+            )
+            lines.append(f"💀 حذف‌شده‌ها: {elim_names}")
+
+        kb = InlineKeyboardMarkup([
+            [styled_button("🔫 کشیدن ماشه", callback_data=f"bet:rr:p:{g.session_id}:{g.turn_seq}", style="danger")],
+            [styled_button("⏱ حذف به‌دلیل تاخیر", callback_data=f"bet:rr:to:{g.session_id}:{g.turn_seq}", style="primary")],
+        ])
+        return "\n".join(lines), kb
+
+    win_safe = sanitize_display_name(g.player_name(g.winner_id or g.host_user_id), max_len=24)
+    pay_show = net_payout if net_payout is not None else net_win
+    rake_show = rake_burned if rake_burned is not None else rake
+    lines = ["🔫 <b>پایان رولت روسی شرطی</b>"]
+    if g.last_actor_id is not None:
+        act_safe = sanitize_display_name(g.player_name(g.last_actor_id), max_len=24)
+        if g.last_event == "afk_win":
+            lines.append(f"⏱ بازیکن <b>{act_safe}</b> به‌دلیل تاخیر حذف شد.")
+        else:
+            lines.append(f"💥 بازیکن <b>{act_safe}</b> تیر خورد و حذف شد.")
+    lines.extend([
+        f"🏆 برنده نهایی: <b>{win_safe}</b>",
+        f"💰 جایزه برنده: <code>{pay_show:,}</code> سکه (۱۰٪ کارمزد میز: <code>{rake_show:,}</code>)",
+    ])
+    if winner_balance is not None:
+        lines.append(f"💳 موجودی برنده: <code>{int(winner_balance):,}</code> سکه")
+
+    kb_fin = InlineKeyboardMarkup([
+        [styled_button("🔫 میز جدید", callback_data=f"bet:rr:new:{g.host_user_id}", style="success")]
+    ])
+    return "\n".join(lines), kb_fin
+
+
+def _render_pvp_closed_notice(code2: str, host_uid: int | None, msg: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    if host_uid is None:
+        return msg, None
+    lbl = "⚽ میز جدید" if code2 == "pn" else "🔫 میز جدید"
+    return msg, InlineKeyboardMarkup([[styled_button(lbl, callback_data=f"bet:{code2}:new:{host_uid}", style="success")]])
+
+
 def _pve_stake_article(
     game_type: str,
     actor: dict | None,
@@ -1245,7 +1498,7 @@ def _game_articles_for_user(
         "loyalty_points": int(balance or 0),
         "tier_slug": {1: "starter", 2: "active", 3: "loyal", 4: "regular", 5: "pro", 6: "vip"}.get(int(tier_order), "starter"),
     }
-    for gt in ("blackjack", "hilo", "bridge"):
+    for gt in ("blackjack", "hilo", "bridge", "penalty", "roulette"):
         items.append(
             _pve_stake_article(
                 gt,
@@ -1376,7 +1629,9 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
         "▫️ 💣 <b>مین‌روب شرطی</b> (تک‌نفره) — شرط با 🪙 سکه تا ضریب <code>25x</code>\n"
         "▫️ 🃏 <b>بلک‌جک شرطی (۲۱)</b> (تک‌نفره) — علیه بانک با دوبل و پرداخت ۶:۵\n"
         "▫️ 📈 <b>بالا یا پایین شرطی</b> (تک‌نفره) — حدس کارت بعدی با ضریب پلکانی\n"
-        "▫️ 🌉 <b>پل شیشه‌ای شرطی</b> (تک‌نفره) — عبور از ۸ پله با برداشت در هر مرحله\n\n"
+        "▫️ 🌉 <b>پل شیشه‌ای شرطی</b> (تک‌نفره) — عبور از ۸ پله با برداشت در هر مرحله\n"
+        "▫️ ⚽ <b>پنالتی شرطی</b> (۲ نفره) — شوت و مهار هم‌زمان (۹۰٪ میز برای برنده)\n"
+        "▫️ 🔫 <b>رولت روسی شرطی</b> (۲ تا ۶ نفر) — آخرین بازمانده (۹۰٪ میز برای برنده)\n\n"
         "💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>، <code>.مین</code>"
     )
     kb = InlineKeyboardMarkup([
@@ -1395,6 +1650,10 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
         [
             styled_button("📈 بالا یا پایین (همین چت)", switch_inline_query_current_chat="بالا", style="success"),
             styled_button("🌉 پل شیشه‌ای (همین چت)", switch_inline_query_current_chat="پل", style="success"),
+        ],
+        [
+            styled_button("⚽ پنالتی شرطی (۲ نفره)", switch_inline_query="پنالتی", style="primary"),
+            styled_button("🔫 رولت روسی (۲ تا ۶ نفر)", switch_inline_query="رولت", style="primary"),
         ],
         [styled_button("🔙 بازگشت", callback_data="features")],
     ])
@@ -2553,10 +2812,40 @@ def _bridge_outcome_toast(g: GlassBridgeGame) -> tuple[str, bool]:
     return f"💥 شیشه شکست! -{g.base_stake:,} سکه", True
 
 
+def _map_pvp_error(err: str, policy: BetTierPolicy) -> str:
+    """تبدیل کد خطای لابی PvP به متن کوتاه ساده فارسی (<= ۲۰۰ کاراکتر، بدون HTML)."""
+    mapping = {
+        "insufficient_balance": "❌ موجودی سکه کافی نیست.",
+        "daily_cap_reached": f"🛑 سقف سود روزانه این سطح ({policy.daily_net_profit_cap:,} سکه) تکمیل شده است.",
+        "active_lobby_exists": "⏳ یک میز باز دیگر دارید؛ اول همان را تمام یا لغو کنید.",
+        "open_lobby_exists": "⏳ یک میز باز دیگر دارید؛ اول همان را تمام یا لغو کنید.",
+        "max_pvp_reached": "⏳ هم‌زمان حداکثر در ۲ بازی شرطی می‌توانید شرکت کنید.",
+        "duplicate_session": "⏳ این درخواست قبلاً ثبت شده است؛ یک کارت جدید باز کن.",
+        "stake_out_of_range": f"🔒 سقف شرط مجاز سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
+        "invalid_stake": f"🔒 سقف شرط مجاز سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
+        "invalid_amount": f"🔒 سقف شرط مجاز سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
+        "user_banned": "⛔ حساب کاربری شما مسدود است.",
+        "banned": "⛔ حساب کاربری شما مسدود است.",
+        "lobby_full": "⛔ ظرفیت این میز تکمیل شده است.",
+        "already_joined": "ℹ️ قبلاً وارد این میز شده‌اید.",
+    }
+    return mapping.get(err, "❌ امکان انجام این عملیات وجود ندارد.")[:200]
+
+
 _PVE_CODE_TO_TYPE: dict[str, tuple[str, str, str]] = {
     "bj": ("blackjack", "بلک‌جک", "🃏"),
     "hl": ("hilo", "بالا یا پایین", "📈"),
     "br": ("bridge", "پل شیشه‌ای", "🌉"),
+}
+
+_PVP_CODE_TO_TYPE: dict[str, tuple[str, str, str]] = {
+    "pn": ("penalty", "پنالتی شرطی", "⚽"),
+    "rr": ("roulette", "رولت روسی", "🔫"),
+}
+
+_BET_NEW_SPECS: dict[str, tuple[str, str, str]] = {
+    **_PVE_CODE_TO_TYPE,
+    **_PVP_CODE_TO_TYPE,
 }
 
 
@@ -2638,6 +2927,71 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         game_type = str(parsed["game_type"])
+        if game_type in ("penalty", "roulette"):
+            code2 = "pn" if game_type == "penalty" else "rr"
+            max_p = 2 if game_type == "penalty" else 6
+            nonce = parsed["nonce"]
+            amt = parsed["amount"]
+            pvp_st_key = f"pvp_st:{actor_tg}:{nonce}"
+            pvp_st_lock = get_session_lock(pvp_st_key)
+            tier_order = user_level_from_tier_slug(user.get("tier_slug"))
+            policy = get_bet_tier_policy(tier_order)
+            dk = tehran_day_key()
+            sess_key = f"{code2}:{nonce[:16]}"
+            try:
+                async with pvp_st_lock:
+                    lob_res = await db.create_pvp_betting_lobby(
+                        sess_key,
+                        game_type,
+                        actor_tg,
+                        amt,
+                        PVP_RAKE_PERCENT,
+                        policy,
+                        dk,
+                        max_players=max_p,
+                        inline_message_id=getattr(query, "inline_message_id", None),
+                    )
+                    if not lob_res.get("ok"):
+                        await query.answer(
+                            _map_pvp_error(str(lob_res.get("error") or ""), policy),
+                            show_alert=True,
+                        )
+                        return
+                    sid = int(lob_res["session"]["id"])
+                    try:
+                        if game_type == "penalty":
+                            g_pn = PenaltyGame.create_lobby(
+                                session_id=sid,
+                                host_user_id=actor_tg,
+                                host_name=actor_name,
+                                stake=amt,
+                            )
+                            register_penalty_game(g_pn)
+                            start_toast = f"⚽ میز پنالتی با شرط {amt:,} سکه باز شد!"
+                            t_txt, t_kb = render_penalty_card(g_pn)
+                        else:
+                            g_rr = RussianRouletteGame.create_lobby(
+                                session_id=sid,
+                                host_user_id=actor_tg,
+                                host_name=actor_name,
+                                stake=amt,
+                                max_players=6,
+                            )
+                            register_roulette_game(g_rr)
+                            start_toast = f"🔫 میز رولت روسی با شرط {amt:,} سکه باز شد!"
+                            t_txt, t_kb = render_roulette_card(g_rr)
+                    except Exception:
+                        try:
+                            await db.refund_betting_session(sid, status="refunded")
+                        except Exception:
+                            pass
+                        raise
+                    await query.answer(start_toast[:200])
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+            finally:
+                release_session_lock(pvp_st_key)
+
         if game_type not in ("blackjack", "hilo", "bridge"):
             await query.answer("🚧 این بازی به زودی فعال می‌شود.", show_alert=True)
             return
@@ -2743,9 +3097,9 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     parts = data.split(":")
 
-    # ── ۲) دکمه مشترک «دست جدید» برای بازی‌های PvE (`bet:<code2>:new:<host_uid>`) ──
-    if len(parts) == 4 and parts[1] in _PVE_CODE_TO_TYPE and parts[2] == "new":
-        game_type, picker_label, icon = _PVE_CODE_TO_TYPE[parts[1]]
+    # ── ۲) دکمه مشترک «دست/میز جدید» (`bet:<code2>:new:<host_uid>`) ──
+    if len(parts) == 4 and parts[1] in _BET_NEW_SPECS and parts[2] == "new":
+        game_type, picker_label, icon = _BET_NEW_SPECS[parts[1]]
         try:
             host_uid = int(parts[3])
         except ValueError:
@@ -2987,5 +3341,549 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             finally:
                 if settled_after:
                     release_session_lock(f"br:{sid}")
+
+    # ── ۶) بازی‌های PvP (پنالتی `pn` و رولت روسی `rr`) با قفل مشترک `pvp:{sid}` ──
+    if len(parts) >= 4 and parts[1] in ("pn", "rr"):
+        code2 = parts[1]
+        act = parts[2]
+        try:
+            sid = int(parts[3])
+        except ValueError:
+            await query.answer("❌ دستور نامعتبر", show_alert=True)
+            return
+
+        get_pvp = get_penalty_game if code2 == "pn" else get_roulette_game
+        unreg_pvp = unregister_penalty_game if code2 == "pn" else unregister_roulette_game
+        render_pvp = render_penalty_card if code2 == "pn" else render_roulette_card
+        pvp_lock = get_session_lock(f"pvp:{sid}")
+        release_after = False
+
+        try:
+            async with pvp_lock:
+                g_pvp = get_pvp(sid)
+
+                # --- ورود به لابی (`join`) ---
+                if act == "join" and len(parts) == 4:
+                    if g_pvp is None:
+                        await query.answer("⏳ این میز بسته شده یا منقضی شده است.", show_alert=True)
+                        release_after = True
+                        return
+                    if actor_tg in g_pvp.player_ids:
+                        await query.answer("ℹ️ توی این میز هستی!", show_alert=True)
+                        return
+                    if g_pvp.status != "open" or len(g_pvp.players) >= g_pvp.max_players:
+                        await query.answer("⛔ این میز دیگر عضو جدید نمی‌پذیرد.", show_alert=True)
+                        return
+
+                    joiner = await db.get_user(actor_tg)
+                    if joiner is None:
+                        bot_h = _resolve_bot_username(context)
+                        await query.answer(
+                            f"⚠️ برای بازی شرطی اول ربات @{bot_h} رو استارت کن."[:200],
+                            show_alert=True,
+                        )
+                        return
+                    if bool(joiner.get("is_banned")):
+                        await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
+                        return
+                    if not await _is_inline_games_enabled(int(joiner["id"])):
+                        await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
+                        return
+
+                    j_tier = user_level_from_tier_slug(joiner.get("tier_slug"))
+                    j_policy = get_bet_tier_policy(j_tier)
+                    dk = tehran_day_key()
+                    join_res = await db.join_pvp_betting_lobby(sid, actor_tg, j_policy, dk)
+                    if not join_res.get("ok"):
+                        err = str(join_res.get("error") or "")
+                        if err in ("lobby_expired", "lobby_not_open", "not_open", "not_found", "already_settled", "refunded"):
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ مهلت این میز به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                code2, host_uid, "⏳ مهلت این میز به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        await query.answer(_map_pvp_error(err, j_policy), show_alert=True)
+                        return
+
+                    # تغییر RAM منحصراً بعد از تایید اتمیک DB
+                    g_pvp.join(actor_tg, actor_name)
+
+                    if len(g_pvp.players) >= g_pvp.max_players:
+                        act_res = await db.activate_pvp_betting_session(sid, min_players=2)
+                        if not act_res.get("ok"):
+                            try:
+                                await db.refund_betting_session(sid, status="refunded")
+                            except Exception:
+                                pass
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ مهلت این میز به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                code2, host_uid, "⏳ مهلت این میز به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        try:
+                            g_pvp.start()
+                        except Exception:
+                            try:
+                                await db.refund_betting_session(sid, status="refunded")
+                            except Exception:
+                                pass
+                            unreg_pvp(sid)
+                            release_after = True
+                            raise
+                        toast_msg = (
+                            "⚽ مسابقه پنالتی شروع شد! نوبت ضربه ۱."
+                            if code2 == "pn"
+                            else "🔫 ظرفیت تکمیل شد و رولت روسی شروع شد!"
+                        )
+                        await query.answer(toast_msg)
+                        t_txt, t_kb = render_pvp(g_pvp)
+                        await _safe_edit(query, t_txt, t_kb)
+                        return
+
+                    await query.answer(f"✅ وارد میز شدی! ({len(g_pvp.players)}/{g_pvp.max_players})")
+                    t_txt, t_kb = render_pvp(g_pvp)
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+
+                # --- خروج از لابی (`lv`, فقط رولت غیرمیزبان) ---
+                if code2 == "rr" and act == "lv" and len(parts) == 4:
+                    if g_pvp is None or g_pvp.status != "open":
+                        await query.answer("⏳ این میز بسته شده یا شروع شده است.", show_alert=True)
+                        if g_pvp is None:
+                            release_after = True
+                        return
+                    if actor_tg == g_pvp.host_user_id:
+                        await query.answer("⛔ میزبان برای خروج باید میز را لغو کند.", show_alert=True)
+                        return
+                    if actor_tg not in g_pvp.player_ids:
+                        await query.answer("ℹ️ توی این میز نیستی.", show_alert=True)
+                        return
+
+                    lv_res = await db.refund_single_lobby_entry(sid, actor_tg)
+                    if not lv_res.get("ok"):
+                        err = str(lv_res.get("error") or "")
+                        if err in ("lobby_not_open", "not_open", "not_found"):
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ این میز دیگر باز نیست.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                code2, host_uid, "⏳ مهلت این میز به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        await query.answer("❌ امکان خروج از میز وجود ندارد.", show_alert=True)
+                        return
+
+                    g_pvp.leave(actor_tg)
+                    await query.answer(f"🚪 از میز خارج شدی و {g_pvp.stake:,} سکه برگشت."[:200])
+                    t_txt, t_kb = render_roulette_card(g_pvp)
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+
+                # --- شروع دستی توسط میزبان (`go`, فقط رولت با >= 2 بازیکن) ---
+                if code2 == "rr" and act == "go" and len(parts) == 4:
+                    if g_pvp is None or g_pvp.status != "open":
+                        await query.answer("⏳ این میز قبلاً شروع یا بسته شده است.", show_alert=True)
+                        if g_pvp is None:
+                            release_after = True
+                        return
+                    if actor_tg != g_pvp.host_user_id:
+                        await query.answer("⛔ فقط میزبان می‌تواند بازی را شروع کند.", show_alert=True)
+                        return
+                    if len(g_pvp.players) < 2:
+                        await query.answer("⏳ برای شروع حداقل ۲ بازیکن لازم است.", show_alert=True)
+                        return
+
+                    act_res = await db.activate_pvp_betting_session(sid, min_players=2)
+                    if not act_res.get("ok"):
+                        try:
+                            await db.refund_betting_session(sid, status="refunded")
+                        except Exception:
+                            pass
+                        host_uid = g_pvp.host_user_id
+                        unreg_pvp(sid)
+                        release_after = True
+                        await query.answer("⏳ مهلت این میز به پایان رسیده است.", show_alert=True)
+                        t_exp, kb_exp = _render_pvp_closed_notice(
+                            code2, host_uid, "⏳ مهلت این میز به پایان رسیده است."
+                        )
+                        await _safe_edit(query, t_exp, kb_exp)
+                        return
+
+                    try:
+                        g_pvp.start()
+                    except Exception:
+                        try:
+                            await db.refund_betting_session(sid, status="refunded")
+                        except Exception:
+                            pass
+                        unreg_pvp(sid)
+                        release_after = True
+                        raise
+
+                    await query.answer("🔫 بازی رولت روسی شروع شد!")
+                    t_txt, t_kb = render_roulette_card(g_pvp)
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+
+                # --- لغو میز توسط میزبان (`can`) ---
+                if act == "can" and len(parts) == 4:
+                    if g_pvp is None or g_pvp.status != "open":
+                        await query.answer("⏳ این میز دیگر در حالت انتظار نیست.", show_alert=True)
+                        if g_pvp is None:
+                            release_after = True
+                        return
+                    if actor_tg != g_pvp.host_user_id:
+                        await query.answer("⛔ فقط میزبان می‌تواند این میز را لغو کند.", show_alert=True)
+                        return
+
+                    ref_res = await db.refund_betting_session(sid, status="cancelled")
+                    host_uid = g_pvp.host_user_id
+                    unreg_pvp(sid)
+                    release_after = True
+                    if not ref_res.get("ok"):
+                        await query.answer("⏳ این میز قبلاً بسته شده است.", show_alert=True)
+                        t_exp, kb_exp = _render_pvp_closed_notice(
+                            code2, host_uid, "⏳ این میز قبلاً بسته شده است."
+                        )
+                        await _safe_edit(query, t_exp, kb_exp)
+                        return
+
+                    await query.answer("❌ میز لغو شد و سکه همه‌ی بازیکنان بازگشت.")
+                    t_can, kb_can = _render_pvp_closed_notice(
+                        code2,
+                        host_uid,
+                        "❌ <b>میز توسط میزبان لغو شد.</b>\n💸 شرط تمام بازیکنان بازگردانده شد.",
+                    )
+                    await _safe_edit(query, t_can, kb_can)
+                    return
+
+                # --- اکشن‌های ضربه پنالتی (`bet:pn:k:<sid>:<kick_idx>:<l|c|r>`) ---
+                if code2 == "pn" and act == "k" and len(parts) == 6:
+                    try:
+                        expected_kick = int(parts[4])
+                        zone = parts[5]
+                    except ValueError:
+                        await query.answer("❌ دستور نامعتبر", show_alert=True)
+                        return
+                    if g_pvp is None or g_pvp.settled or g_pvp.status != "active":
+                        await query.answer("⏳ این مسابقه قبلاً تمام شده یا منقضی شده است.", show_alert=True)
+                        if g_pvp is None or g_pvp.settled:
+                            unreg_pvp(sid)
+                            release_after = True
+                        return
+                    if actor_tg not in g_pvp.player_ids:
+                        await query.answer("⛔ فقط دو بازیکن این مسابقه می‌توانند انتخاب کنند.", show_alert=True)
+                        return
+                    if expected_kick != g_pvp.kick_idx:
+                        await query.answer("⏳ این ضربه قبلاً ثبت شده است.")
+                        return
+
+                    accepted, kind = g_pvp.submit_pick(actor_tg, zone)
+                    if not accepted:
+                        if kind == "already_locked":
+                            await query.answer("✅ انتخابت برای این ضربه ثبت شده؛ منتظر حریف بمان.")
+                        else:
+                            await query.answer("❌ انتخاب نامعتبر", show_alert=True)
+                        return
+
+                    if kind == "waiting":
+                        still_active = await db.touch_betting_session(sid)
+                        if not still_active:
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ مهلت این مسابقه به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                "pn", host_uid, "⏳ مهلت این مسابقه به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        z_fa = _PENALTY_ZONE_FA[zone]
+                        await query.answer(f"✅ انتخاب تو ({z_fa}) ثبت شد — منتظر حریف."[:200])
+                        t_txt, t_kb = render_penalty_card(g_pvp)
+                        await _safe_edit(query, t_txt, t_kb)
+                        return
+
+                    if kind == "resolved":
+                        still_active = await db.touch_betting_session(sid)
+                        if not still_active:
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ مهلت این مسابقه به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                "pn", host_uid, "⏳ مهلت این مسابقه به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        last_k = g_pvp.kicks[-1]
+                        last_msg = "⚽ گل شد!" if last_k[5] else "🧤 دروازه‌بان مهار کرد!"
+                        await query.answer(f"{last_msg} — نوبت ضربه {g_pvp.kick_idx + 1}"[:200])
+                        t_txt, t_kb = render_penalty_card(g_pvp)
+                        await _safe_edit(query, t_txt, t_kb)
+                        return
+
+                    if kind == "draw_refund":
+                        ref_res = await db.refund_betting_session(sid, status="refunded")
+                        g_pvp.settled = True
+                        host_uid = g_pvp.host_user_id
+                        unreg_pvp(sid)
+                        release_after = True
+                        if not ref_res.get("ok"):
+                            await query.answer("⏳ مهلت این مسابقه به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                "pn", host_uid, "⏳ مهلت این مسابقه به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        await query.answer("🤝 تساوی پس از ۱۶ ضربه! سکه هر دو بازیکن بازگشت.", show_alert=True)
+                        t_txt, t_kb = render_penalty_card(g_pvp)
+                        await _safe_edit(query, t_txt, t_kb)
+                        return
+
+                    # kind == "finished"
+                    dk = tehran_day_key()
+                    settle_res = await db.settle_pvp_session(sid, int(g_pvp.winner_id), dk)
+                    g_pvp.settled = True
+                    host_uid = g_pvp.host_user_id
+                    unreg_pvp(sid)
+                    release_after = True
+                    if not settle_res.get("ok"):
+                        await query.answer("⏳ مهلت این مسابقه به پایان رسیده است.", show_alert=True)
+                        t_exp, kb_exp = _render_pvp_closed_notice(
+                            "pn", host_uid, "⏳ مهلت این مسابقه به پایان رسیده است."
+                        )
+                        await _safe_edit(query, t_exp, kb_exp)
+                        return
+                    win_nm = sanitize_plain_name(g_pvp.player_name(int(g_pvp.winner_id)), max_len=24)
+                    pay_amt = int(settle_res["payout"])
+                    await query.answer(f"🏆 {win_nm} برنده شد! جایزه: {pay_amt:,} سکه"[:200], show_alert=True)
+                    t_txt, t_kb = render_penalty_card(
+                        g_pvp,
+                        winner_balance=int(settle_res.get("winner_balance") or 0),
+                        net_payout=pay_amt,
+                        rake_burned=int(settle_res["rake_burned"]),
+                    )
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+
+                # --- اعلام تاخیر پنالتی (`bet:pn:to:<sid>:<kick_idx>`) ---
+                if code2 == "pn" and act == "to" and len(parts) == 5:
+                    try:
+                        expected_kick = int(parts[4])
+                    except ValueError:
+                        await query.answer("❌ دستور نامعتبر", show_alert=True)
+                        return
+                    if g_pvp is None or g_pvp.settled or g_pvp.status != "active":
+                        await query.answer("⏳ این مسابقه قبلاً تمام شده یا منقضی شده است.", show_alert=True)
+                        if g_pvp is None or g_pvp.settled:
+                            unreg_pvp(sid)
+                            release_after = True
+                        return
+                    if actor_tg not in g_pvp.player_ids:
+                        await query.answer("⛔ فقط بازیکنان این مسابقه مجاز به ثبت تاخیر هستند.", show_alert=True)
+                        return
+                    if expected_kick != g_pvp.kick_idx:
+                        await query.answer("⏳ این ضربه قبلاً انجام شده است.")
+                        return
+                    if actor_tg not in g_pvp.picks:
+                        await query.answer("⛔ اول انتخاب خودت رو برای این ضربه ثبت کن.", show_alert=True)
+                        return
+
+                    ok_to, rem_sec = g_pvp.forfeit_by_timeout(actor_tg)
+                    if not ok_to:
+                        await query.answer(f"⏳ تا پایان مهلت حریف {rem_sec} ثانیه مانده است.", show_alert=True)
+                        return
+
+                    dk = tehran_day_key()
+                    settle_res = await db.settle_pvp_session(sid, int(g_pvp.winner_id), dk)
+                    g_pvp.settled = True
+                    host_uid = g_pvp.host_user_id
+                    unreg_pvp(sid)
+                    release_after = True
+                    if not settle_res.get("ok"):
+                        await query.answer("⏳ مهلت این مسابقه به پایان رسیده است.", show_alert=True)
+                        t_exp, kb_exp = _render_pvp_closed_notice(
+                            "pn", host_uid, "⏳ مهلت این مسابقه به پایان رسیده است."
+                        )
+                        await _safe_edit(query, t_exp, kb_exp)
+                        return
+
+                    pay_amt = int(settle_res["payout"])
+                    await query.answer(
+                        f"⏱ برد با انصراف حریف! جایزه: {pay_amt:,} سکه"[:200],
+                        show_alert=True,
+                    )
+                    t_txt, t_kb = render_penalty_card(
+                        g_pvp,
+                        winner_balance=int(settle_res.get("winner_balance") or 0),
+                        net_payout=pay_amt,
+                        rake_burned=int(settle_res["rake_burned"]),
+                    )
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+
+                # --- کشیدن ماشه رولت (`bet:rr:p:<sid>:<turn_seq>`) ---
+                if code2 == "rr" and act == "p" and len(parts) == 5:
+                    try:
+                        expected_turn = int(parts[4])
+                    except ValueError:
+                        await query.answer("❌ دستور نامعتبر", show_alert=True)
+                        return
+                    if g_pvp is None or g_pvp.settled or g_pvp.status != "active":
+                        await query.answer("⏳ این بازی قبلاً تمام شده یا منقضی شده است.", show_alert=True)
+                        if g_pvp is None or g_pvp.settled:
+                            unreg_pvp(sid)
+                            release_after = True
+                        return
+                    if actor_tg not in g_pvp.alive_ids:
+                        await query.answer("⛔ فقط بازیکنان زنده می‌توانند ماشه بکشند.", show_alert=True)
+                        return
+                    if expected_turn != g_pvp.turn_seq:
+                        await query.answer("⏳ این نوبت قبلاً انجام شده است.")
+                        return
+
+                    accepted, r_kind = g_pvp.pull_trigger(actor_tg)
+                    if not accepted:
+                        await query.answer("⏳ الان نوبت تو نیست!", show_alert=True)
+                        return
+
+                    if r_kind in ("click", "hit"):
+                        still_active = await db.touch_betting_session(sid)
+                        if not still_active:
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                "rr", host_uid, "⏳ مهلت این بازی به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        toast = (
+                            "💥 بنگ! حذف شدی و خشاب چرخید."
+                            if r_kind == "hit"
+                            else "😮‍💨 کلیک! شانس آوردی و زنده موندی."
+                        )
+                        await query.answer(toast, show_alert=(r_kind == "hit"))
+                        t_txt, t_kb = render_roulette_card(g_pvp)
+                        await _safe_edit(query, t_txt, t_kb)
+                        return
+
+                    # r_kind == "hit_win"
+                    dk = tehran_day_key()
+                    settle_res = await db.settle_pvp_session(sid, int(g_pvp.winner_id), dk)
+                    g_pvp.settled = True
+                    host_uid = g_pvp.host_user_id
+                    unreg_pvp(sid)
+                    release_after = True
+                    if not settle_res.get("ok"):
+                        await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
+                        t_exp, kb_exp = _render_pvp_closed_notice(
+                            "rr", host_uid, "⏳ مهلت این بازی به پایان رسیده است."
+                        )
+                        await _safe_edit(query, t_exp, kb_exp)
+                        return
+                    win_nm = sanitize_plain_name(g_pvp.player_name(int(g_pvp.winner_id)), max_len=24)
+                    pay_amt = int(settle_res["payout"])
+                    await query.answer(
+                        f"💥 بنگ! {win_nm} برنده شد ({pay_amt:,} سکه)"[:200],
+                        show_alert=True,
+                    )
+                    t_txt, t_kb = render_roulette_card(
+                        g_pvp,
+                        winner_balance=int(settle_res.get("winner_balance") or 0),
+                        net_payout=pay_amt,
+                        rake_burned=int(settle_res["rake_burned"]),
+                    )
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+
+                # --- حذف به‌دلیل تاخیر رولت (`bet:rr:to:<sid>:<turn_seq>`) ---
+                if code2 == "rr" and act == "to" and len(parts) == 5:
+                    try:
+                        expected_turn = int(parts[4])
+                    except ValueError:
+                        await query.answer("❌ دستور نامعتبر", show_alert=True)
+                        return
+                    if g_pvp is None or g_pvp.settled or g_pvp.status != "active":
+                        await query.answer("⏳ این بازی قبلاً تمام شده یا منقضی شده است.", show_alert=True)
+                        if g_pvp is None or g_pvp.settled:
+                            unreg_pvp(sid)
+                            release_after = True
+                        return
+                    if actor_tg not in g_pvp.alive_ids:
+                        await query.answer("⛔ فقط بازیکنان زنده مجاز به ثبت تاخیر هستند.", show_alert=True)
+                        return
+                    if expected_turn != g_pvp.turn_seq:
+                        await query.answer("⏳ این نوبت قبلاً تغییر کرده است.")
+                        return
+                    if actor_tg == g_pvp.current_turn_user_id:
+                        await query.answer("⛔ الان نوبت خودت هست؛ ماشه را بکش.", show_alert=True)
+                        return
+
+                    ok_afk, info = g_pvp.eliminate_afk_player(actor_tg)
+                    if not ok_afk:
+                        await query.answer(f"⏳ تا پایان مهلت نوبت {info} ثانیه مانده است.", show_alert=True)
+                        return
+
+                    if info == "afk":
+                        still_active = await db.touch_betting_session(sid)
+                        if not still_active:
+                            host_uid = g_pvp.host_user_id
+                            unreg_pvp(sid)
+                            release_after = True
+                            await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
+                            t_exp, kb_exp = _render_pvp_closed_notice(
+                                "rr", host_uid, "⏳ مهلت این بازی به پایان رسیده است."
+                            )
+                            await _safe_edit(query, t_exp, kb_exp)
+                            return
+                        await query.answer("⏱ بازیکن غایب حذف شد و بازی ادامه دارد.")
+                        t_txt, t_kb = render_roulette_card(g_pvp)
+                        await _safe_edit(query, t_txt, t_kb)
+                        return
+
+                    # info == "afk_win"
+                    dk = tehran_day_key()
+                    settle_res = await db.settle_pvp_session(sid, int(g_pvp.winner_id), dk)
+                    g_pvp.settled = True
+                    host_uid = g_pvp.host_user_id
+                    unreg_pvp(sid)
+                    release_after = True
+                    if not settle_res.get("ok"):
+                        await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
+                        t_exp, kb_exp = _render_pvp_closed_notice(
+                            "rr", host_uid, "⏳ مهلت این بازی به پایان رسیده است."
+                        )
+                        await _safe_edit(query, t_exp, kb_exp)
+                        return
+                    win_nm = sanitize_plain_name(g_pvp.player_name(int(g_pvp.winner_id)), max_len=24)
+                    pay_amt = int(settle_res["payout"])
+                    await query.answer(
+                        f"🏆 بازیکن غایب حذف شد! برنده: {win_nm} ({pay_amt:,} سکه)"[:200],
+                        show_alert=True,
+                    )
+                    t_txt, t_kb = render_roulette_card(
+                        g_pvp,
+                        winner_balance=int(settle_res.get("winner_balance") or 0),
+                        net_payout=pay_amt,
+                        rake_burned=int(settle_res["rake_burned"]),
+                    )
+                    await _safe_edit(query, t_txt, t_kb)
+                    return
+        finally:
+            if release_after:
+                release_session_lock(f"pvp:{sid}")
 
     await query.answer("❌ دستور نامعتبر", show_alert=True)

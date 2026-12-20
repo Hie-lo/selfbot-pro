@@ -272,10 +272,10 @@ async def test_inline_popup_launcher():
     u = await db.create_user(301, "Gamer", "g1")
     uid = u["id"]
     # Need an active trial/sub or starter? Starter has inline_games=True!
-    # Empty query -> 8 games + 1 help article (total 9)
+    # Empty query -> 10 games + 1 help article (total 11)
     iq_empty = _FakeInlineQuery("", 301, first_name="Gamer")
     await ig_mod.inline_popup_launcher(_iq_upd(iq_empty), _Ctx())
-    assert iq_empty.results is not None and len(iq_empty.results) == 9
+    assert iq_empty.results is not None and len(iq_empty.results) == 11
     ids = [r.id for r in iq_empty.results]
     assert len(set(ids)) == len(ids)
     for r in iq_empty.results:

@@ -26,7 +26,7 @@ from sqlalchemy import func, select, update  # noqa: E402
 
 from bot import inline_games as ig_mod  # noqa: E402
 from bot import user_profile as up_mod  # noqa: E402
-from core import entitlements, games_engine as ge, loyalty, missions, runtime  # noqa: E402
+from core import betting_engine as be, entitlements, games_engine as ge, loyalty, missions, runtime  # noqa: E402
 from core.betting_engine import build_stake_picker_card, get_bet_tier_policy  # noqa: E402
 from core.economy_config import tehran_day_key  # noqa: E402
 from core.games_engine import (  # noqa: E402
@@ -96,13 +96,30 @@ class _Ctx:
         self.user_data: dict = {}
 
 
+@pytest.fixture(autouse=True)
+async def _isolate_db_and_ram():
+    orig_dsn = db.DB_DSN
+    orig_bot_uname = runtime.bot_username
+    await db.close_db()
+    db.DB_DSN = f"sqlite+aiosqlite:///{_DB_FILE}"
+    yield
+    ge.clear_all_games()
+    be._SESSION_LOCKS.clear()
+    entitlements.invalidate_all()
+    runtime.bot_username = orig_bot_uname
+    await db.close_db()
+    for p in (_DB_FILE, f"{_DB_FILE}-wal", f"{_DB_FILE}-shm"):
+        if os.path.exists(p):
+            os.remove(p)
+    db.DB_DSN = orig_dsn
+
+
 async def _reset_fresh_db() -> None:
     ge.clear_all_games()
-    ge._blackjack_games.clear()
-    ge._hilo_games.clear()
-    ge._bridge_games.clear()
+    be._SESSION_LOCKS.clear()
     entitlements.invalidate_all()
     await db.close_db()
+    db.DB_DSN = f"sqlite+aiosqlite:///{_DB_FILE}"
     for p in (_DB_FILE, f"{_DB_FILE}-wal", f"{_DB_FILE}-shm"):
         if os.path.exists(p):
             os.remove(p)

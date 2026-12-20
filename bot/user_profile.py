@@ -51,6 +51,8 @@ _GAME_LABELS_FA: dict[str, str] = {
     "hilo": "📈 بالا یا پایین",
     "bridge": "🌉 پل شیشه‌ای",
     "glass_bridge": "🌉 پل شیشه‌ای",
+    "penalty": "⚽ پنالتی شرطی",
+    "roulette": "🔫 رولت روسی",
     "trivia": "🧠 کوییز",
     "duel": "⚔️ دوئل",
 }
