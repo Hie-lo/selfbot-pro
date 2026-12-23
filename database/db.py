@@ -4731,7 +4731,7 @@ async def start_pve_betting_session(
     if not skey or not gtype:
         return {"ok": False, "error": "invalid_session"}
 
-    min_bet = max(_BET_GLOBAL_MIN_STAKE, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
+    min_bet = max(1, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
     max_bet = _policy_val(tier_policy, "max_bet", 25)
     daily_cap = _policy_val(tier_policy, "daily_net_profit_cap", 120)
     if amt < min_bet or amt > max_bet:
@@ -4756,7 +4756,7 @@ async def start_pve_betting_session(
                     )
                 )
             ).scalar_one_or_none()
-            if stat is not None and int(stat.net_profit or 0) >= daily_cap:
+            if daily_cap <= 0 or (stat is not None and int(stat.net_profit or 0) >= daily_cap):
                 return {"ok": False, "error": "daily_cap_reached"}
 
             dup = await s.scalar(
@@ -4883,6 +4883,7 @@ async def create_pvp_betting_lobby(
     max_players: int = 2,
     inline_message_id: str | None = None,
     stale_lobby_seconds: int = 300,
+    max_concurrent_pvp: int | None = None,
 ) -> dict:
     """ایجاد لابی PvP با قفل مبلغ شرط میزبان و بازپرداخت خودکار لابی منقضی میزبان."""
     if isinstance(base_stake, bool) or int(base_stake) <= 0:
@@ -4901,7 +4902,14 @@ async def create_pvp_betting_lobby(
     if not skey or not gtype:
         return {"ok": False, "error": "invalid_session"}
 
-    min_bet = max(_BET_GLOBAL_MIN_STAKE, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
+    if max_concurrent_pvp is None:
+        from core.economy_settings import get_setting_int as _eco_get_int
+
+        max_pvp = max(1, int(await _eco_get_int("max_concurrent_pvp_per_user")))
+    else:
+        max_pvp = max(1, int(max_concurrent_pvp))
+
+    min_bet = max(1, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
     max_bet = _policy_val(tier_policy, "max_bet", 25)
     daily_cap = _policy_val(tier_policy, "daily_net_profit_cap", 120)
     if amt < min_bet or amt > max_bet:
@@ -4926,7 +4934,7 @@ async def create_pvp_betting_lobby(
                     )
                 )
             ).scalar_one_or_none()
-            if stat is not None and int(stat.net_profit or 0) >= daily_cap:
+            if daily_cap <= 0 or (stat is not None and int(stat.net_profit or 0) >= daily_cap):
                 return {"ok": False, "error": "daily_cap_reached"}
 
             dup = await s.scalar(
@@ -4971,7 +4979,7 @@ async def create_pvp_betting_lobby(
                     BettingSession.status.in_(["lobby", "active"]),
                 )
             )
-            if int(pvp_count or 0) >= _BET_MAX_CONCURRENT_PVP:
+            if int(pvp_count or 0) >= max_pvp:
                 return {"ok": False, "error": "max_pvp_reached"}
 
             res_deb = await s.execute(
@@ -5029,11 +5037,18 @@ async def join_pvp_betting_lobby(
     tier_policy,
     day_key: str,
     stale_lobby_seconds: int = 300,
+    max_concurrent_pvp: int | None = None,
 ) -> dict:
     """ورود بازیکن به لابی PvP با گارد منقضی‌شدن لابی، سقف ظرفیت و کسر اتمیک."""
     sid = int(session_id)
     uid = int(user_id)
-    min_bet = max(_BET_GLOBAL_MIN_STAKE, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
+    if max_concurrent_pvp is None:
+        from core.economy_settings import get_setting_int as _eco_get_int
+
+        max_pvp = max(1, int(await _eco_get_int("max_concurrent_pvp_per_user")))
+    else:
+        max_pvp = max(1, int(max_concurrent_pvp))
+    min_bet = max(1, _policy_val(tier_policy, "min_bet", _BET_GLOBAL_MIN_STAKE))
     max_bet = _policy_val(tier_policy, "max_bet", 25)
     daily_cap = _policy_val(tier_policy, "daily_net_profit_cap", 120)
     now_utc = utcnow()
@@ -5071,7 +5086,7 @@ async def join_pvp_betting_lobby(
                     )
                 )
             ).scalar_one_or_none()
-            if stat is not None and int(stat.net_profit or 0) >= daily_cap:
+            if daily_cap <= 0 or (stat is not None and int(stat.net_profit or 0) >= daily_cap):
                 return {"ok": False, "error": "daily_cap_reached"}
 
             existing_ent = await s.scalar(
@@ -5118,7 +5133,7 @@ async def join_pvp_betting_lobby(
                 )
                 or 0
             )
-            if pvp_count >= _BET_MAX_CONCURRENT_PVP:
+            if pvp_count >= max_pvp:
                 return {"ok": False, "error": "max_pvp_reached"}
 
             res_deb = await s.execute(

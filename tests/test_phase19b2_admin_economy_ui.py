@@ -213,6 +213,15 @@ def test_dynamic_spec_coverage_and_menus():
                 elif cb.startswith("ae:etog:"):
                     seen_keys.add(cb.removeprefix("ae:etog:"))
 
+        for n in range(1, 7):
+            bt_txt, bt_kb = await ae.build_bet_tier_view(n)
+            _assert_phase17_html_and_bidi(bt_txt, bt_kb, f"ae:bt:{n}")
+            for cb in _flat_cbs(bt_kb):
+                if cb.startswith("ae:ec:"):
+                    seen_keys.add(cb.removeprefix("ae:ec:"))
+                elif cb.startswith("ae:etog:"):
+                    seen_keys.add(cb.removeprefix("ae:etog:"))
+
         assert seen_keys == set(eco_set.ECONOMY_SPECS_BY_KEY.keys())
 
     asyncio.run(_run())
@@ -447,7 +456,11 @@ def test_phase17_html_and_bidi_across_all_new_admin_views():
             t_tr, k_tr = await ae.build_tier_detail_view(slug)
             _assert_phase17_html_and_bidi(t_tr, k_tr, f"ae:t:{slug}")
 
-        for target in ("games", "referrals", "ai_tokens", "missions", "betting", "loyalty_core", "tier:2", "all:adm", "all:ec"):
+        for n in range(1, 7):
+            t_bt, k_bt = await ae.build_bet_tier_view(n)
+            _assert_phase17_html_and_bidi(t_bt, k_bt, f"ae:bt:{n}")
+
+        for target in ("games", "referrals", "ai_tokens", "missions", "betting", "loyalty_core", "tier:2", "btier:2", "all:adm", "all:ec"):
             t_rs, k_rs, _, _ = await ae.build_econ_reset_confirm_view(target)
             _assert_phase17_html_and_bidi(t_rs, k_rs, f"ae:rst:{target}")
 

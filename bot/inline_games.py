@@ -34,6 +34,7 @@ from core import entitlements, loyalty, runtime
 from core.betting_engine import (
     PVP_RAKE_PERCENT,
     BetTierPolicy,
+    bet_policy_from_snapshot,
     build_stake_picker_card,
     get_bet_tier_policy,
     get_session_lock,
@@ -42,7 +43,9 @@ from core.betting_engine import (
     user_level_from_tier_slug,
 )
 from core.economy_config import calc_pvp_rake_and_payout, get_tier_economy, tehran_day_key
-from core.economy_settings import get_setting_int
+from core.economy_settings import get_economy_snapshot, get_setting_int, is_bet_game_enabled_in_snapshot
+
+_BET_GAME_DISABLED_TOAST = "این بازی شرطی موقتاً توسط مدیریت غیرفعال شده است"
 from core.games_engine import (
     GLASS_BRIDGE_MAX_STEPS,
     HILO_MAX_STEPS,
@@ -703,13 +706,14 @@ def render_mines_config_card(
     *,
     tier_order: int = 1,
     owner_gender: str | None = None,
+    econ_snap: dict[str, int] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     owner = sanitize_display_name(owner_name, gender=owner_gender)
-    policy = get_bet_tier_policy(tier_order)
+    policy = bet_policy_from_snapshot(econ_snap, tier_order) if econ_snap is not None else get_bet_tier_policy(tier_order)
     presets: list[int] = list(policy.presets)
-    if balance is not None and int(balance) < presets[0]:
-        for low in (5, 10, 15):
-            if low <= min(int(balance), policy.max_bet) and low not in presets:
+    if balance is not None and presets and int(balance) < presets[0]:
+        for low in (1, 2, 5, 10, 15):
+            if policy.min_bet <= low <= min(int(balance), policy.max_bet) and low not in presets:
                 presets.append(low)
         presets.sort()
     if int(bet) != 0 and not (policy.min_bet <= int(bet) <= policy.max_bet):
@@ -723,12 +727,11 @@ def render_mines_config_card(
 
     l1_hint = ""
     if int(policy.level) == 1:
-        eco1 = get_tier_economy(1)
-        eco2 = get_tier_economy(2)
+        pol2 = bet_policy_from_snapshot(econ_snap, 2) if econ_snap is not None else get_bet_tier_policy(2)
         l1_hint = (
-            f"\n🔒 سقف شرط سطح ۱: <code>{eco1.bet_max:,}</code> و سقف برد "
-            f"<code>{eco1.bet_max_payout:,}</code> سکه (ارتقا به سطح ۲ ← تا "
-            f"<code>{eco2.bet_max:,}</code> / <code>{eco2.bet_max_payout:,}</code>)"
+            f"\n🔒 سقف شرط سطح ۱: <code>{policy.max_bet:,}</code> و سقف برد "
+            f"<code>{policy.max_payout_per_game:,}</code> سکه (ارتقا به سطح ۲ ← تا "
+            f"<code>{pol2.max_bet:,}</code> / <code>{pol2.max_payout_per_game:,}</code>)"
         )
 
     text = (
@@ -1388,6 +1391,7 @@ def _pve_stake_article(
     daily_net_profit: int = 0,
     bot_username: str = "selfer_pro_bot",
     pvp_rake_percent: int | None = None,
+    econ_snap: dict[str, int] | None = None,
 ) -> tuple[str, InlineQueryResultArticle]:
     spec = _PVE_ARTICLE_SPECS[game_type]
     t_card, kb_card = build_stake_picker_card(
@@ -1397,6 +1401,7 @@ def _pve_stake_article(
         daily_net_profit=daily_net_profit,
         bot_username=bot_username,
         pvp_rake_percent=pvp_rake_percent,
+        snapshot=econ_snap,
     )
     art_id = f"{spec['id_prefix']}-{actor['id']}" if actor is not None else f"{spec['id_prefix']}-guest"
     desc = spec["desc"] if actor is not None else "برای شروع بازی شرطی در Xp ثبت‌نام کن"
@@ -1443,6 +1448,7 @@ def _game_articles_for_user(
     daily_bet_net_profit: int = 0,
     bot_username: str = "selfer_pro_bot",
     pvp_rake_percent: int | None = None,
+    econ_snap: dict[str, int] | None = None,
 ) -> list[tuple[str, InlineQueryResultArticle]]:
     items: list[tuple[str, InlineQueryResultArticle]] = []
 
@@ -1494,25 +1500,27 @@ def _game_articles_for_user(
         ),
     ))
 
-    t_mn, kb_mn = render_mines_config_card(
-        db_uid,
-        first_name,
-        bet=0,
-        mines=5,
-        balance=balance,
-        tier_order=tier_order,
-        owner_gender=host_gender,
-    )
-    items.append((
-        "مین مینروب شرطی mines",
-        InlineQueryResultArticle(
-            id=f"gm-mn-{db_uid}",
-            title="💣 مین‌روب شرطی (۵×۵)",
-            description="تک‌نفره • تا ۲۵ برابر شرط 🪙",
-            input_message_content=InputTextMessageContent(t_mn, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
-            reply_markup=kb_mn,
-        ),
-    ))
+    if econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, "mines"):
+        t_mn, kb_mn = render_mines_config_card(
+            db_uid,
+            first_name,
+            bet=0,
+            mines=5,
+            balance=balance,
+            tier_order=tier_order,
+            owner_gender=host_gender,
+            econ_snap=econ_snap,
+        )
+        items.append((
+            "مین مینروب شرطی mines",
+            InlineQueryResultArticle(
+                id=f"gm-mn-{db_uid}",
+                title="💣 مین‌روب شرطی (۵×۵)",
+                description="تک‌نفره • تا ۲۵ برابر شرط 🪙",
+                input_message_content=InputTextMessageContent(t_mn, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+                reply_markup=kb_mn,
+            ),
+        ))
 
     pve_actor = actor if actor is not None else {
         "id": db_uid,
@@ -1522,6 +1530,8 @@ def _game_articles_for_user(
         "tier_slug": {1: "starter", 2: "active", 3: "loyal", 4: "regular", 5: "pro", 6: "vip"}.get(int(tier_order), "starter"),
     }
     for gt in ("blackjack", "hilo", "bridge", "penalty", "roulette"):
+        if econ_snap is not None and not is_bet_game_enabled_in_snapshot(econ_snap, gt):
+            continue
         items.append(
             _pve_stake_article(
                 gt,
@@ -1529,6 +1539,7 @@ def _game_articles_for_user(
                 daily_net_profit=daily_bet_net_profit,
                 bot_username=bot_username,
                 pvp_rake_percent=pvp_rake_percent,
+                econ_snap=econ_snap,
             )
         )
 
@@ -1572,7 +1583,8 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     bal = int(actor.get("loyalty_points") or 0)
     tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
     bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
-    live_rake_pct = await get_setting_int("pvp_rake_percent")
+    econ_snap = await get_economy_snapshot()
+    live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
     articles = _game_articles_for_user(
         db_uid,
         iq.from_user.id,
@@ -1584,6 +1596,7 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
         bot_username=bot_uname,
         pvp_rake_percent=live_rake_pct,
+        econ_snap=econ_snap,
     )
     results = _match_game_articles(articles, iq.query or "")
     await iq.answer(results, cache_time=0, is_personal=True)
@@ -1614,7 +1627,8 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
         bal = int(actor.get("loyalty_points") or 0)
         tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
         bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
-        live_rake_pct = await get_setting_int("pvp_rake_percent")
+        econ_snap = await get_economy_snapshot()
+        live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
         results.extend(
             art
             for _, art in _game_articles_for_user(
@@ -1628,6 +1642,7 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
                 daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
                 bot_username=bot_uname,
                 pvp_rake_percent=live_rake_pct,
+                econ_snap=econ_snap,
             )
         )
 
@@ -1644,25 +1659,46 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
 # ═══════════════════════════════════════════════════
 
 
-def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, InlineKeyboardMarkup] | None:
+def build_games_hub_view(
+    allowed_features: AbstractSet[str],
+    econ_snap: dict[str, int] | None = None,
+) -> tuple[str, InlineKeyboardMarkup] | None:
     if "inline_games" not in allowed_features:
         return None
-    text = (
-        "🎮 <b>بازی‌های گروهی و شرطی داخل چت</b>\n\n"
-        "<blockquote>🪙 سقف روزانه: <code>۱۵۰</code> تا <code>۹۰۰</code> سکه بر اساس سطح</blockquote>\n\n"
-        "▫️ 🕵️ <b>جاسوس کیه؟</b> (۳ تا ۸ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
-        "▫️ 🔥 <b>جرأت یا حقیقت</b> (۲ تا ۱۰ نفر) — میزبان <code>+30</code> • اعضا <code>+20</code> سکه\n"
-        "▫️ 🔴 <b>چهار در یک ردیف</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
-        "▫️ ✂️ <b>سنگ‌کاغذقیچی</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه\n"
-        "▫️ 💣 <b>مین‌روب شرطی</b> (تک‌نفره) — شرط با 🪙 سکه تا ضریب <code>25x</code>\n"
-        "▫️ 🃏 <b>بلک‌جک شرطی (۲۱)</b> (تک‌نفره) — علیه بانک با دوبل و پرداخت ۶:۵\n"
-        "▫️ 📈 <b>بالا یا پایین شرطی</b> (تک‌نفره) — حدس کارت بعدی با ضریب پلکانی\n"
-        "▫️ 🌉 <b>پل شیشه‌ای شرطی</b> (تک‌نفره) — عبور از ۸ پله با برداشت در هر مرحله\n"
-        "▫️ ⚽ <b>پنالتی شرطی</b> (۲ نفره) — شوت و مهار هم‌زمان (۹۰٪ میز برای برنده)\n"
-        "▫️ 🔫 <b>رولت روسی شرطی</b> (۲ تا ۶ نفر) — آخرین بازمانده (۹۰٪ میز برای برنده)\n\n"
-        "💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>، <code>.مین</code>"
+    cap1 = int((econ_snap or {}).get("tier_l1_game_daily_cap", 150))
+    cap6 = int((econ_snap or {}).get("tier_l6_game_daily_cap", 900))
+    rake_pct = max(0, min(50, int((econ_snap or {}).get("pvp_rake_percent", PVP_RAKE_PERCENT))))
+    win_share = 100 - rake_pct
+
+    def _bet_on(gt: str) -> bool:
+        return econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, gt)
+
+    lines = [
+        "🎮 <b>بازی‌های گروهی و شرطی داخل چت</b>\n",
+        f"<blockquote>🪙 سقف روزانه: <code>{cap1:,}</code> تا <code>{cap6:,}</code> سکه بر اساس سطح</blockquote>\n",
+        "▫️ 🕵️ <b>جاسوس کیه؟</b> (۳ تا ۸ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه",
+        "▫️ 🔥 <b>جرأت یا حقیقت</b> (۲ تا ۱۰ نفر) — میزبان <code>+30</code> • اعضا <code>+20</code> سکه",
+        "▫️ 🔴 <b>چهار در یک ردیف</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه",
+        "▫️ ✂️ <b>سنگ‌کاغذقیچی</b> (۲ نفر) — برد <code>+35</code> • میزبانی <code>+20</code> سکه",
+    ]
+    bet_desc_specs = (
+        ("mines", "▫️ 💣 <b>مین‌روب شرطی</b> (تک‌نفره) — شرط با 🪙 سکه تا ضریب <code>25x</code>"),
+        ("blackjack", "▫️ 🃏 <b>بلک‌جک شرطی (۲۱)</b> (تک‌نفره) — علیه بانک با دوبل و پرداخت ۶:۵"),
+        ("hilo", "▫️ 📈 <b>بالا یا پایین شرطی</b> (تک‌نفره) — حدس کارت بعدی با ضریب پلکانی"),
+        ("bridge", "▫️ 🌉 <b>پل شیشه‌ای شرطی</b> (تک‌نفره) — عبور از ۸ پله با برداشت در هر مرحله"),
+        ("penalty", f"▫️ ⚽ <b>پنالتی شرطی</b> (۲ نفره) — شوت و مهار هم‌زمان ({win_share}٪ میز برای برنده)"),
+        ("roulette", f"▫️ 🔫 <b>رولت روسی شرطی</b> (۲ تا ۶ نفر) — آخرین بازمانده ({win_share}٪ میز برای برنده)"),
     )
-    kb = InlineKeyboardMarkup([
+    for gt, line_txt in bet_desc_specs:
+        if _bet_on(gt):
+            lines.append(line_txt)
+
+    cmd_suffix = "، <code>.مین</code>" if _bet_on("mines") else ""
+    lines.append(
+        f"\n💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>{cmd_suffix}"
+    )
+
+    kb_rows: list[list] = [
         [
             styled_button("🕵️ جاسوس کیه؟", switch_inline_query="جاسوس", style="primary"),
             styled_button("🔥 جرأت یا حقیقت", switch_inline_query="جرات", style="primary"),
@@ -1671,21 +1707,29 @@ def build_games_hub_view(allowed_features: AbstractSet[str]) -> tuple[str, Inlin
             styled_button("🔴 چهار در یک ردیف", switch_inline_query="دوز", style="primary"),
             styled_button("✂️ سنگ‌کاغذقیچی", switch_inline_query="سنگ", style="primary"),
         ],
-        [
-            styled_button("💣 مین‌روب (همین چت)", switch_inline_query_current_chat="مین", style="success"),
-            styled_button("🃏 بلک‌جک (همین چت)", switch_inline_query_current_chat="بلک", style="success"),
-        ],
-        [
-            styled_button("📈 بالا یا پایین (همین چت)", switch_inline_query_current_chat="بالا", style="success"),
-            styled_button("🌉 پل شیشه‌ای (همین چت)", switch_inline_query_current_chat="پل", style="success"),
-        ],
-        [
-            styled_button("⚽ پنالتی شرطی (۲ نفره)", switch_inline_query="پنالتی", style="primary"),
-            styled_button("🔫 رولت روسی (۲ تا ۶ نفر)", switch_inline_query="رولت", style="primary"),
-        ],
-        [styled_button("🔙 بازگشت", callback_data="features")],
-    ])
-    return text, kb
+    ]
+    pve_btns: list = []
+    if _bet_on("mines"):
+        pve_btns.append(styled_button("💣 مین‌روب (همین چت)", switch_inline_query_current_chat="مین", style="success"))
+    if _bet_on("blackjack"):
+        pve_btns.append(styled_button("🃏 بلک‌جک (همین چت)", switch_inline_query_current_chat="بلک", style="success"))
+    if _bet_on("hilo"):
+        pve_btns.append(styled_button("📈 بالا یا پایین (همین چت)", switch_inline_query_current_chat="بالا", style="success"))
+    if _bet_on("bridge"):
+        pve_btns.append(styled_button("🌉 پل شیشه‌ای (همین چت)", switch_inline_query_current_chat="پل", style="success"))
+    for i in range(0, len(pve_btns), 2):
+        kb_rows.append(pve_btns[i : i + 2])
+
+    pvp_btns: list = []
+    if _bet_on("penalty"):
+        pvp_btns.append(styled_button("⚽ پنالتی شرطی (۲ نفره)", switch_inline_query="پنالتی", style="primary"))
+    if _bet_on("roulette"):
+        pvp_btns.append(styled_button("🔫 رولت روسی (۲ تا ۶ نفر)", switch_inline_query="رولت", style="primary"))
+    if pvp_btns:
+        kb_rows.append(pvp_btns)
+
+    kb_rows.append([styled_button("🔙 بازگشت", callback_data="features")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
 
 
 # ═══════════════════════════════════════════════════
@@ -2061,7 +2105,8 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 allowed = allowed - {"inline_games"}
         else:
             allowed = frozenset()
-        view = build_games_hub_view(allowed)
+        econ_snap = await get_economy_snapshot()
+        view = build_games_hub_view(allowed, econ_snap=econ_snap)
         if view is None:
             await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
             return
@@ -2565,6 +2610,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             if not isinstance(get_game(gid), MinesGame):
                 await query.answer("⏳ این بازی منقضی شده است؛ یک بازی جدید باز کنید.", show_alert=True)
                 return
+            econ_snap = await get_economy_snapshot()
             async with get_creation_lock(msg_key):
                 old = get_game(gid)
                 if not isinstance(old, MinesGame):
@@ -2576,6 +2622,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         return
                     if not old.finished:
                         await query.answer("این بازی هنوز به پایان نرسیده است.", show_alert=True)
+                        return
+                    if old.bet_amount > 0 and not is_bet_game_enabled_in_snapshot(econ_snap, "mines"):
+                        await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
                         return
                     prev_bet = old.bet_amount
                     prev_mines = old.mines_count
@@ -2597,6 +2646,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 balance=bal,
                 tier_order=tier_order,
                 owner_gender=owner_gender,
+                econ_snap=econ_snap,
             )
             await _safe_edit(query, t_txt, t_kb)
             return
@@ -2610,7 +2660,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.answer("❌ تنظیمات نامعتبر", show_alert=True)
                 return
 
-            if bet not in MINES_BETS or mines not in MINES_COUNTS:
+            if bet < 0 or mines not in MINES_COUNTS:
                 await query.answer("❌ مبلغ شرط یا تعداد مین نامعتبر است.", show_alert=True)
                 return
 
@@ -2619,14 +2669,19 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await query.answer("⛔ فقط شروع‌کننده‌ی این بازی می‌تواند تنظیم کند.", show_alert=True)
                 return
 
+            econ_snap = await get_economy_snapshot()
             tier_order = user_level_from_tier_slug(clicker.get("tier_slug"))
-            policy = get_bet_tier_policy(tier_order)
-            if bet > 0 and not (policy.min_bet <= bet <= policy.max_bet):
-                await query.answer(
-                    f"🔒 سقف شرط مجاز در سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
-                    show_alert=True,
-                )
-                return
+            policy = bet_policy_from_snapshot(econ_snap, tier_order)
+            if bet > 0:
+                if not is_bet_game_enabled_in_snapshot(econ_snap, "mines"):
+                    await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
+                    return
+                if not (policy.min_bet <= bet <= policy.max_bet):
+                    await query.answer(
+                        f"🔒 سقف شرط مجاز در سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
+                        show_alert=True,
+                    )
+                    return
 
             if act == "c":
                 if is_msg_cancelled(msg_key) or get_game_by_msg_key(msg_key) is not None:
@@ -2642,6 +2697,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     balance=bal,
                     tier_order=tier_order,
                     owner_gender=clicker.get("gender"),
+                    econ_snap=econ_snap,
                 )
                 await _safe_edit(query, t_txt, t_kb)
                 return
@@ -2840,14 +2896,14 @@ def _bridge_outcome_toast(g: GlassBridgeGame) -> tuple[str, bool]:
     return f"💥 شیشه شکست! -{g.base_stake:,} سکه", True
 
 
-def _map_pvp_error(err: str, policy: BetTierPolicy) -> str:
+def _map_pvp_error(err: str, policy: BetTierPolicy, max_pvp: int = 2) -> str:
     """تبدیل کد خطای لابی PvP به متن کوتاه ساده فارسی (<= ۲۰۰ کاراکتر، بدون HTML)."""
     mapping = {
         "insufficient_balance": "❌ موجودی سکه کافی نیست.",
         "daily_cap_reached": f"🛑 سقف سود روزانه این سطح ({policy.daily_net_profit_cap:,} سکه) تکمیل شده است.",
         "active_lobby_exists": "⏳ یک میز باز دیگر دارید؛ اول همان را تمام یا لغو کنید.",
         "open_lobby_exists": "⏳ یک میز باز دیگر دارید؛ اول همان را تمام یا لغو کنید.",
-        "max_pvp_reached": "⏳ هم‌زمان حداکثر در ۲ بازی شرطی می‌توانید شرکت کنید.",
+        "max_pvp_reached": f"⏳ هم‌زمان حداکثر در {max(1, int(max_pvp)):,} بازی شرطی می‌توانید شرکت کنید.",
         "duplicate_session": "⏳ این درخواست قبلاً ثبت شده است؛ یک کارت جدید باز کن.",
         "stake_out_of_range": f"🔒 سقف شرط مجاز سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
         "invalid_stake": f"🔒 سقف شرط مجاز سطح شما {policy.min_bet:,} تا {policy.max_bet:,} سکه است.",
@@ -2899,9 +2955,11 @@ async def _settle_pve_game_and_render(
 ) -> None:
     u_now = await db.get_user(actor_tg)
     tier_order = user_level_from_tier_slug((u_now or {}).get("tier_slug"))
-    policy = get_bet_tier_policy(tier_order)
+    econ_snap = await get_economy_snapshot()
+    policy = bet_policy_from_snapshot(econ_snap, tier_order)
+    payout_cap = int(getattr(game_obj, "max_payout_cap", 0) or policy.max_payout_per_game)
     settle_res = await db.settle_pve_session(
-        sid, game_obj.payout, policy.max_payout_per_game, dk
+        sid, game_obj.payout, payout_cap, dk
     )
     game_obj.settled = True
     unregister_fn(sid)
@@ -2955,6 +3013,11 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         game_type = str(parsed["game_type"])
+        econ_snap = await get_economy_snapshot()
+        if not is_bet_game_enabled_in_snapshot(econ_snap, game_type):
+            await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
+            return
+
         if game_type in ("penalty", "roulette"):
             code2 = "pn" if game_type == "penalty" else "rr"
             max_p = 2 if game_type == "penalty" else 6
@@ -2963,10 +3026,11 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             pvp_st_key = f"pvp_st:{actor_tg}:{nonce}"
             pvp_st_lock = get_session_lock(pvp_st_key)
             tier_order = user_level_from_tier_slug(user.get("tier_slug"))
-            policy = get_bet_tier_policy(tier_order)
+            policy = bet_policy_from_snapshot(econ_snap, tier_order)
+            max_pvp = max(1, int(econ_snap.get("max_concurrent_pvp_per_user", 2)))
             dk = tehran_day_key()
             sess_key = f"{code2}:{nonce[:16]}"
-            live_rake_pct = await get_setting_int("pvp_rake_percent")
+            live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
             try:
                 async with pvp_st_lock:
                     lob_res = await db.create_pvp_betting_lobby(
@@ -2979,10 +3043,11 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         dk,
                         max_players=max_p,
                         inline_message_id=getattr(query, "inline_message_id", None),
+                        max_concurrent_pvp=max_pvp,
                     )
                     if not lob_res.get("ok"):
                         await query.answer(
-                            _map_pvp_error(str(lob_res.get("error") or ""), policy),
+                            _map_pvp_error(str(lob_res.get("error") or ""), policy, max_pvp=max_pvp),
                             show_alert=True,
                         )
                         return
@@ -3032,7 +3097,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         st_lock_key = f"{code2}_st:{actor_tg}:{nonce}"
         st_lock = get_session_lock(st_lock_key)
         tier_order = user_level_from_tier_slug(user.get("tier_slug"))
-        policy = get_bet_tier_policy(tier_order)
+        policy = bet_policy_from_snapshot(econ_snap, tier_order)
         dk = tehran_day_key()
         sess_key = f"{code2}:{nonce[:16]}"
 
@@ -3148,8 +3213,13 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
             return
 
+        econ_snap = await get_economy_snapshot()
+        if not is_bet_game_enabled_in_snapshot(econ_snap, game_type):
+            await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
+            return
+
         bet_stat = await db.get_user_daily_bet_stat(actor_tg, tehran_day_key())
-        live_rake_pct = await get_setting_int("pvp_rake_percent")
+        live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
         t_pick, kb_pick = build_stake_picker_card(
             game_type,
             picker_label,
@@ -3157,6 +3227,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             daily_net_profit=int(bet_stat.get("net_profit") or 0),
             bot_username=_resolve_bot_username(context),
             pvp_rake_percent=live_rake_pct,
+            snapshot=econ_snap,
         )
         await query.answer(f"{icon} مبلغ شرط دست جدید را انتخاب کنید.")
         await _safe_edit(query, t_pick, kb_pick)
@@ -3422,10 +3493,19 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
                         return
 
+                    econ_snap = await get_economy_snapshot()
+                    pvp_game_type = "penalty" if code2 == "pn" else "roulette"
+                    if not is_bet_game_enabled_in_snapshot(econ_snap, pvp_game_type):
+                        await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
+                        return
+
                     j_tier = user_level_from_tier_slug(joiner.get("tier_slug"))
-                    j_policy = get_bet_tier_policy(j_tier)
+                    j_policy = bet_policy_from_snapshot(econ_snap, j_tier)
+                    max_pvp = max(1, int(econ_snap.get("max_concurrent_pvp_per_user", 2)))
                     dk = tehran_day_key()
-                    join_res = await db.join_pvp_betting_lobby(sid, actor_tg, j_policy, dk)
+                    join_res = await db.join_pvp_betting_lobby(
+                        sid, actor_tg, j_policy, dk, max_concurrent_pvp=max_pvp
+                    )
                     if not join_res.get("ok"):
                         err = str(join_res.get("error") or "")
                         if err in ("lobby_expired", "lobby_not_open", "not_open", "not_found", "already_settled", "refunded"):
@@ -3438,7 +3518,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             )
                             await _safe_edit(query, t_exp, kb_exp)
                             return
-                        await query.answer(_map_pvp_error(err, j_policy), show_alert=True)
+                        await query.answer(_map_pvp_error(err, j_policy, max_pvp=max_pvp), show_alert=True)
                         return
 
                     # تغییر RAM منحصراً بعد از تایید اتمیک DB

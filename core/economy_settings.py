@@ -150,6 +150,69 @@ def _build_specs() -> tuple[EconomySettingSpec, ...]:
             max_val=50,
             title_fa="درصد کارمزد میزهای PvP",
         ),
+        EconomySettingSpec(
+            key="max_concurrent_pvp_per_user",
+            scope="betting",
+            value_type="int",
+            default_value=2,
+            min_val=1,
+            max_val=10,
+            title_fa="سقف میز PvP هم‌زمان",
+        ),
+        EconomySettingSpec(
+            key="bet_game_mines_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="مین‌روب شرطی",
+        ),
+        EconomySettingSpec(
+            key="bet_game_blackjack_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="بلک‌جک شرطی",
+        ),
+        EconomySettingSpec(
+            key="bet_game_hilo_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="بالا یا پایین شرطی",
+        ),
+        EconomySettingSpec(
+            key="bet_game_bridge_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="پل شیشه‌ای شرطی",
+        ),
+        EconomySettingSpec(
+            key="bet_game_penalty_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="پنالتی شرطی",
+        ),
+        EconomySettingSpec(
+            key="bet_game_roulette_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="رولت روسی شرطی",
+        ),
         # ── Core Loyalty & Prompt Costs (sync with DEFAULT_SYSTEM_SETTINGS) ──
         EconomySettingSpec(
             key="points_per_month",
@@ -287,6 +350,46 @@ def _build_specs() -> tuple[EconomySettingSpec, ...]:
                 title_fa=f"بوست سقف بازی ماموریت روزانه سطح {n} ({eco.title_fa})",
                 tier_order=n,
             ),
+            EconomySettingSpec(
+                key=f"tier_l{n}_bet_min",
+                scope="betting",
+                value_type="int",
+                default_value=int(eco.bet_min),
+                min_val=1,
+                max_val=50000,
+                title_fa=f"حداقل شرط سطح {n} ({eco.title_fa})",
+                tier_order=n,
+            ),
+            EconomySettingSpec(
+                key=f"tier_l{n}_bet_max",
+                scope="betting",
+                value_type="int",
+                default_value=int(eco.bet_max),
+                min_val=1,
+                max_val=50000,
+                title_fa=f"حداکثر شرط سطح {n} ({eco.title_fa})",
+                tier_order=n,
+            ),
+            EconomySettingSpec(
+                key=f"tier_l{n}_bet_max_payout",
+                scope="betting",
+                value_type="int",
+                default_value=int(eco.bet_max_payout),
+                min_val=1,
+                max_val=500000,
+                title_fa=f"سقف برد یک دست سطح {n} ({eco.title_fa})",
+                tier_order=n,
+            ),
+            EconomySettingSpec(
+                key=f"tier_l{n}_bet_daily_profit_cap",
+                scope="betting",
+                value_type="int",
+                default_value=int(eco.bet_daily_net_cap),
+                min_val=0,
+                max_val=500000,
+                title_fa=f"سقف سود خالص روزانه شرط سطح {n} ({eco.title_fa})",
+                tier_order=n,
+            ),
         ])
     return tuple(specs)
 
@@ -296,7 +399,30 @@ ECONOMY_SPECS_BY_KEY: dict[str, EconomySettingSpec] = {s.key: s for s in ECONOMY
 VALID_RESET_SCOPES: frozenset[str] = frozenset(
     {"games", "referrals", "ai_tokens", "missions", "betting", "loyalty_core", "all"}
     | {f"tier:{n}" for n in range(1, 7)}
+    | {f"btier:{n}" for n in range(1, 7)}
 )
+
+_BET_GAME_ENABLED_KEYS: dict[str, str] = {
+    "mines": "bet_game_mines_enabled",
+    "blackjack": "bet_game_blackjack_enabled",
+    "hilo": "bet_game_hilo_enabled",
+    "bridge": "bet_game_bridge_enabled",
+    "penalty": "bet_game_penalty_enabled",
+    "roulette": "bet_game_roulette_enabled",
+}
+
+
+def bet_game_enabled_key(game_type: str) -> str | None:
+    """بازگشت کلید فعال/غیرفعال‌سازی بازی شرطی متناظر با `GAME_CODE_MAP`."""
+    return _BET_GAME_ENABLED_KEYS.get(str(game_type or "").strip().lower())
+
+
+def is_bet_game_enabled_in_snapshot(snapshot: dict[str, int], game_type: str) -> bool:
+    """بررسی همگام فعال‌بودن بازی شرطی از روی snapshot."""
+    key = bet_game_enabled_key(game_type)
+    if key is None:
+        return False
+    return bool(int(snapshot.get(key, 1)))
 
 _RAW_CACHE: tuple[str, int, float, dict[str, str]] | None = None
 
@@ -515,6 +641,39 @@ async def set_economy_setting(key: str, raw_or_int: str | int | bool) -> dict:
     if not ok:
         return {"ok": False, "error": str(parsed), "key": key}
     val = int(parsed)
+    spec = ECONOMY_SPECS_BY_KEY.get(key)
+    if spec is not None and spec.scope == "betting" and spec.tier_order is not None:
+        n = spec.tier_order
+        snap = await get_economy_snapshot()
+        eco = get_tier_economy(n)
+        cur_min = int(snap.get(f"tier_l{n}_bet_min", eco.bet_min))
+        cur_max = int(snap.get(f"tier_l{n}_bet_max", eco.bet_max))
+        cur_max_payout = int(snap.get(f"tier_l{n}_bet_max_payout", eco.bet_max_payout))
+        if key == f"tier_l{n}_bet_min" and val > cur_max:
+            return {
+                "ok": False,
+                "key": key,
+                "error": f"حداقل شرط نمی‌تواند از حداکثر شرط فعلی ({cur_max:,}) بیشتر باشد؛ ابتدا حداکثر شرط را افزایش دهید.",
+            }
+        if key == f"tier_l{n}_bet_max":
+            if val < cur_min:
+                return {
+                    "ok": False,
+                    "key": key,
+                    "error": f"حداکثر شرط نمی‌تواند از حداقل شرط فعلی ({cur_min:,}) کمتر باشد؛ ابتدا حداقل شرط را کاهش دهید.",
+                }
+            if val > cur_max_payout:
+                return {
+                    "ok": False,
+                    "key": key,
+                    "error": f"حداکثر شرط نمی‌تواند از سقف برد یک دست ({cur_max_payout:,}) بیشتر باشد؛ ابتدا سقف برد را افزایش دهید.",
+                }
+        if key == f"tier_l{n}_bet_max_payout" and val < cur_max:
+            return {
+                "ok": False,
+                "key": key,
+                "error": f"سقف برد یک دست نمی‌تواند از حداکثر شرط فعلی ({cur_max:,}) کمتر باشد.",
+            }
     await db.set_system_setting(key, str(val))
     invalidate_economy_cache()
     return {"ok": True, "key": key, "value": val}
@@ -554,6 +713,9 @@ def _keys_for_scope(scope: str) -> list[str] | None:
         return None
     if sc == "all":
         return [s.key for s in ECONOMY_SETTING_SPECS]
+    if sc.startswith("btier:"):
+        t_ord = int(sc.split(":", 1)[1])
+        return [s.key for s in ECONOMY_SETTING_SPECS if s.scope == "betting" and s.tier_order == t_ord]
     if sc.startswith("tier:"):
         t_ord = int(sc.split(":", 1)[1])
         return [s.key for s in ECONOMY_SETTING_SPECS if s.tier_order == t_ord]

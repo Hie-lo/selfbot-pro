@@ -906,7 +906,7 @@ class MinesGame(BaseGameSession):
         if bet == MINES_FREE_BET:
             if not allow_free_play:
                 raise ValueError("بازی آزاد در این مود فعال نیست.")
-        elif bet not in MINES_PAID_BETS:
+        elif bet < 1 or bet > 50000:
             raise ValueError("مبلغ شرط نامعتبر است.")
 
         mines = frozenset(_RNG.sample(range(25), mines_c))

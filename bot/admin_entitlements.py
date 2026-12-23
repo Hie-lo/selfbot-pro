@@ -18,6 +18,7 @@ from bot.texts import t
 from bot.ui_theme import styled_button
 from config import ADMIN_TELEGRAM_ID
 from core import economy_settings, entitlements, loyalty
+from core.betting_engine import bet_policy_from_snapshot
 from core.economy_config import TIER_ECONOMY
 from core.economy_settings import ECONOMY_SPECS_BY_KEY, ECONOMY_SETTING_SPECS, EconomySettingSpec
 from core.feature_registry import get_feature, list_controllable_features
@@ -450,6 +451,7 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
     if 1 <= t_ord <= 6:
         snap, _ = await economy_settings.get_economy_state()
         eco = economy_settings.tier_economy_from_snapshot(snap, t_ord)
+        b_pol = bet_policy_from_snapshot(snap, t_ord)
         mult_pct = int(round(eco.game_reward_mult * 100))
         lines.extend([
             "",
@@ -457,6 +459,7 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
             f"• 🎮 سقف روزانه بازی: <b>{eco.base_game_daily_cap:,}</b> (ضریب: <b>{format_mult_pct(mult_pct)}</b>)",
             f"• 🪙 سقف خرید توکن روزانه: <b>{eco.ai_token_daily_buy_cap:,}</b>",
             f"• 🎯 ماموریت روزانه: <b>{eco.mission_direct_daily:,}</b> سکه + <b>{eco.mission_boost_cap:,}</b> بوست",
+            f"• 🎲 شرط‌بندی: <b>{b_pol.min_bet:,}</b> تا <b>{b_pol.max_bet:,}</b> | برد <b>{b_pol.max_payout_per_game:,}</b> | سود روزانه <b>{b_pol.daily_net_profit_cap:,}</b>",
         ])
         rows.append([
             styled_button(
@@ -655,12 +658,50 @@ async def build_econ_scope_view(scope: str) -> tuple[str, InlineKeyboardMarkup] 
             ])
 
     elif sc == "betting":
-        k = "pvp_rake_percent"
-        lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY[k], snap[k]))
-        lines.append(f"• سهم برنده از مجموع میز: <b>{100 - snap[k]}٪</b>")
+        rake = snap["pvp_rake_percent"]
+        max_pvp = snap["max_concurrent_pvp_per_user"]
+        game_toggles = (
+            ("bet_game_mines_enabled", "مین‌روب"),
+            ("bet_game_blackjack_enabled", "بلک‌جک"),
+            ("bet_game_hilo_enabled", "بالا/پایین"),
+            ("bet_game_bridge_enabled", "پل شیشه‌ای"),
+            ("bet_game_penalty_enabled", "پنالتی"),
+            ("bet_game_roulette_enabled", "رولت روسی"),
+        )
+        on_cnt = sum(1 for gk, _ in game_toggles if snap[gk])
+        lines.append(f"🔥 کارمزد میزهای PvP: <b>{rake}٪</b> (سهم برنده: <b>{100 - rake}٪</b>)")
+        lines.append(f"🪑 سقف میز PvP هم‌زمان: <b>{max_pvp:,}</b> میز")
+        lines.append(f"🎮 وضعیت بازی‌ها: <b>{on_cnt} از ۶ بازی فعال</b>")
+        lines.append("\n<b>— محدودیت شرط‌بندی سطوح —</b>")
+        for n in range(1, 7):
+            fn = _FA_ORDINAL_DIGITS[n]
+            b_pol = bet_policy_from_snapshot(snap, n)
+            lines.append(
+                f"• سطح {fn}: شرط <b>{b_pol.min_bet:,}</b> تا <b>{b_pol.max_bet:,}</b>"
+                f" | برد <b>{b_pol.max_payout_per_game:,}</b> | سود روزانه <b>{b_pol.daily_net_profit_cap:,}</b>"
+            )
+
         rows.append([
-            styled_button(f"🔥 کارمزد سوزانده‌شده میز: {snap[k]}٪", callback_data=f"ae:ec:{k}", style="primary"),
+            styled_button(f"🔥 کارمزد PvP: {rake}٪", callback_data="ae:ec:pvp_rake_percent", style="primary"),
+            styled_button(f"🪑 سقف میز PvP: {max_pvp:,}", callback_data="ae:ec:max_concurrent_pvp_per_user", style="primary"),
         ])
+        for i in range(0, len(game_toggles), 2):
+            pair_btns = []
+            for gk, glbl in game_toggles[i : i + 2]:
+                is_on = bool(snap[gk])
+                pair_btns.append(
+                    styled_button(
+                        f"{'✅' if is_on else '🔴'} {glbl}",
+                        callback_data=f"ae:etog:{gk}",
+                        style="success" if is_on else "danger",
+                    )
+                )
+            rows.append(pair_btns)
+        for i in range(1, 7, 2):
+            rows.append([
+                styled_button(f"🎯 شرط‌بندی سطح {_FA_ORDINAL_DIGITS[i]}", callback_data=f"ae:bt:{i}"),
+                styled_button(f"🎯 شرط‌بندی سطح {_FA_ORDINAL_DIGITS[i + 1]}", callback_data=f"ae:bt:{i + 1}"),
+            ])
 
     elif sc == "loyalty_core":
         loy_btns = [
@@ -691,6 +732,43 @@ async def build_econ_scope_view(scope: str) -> tuple[str, InlineKeyboardMarkup] 
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
+async def build_bet_tier_view(tier_order: int) -> tuple[str, InlineKeyboardMarkup] | None:
+    """نمای اختصاصی تنظیمات شرط‌بندی یک سطح (`ae:bt:<1..6>`)."""
+    try:
+        n = int(tier_order)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= n <= 6):
+        return None
+    eco = TIER_ECONOMY[n]
+    fn = _FA_ORDINAL_DIGITS[n]
+    snap, _ = await economy_settings.get_economy_state()
+    b_pol = bet_policy_from_snapshot(snap, n)
+    presets_txt = "، ".join(f"{p:,}" for p in b_pol.presets)
+
+    text = (
+        f"🎯 <b>تنظیمات شرط‌بندی سطح {fn} ({html.escape(eco.title_fa)})</b>\n\n"
+        f"⬇️ حداقل شرط: <b>{b_pol.min_bet:,} سکه</b>\n"
+        f"⬆️ حداکثر شرط: <b>{b_pol.max_bet:,} سکه</b>\n"
+        f"🏆 سقف برد یک دست: <b>{b_pol.max_payout_per_game:,} سکه</b>\n"
+        f"📈 سقف سود خالص روزانه: <b>{b_pol.daily_net_profit_cap:,} سکه</b>\n"
+        f"🪙 دکمه‌های شرط سریع: <code>{presets_txt}</code>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            styled_button(f"⬇️ حداقل شرط: {b_pol.min_bet:,}", callback_data=f"ae:ec:tier_l{n}_bet_min"),
+            styled_button(f"⬆️ حداکثر شرط: {b_pol.max_bet:,}", callback_data=f"ae:ec:tier_l{n}_bet_max"),
+        ],
+        [
+            styled_button(f"🏆 سقف برد: {b_pol.max_payout_per_game:,}", callback_data=f"ae:ec:tier_l{n}_bet_max_payout"),
+            styled_button(f"📈 سود روزانه: {b_pol.daily_net_profit_cap:,}", callback_data=f"ae:ec:tier_l{n}_bet_daily_profit_cap"),
+        ],
+        [styled_button("♻️ بازگردانی پیش‌فرض شرط‌بندی این سطح", callback_data=f"ae:rst:btier:{n}", style="danger")],
+        [styled_button("🔙 بازگشت به شرط‌بندی", callback_data="ae:es:betting")],
+    ])
+    return text, kb
+
+
 async def _resolve_reset_target(target: str) -> tuple[str, str, str, int, str] | None:
     """بازگشت `(scope, back_cb, title_fa, key_count, safety_note)` برای اهداف مجاز ریست."""
     t_str = str(target or "").strip().lower()
@@ -703,6 +781,21 @@ async def _resolve_reset_target(target: str) -> tuple[str, str, str, int, str] |
             cnt,
             "فقط تنظیمات همین بخش به مقدار پیش‌فرض کارخانه برمی‌گردد.",
         )
+    if t_str.startswith("btier:"):
+        part_n = t_str.split(":", 1)[1]
+        if not part_n.isdigit():
+            return None
+        n = int(part_n)
+        if not (1 <= n <= 6):
+            return None
+        fn = _FA_ORDINAL_DIGITS[n]
+        return (
+            f"btier:{n}",
+            f"ae:bt:{n}",
+            f"تنظیمات شرط‌بندی سطح {fn} ({TIER_ECONOMY[n].title_fa})",
+            4,
+            "فقط ۴ تنظیم شرط‌بندی این سطح بازگردانی می‌شوند؛ سایر قوانین اقتصاد و دارایی کاربران تغییری نمی‌کند.",
+        )
     if t_str.startswith("tier:"):
         part_n = t_str.split(":", 1)[1]
         if not part_n.isdigit():
@@ -714,12 +807,13 @@ async def _resolve_reset_target(target: str) -> tuple[str, str, str, int, str] |
         slug = next((str(tr["slug"]) for tr in tiers if int(tr["sort_order"]) == n), TIER_ECONOMY[n].slug)
         t_title = next((str(tr["title_fa"]) for tr in tiers if int(tr["sort_order"]) == n), TIER_ECONOMY[n].title_fa)
         back_cb = f"ae:t:{slug}" if any(str(tr["slug"]) == slug for tr in tiers) else "ae:tiers"
+        tier_key_cnt = sum(1 for s in ECONOMY_SETTING_SPECS if s.tier_order == n)
         return (
             f"tier:{n}",
             back_cb,
             f"تنظیمات اکونومی سطح «{t_title}»",
-            5,
-            "فقط ۵ تنظیم اکونومی این سطح بازگردانی می‌شوند؛ حداقل امتیاز سطح، جایزه توکن و دسترسی قابلیت‌ها تغییری نمی‌کند.",
+            tier_key_cnt,
+            f"فقط {tier_key_cnt} تنظیم اکونومی این سطح بازگردانی می‌شوند؛ حداقل امتیاز سطح، جایزه توکن و دسترسی قابلیت‌ها تغییری نمی‌کند.",
         )
     if t_str in ("all:adm", "all:ec"):
         back_cb = "admin" if t_str == "all:adm" else "ae:econ"
@@ -758,7 +852,11 @@ async def build_econ_reset_confirm_view(
     return text, kb, scope, back_cb
 
 
-def _build_econ_edit_prompt(spec: EconomySettingSpec, cur_val: int) -> tuple[str, InlineKeyboardMarkup]:
+def _build_econ_edit_prompt(
+    spec: EconomySettingSpec,
+    cur_val: int,
+    return_cb: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
     cur_disp = _format_setting_value_display(spec, cur_val)
     def_disp = _format_setting_value_display(spec, spec.default_value)
     if spec.value_type == "mult_pct":
@@ -769,6 +867,11 @@ def _build_econ_edit_prompt(spec: EconomySettingSpec, cur_val: int) -> tuple[str
         hint = "یکی از مقادیر «روشن / ۱» یا «خاموش / ۰» را بفرستید"
     else:
         hint = f"عدد صحیح بین {spec.min_val:,} تا {spec.max_val:,}"
+    cancel_cb = return_cb or (
+        f"ae:bt:{spec.tier_order}"
+        if spec.scope == "betting" and spec.tier_order is not None
+        else f"ae:es:{spec.scope}"
+    )
     text = (
         f"⚙️ مقدار جدید برای «<b>{html.escape(spec.title_fa)}</b>» را بفرستید:\n"
         f"• مقدار فعلی: <b>{html.escape(cur_disp)}</b>\n"
@@ -777,7 +880,7 @@ def _build_econ_edit_prompt(spec: EconomySettingSpec, cur_val: int) -> tuple[str
         "برای انصراف «<code>لغو</code>» بفرستید یا دکمه‌ی زیر را بزنید."
     )
     kb = InlineKeyboardMarkup([
-        [styled_button("❌ انصراف", callback_data=f"ae:es:{spec.scope}", style="danger")]
+        [styled_button("❌ انصراف", callback_data=cancel_cb, style="danger")]
     ])
     return text, kb
 
@@ -960,6 +1063,12 @@ async def _render_return_cb(return_cb: str) -> tuple[str, InlineKeyboardMarkup]:
         res = await build_econ_scope_view(parts[2])
         if res:
             return res
+    elif len(parts) >= 3 and parts[1] == "bt":
+        bt_ord = _parse_int(parts[2])
+        if bt_ord is not None:
+            res = await build_bet_tier_view(bt_ord)
+            if res:
+                return res
     elif len(parts) >= 2 and parts[1] == "econ":
         return await build_econ_view()
     elif len(parts) >= 3 and parts[1] == "u":
@@ -1210,6 +1319,16 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         await _safe_edit(query, res[0], res[1])
         return
 
+    if action == "bt" and len(parts) == 3:
+        bt_ord = _parse_int(parts[2])
+        res = await build_bet_tier_view(bt_ord) if bt_ord is not None else None
+        if not res:
+            await query.answer("❌ سطح نامعتبر است.", show_alert=True)
+            return
+        await query.answer()
+        await _safe_edit(query, res[0], res[1])
+        return
+
     if action == "etog" and len(parts) == 3:
         key = parts[2]
         spec = ECONOMY_SPECS_BY_KEY.get(key)
@@ -1236,7 +1355,11 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         snap, _ = await economy_settings.get_economy_state()
         cur_val = int(snap.get(rule_key, spec.default_value))
         msg = getattr(query, "message", None)
-        return_cb = f"ae:es:{spec.scope}"
+        return_cb = (
+            f"ae:bt:{spec.tier_order}"
+            if spec.scope == "betting" and spec.tier_order is not None
+            else f"ae:es:{spec.scope}"
+        )
         context.user_data["ae_input"] = {
             "kind": "econ_rule",
             "key": rule_key,
@@ -1249,7 +1372,7 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
             ),
             "message_id": getattr(msg, "message_id", None),
         }
-        prompt_text, cancel_kb = _build_econ_edit_prompt(spec, cur_val)
+        prompt_text, cancel_kb = _build_econ_edit_prompt(spec, cur_val, return_cb=return_cb)
         await query.answer()
         await _safe_edit(query, prompt_text, cancel_kb)
         return
@@ -1585,9 +1708,13 @@ async def handle_ae_text_input(
     if kind == "econ_rule":
         key = str(state.get("key") or state.get("target") or "")
         spec = ECONOMY_SPECS_BY_KEY.get(key)
-        resolved_return_cb = state.get("return_cb") or (
-            f"ae:es:{spec.scope}" if spec is not None else "ae:econ"
-        )
+        if spec is not None and spec.scope == "betting" and spec.tier_order is not None:
+            default_ret = f"ae:bt:{spec.tier_order}"
+        elif spec is not None:
+            default_ret = f"ae:es:{spec.scope}"
+        else:
+            default_ret = "ae:econ"
+        resolved_return_cb = state.get("return_cb") or default_ret
         raw_in = str(getattr(msg, "text", "") or "").strip()
         if raw_in.lower() in ("لغو", "/cancel"):
             context.user_data.pop("ae_input", None)

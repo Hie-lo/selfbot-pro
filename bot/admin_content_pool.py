@@ -447,6 +447,9 @@ async def cb_admin_content_pool(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer("⛔ دسترسی فقط برای ادمین است.", show_alert=True)
         return
 
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("ae_input", None)
+
     data = query.data or ""
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else "menu"
