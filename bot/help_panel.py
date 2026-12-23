@@ -36,6 +36,7 @@ from bot import help_content as H
 from bot.ui_theme import styled_button
 from config import ADMIN_TELEGRAM_ID
 from core import entitlements, runtime
+from core.economy_settings import get_economy_snapshot
 from database import db
 
 logger = logging.getLogger("bot.help")
@@ -74,6 +75,46 @@ async def _resolve_help_access_with_uid(
     except Exception:
         allowed = frozenset()
     return allowed, is_adm, int(db_uid)
+
+
+def _resolve_bot_username(context=None) -> str:
+    raw = (
+        getattr(runtime, "bot_username", None)
+        or getattr(getattr(runtime, "bot", None), "username", None)
+        or getattr(getattr(context, "bot", None), "username", None)
+        or "selfer_pro_bot"
+    )
+    return str(raw).strip().lstrip("@") or "selfer_pro_bot"
+
+
+async def _safe_live_help_context(
+    db_user_id: int | None,
+    *,
+    need_shop: bool = False,
+) -> tuple[dict[str, int] | None, list[tuple[str, str, int]] | None]:
+    """بارگذاری امن تنظیمات زنده اقتصاد و آیتم‌های قفل‌شده (با fallback هنگام عدم راه‌اندازی DB)."""
+    econ_snap: dict[str, int] | None = None
+    point_locked: list[tuple[str, str, int]] | None = None
+    try:
+        econ_snap = await get_economy_snapshot()
+    except Exception:
+        econ_snap = None
+
+    if need_shop and db_user_id is not None:
+        try:
+            raw_items = await entitlements.list_purchasable_features(int(db_user_id))
+            point_locked = [
+                (
+                    str(item.get("feature_key") or ""),
+                    str(item.get("title_fa") or ""),
+                    int(item.get("unlock_point_cost") or 0),
+                )
+                for item in raw_items
+            ]
+        except Exception:
+            point_locked = None
+
+    return econ_snap, point_locked
 
 
 async def _resolve_help_access(tg_id: int) -> tuple[AbstractSet[str], bool]:
@@ -161,9 +202,10 @@ async def cb_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     allowed, is_adm, db_uid = await _resolve_help_access_with_uid(update.effective_user.id)
+    bot_uname = _resolve_bot_username(context)
     await _edit(
         query,
-        H.MAIN_TEXT,
+        H.section_text_for_user("main", allowed, is_admin=is_adm, bot_username=bot_uname),
         help_markup("main", 0, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
     )
 
@@ -171,8 +213,9 @@ async def cb_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/help در چت ربات"""
     allowed, is_adm, db_uid = await _resolve_help_access_with_uid(update.effective_user.id)
+    bot_uname = _resolve_bot_username(context)
     await update.message.reply_text(
-        H.MAIN_TEXT,
+        H.section_text_for_user("main", allowed, is_admin=is_adm, bot_username=bot_uname),
         parse_mode="HTML",
         reply_markup=help_markup("main", 0, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
         link_preview_options=_NO_PREVIEW,
@@ -199,11 +242,12 @@ async def cb_help_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if key == CLOSE_KEY:
         await query.answer()
-        await _edit(query, "📖 راهنمای SelfBot Pro (بسته شد)", _collapsed_markup(owner))
+        await _edit(query, "📖 راهنمای Xp (بسته شد)", _collapsed_markup(owner))
         return
 
     target_tg = owner or query.from_user.id
     allowed, is_adm, db_uid = await _resolve_help_access_with_uid(target_tg)
+    bot_uname = _resolve_bot_username(context)
 
     if key != "main" and (
         key not in H.SECTIONS or not H.is_section_visible(key, allowed, is_admin=is_adm)
@@ -211,15 +255,23 @@ async def cb_help_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
         await _edit(
             query,
-            H.MAIN_TEXT,
+            H.section_text_for_user("main", allowed, is_admin=is_adm, bot_username=bot_uname),
             help_markup("main", owner, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
         )
         return
 
     await query.answer()
+    econ_snap, point_locked = await _safe_live_help_context(db_uid, need_shop=(key == "economy"))
     await _edit(
         query,
-        H.section_text_for_user(key, allowed, is_admin=is_adm),
+        H.section_text_for_user(
+            key,
+            allowed,
+            is_admin=is_adm,
+            econ_snap=econ_snap,
+            bot_username=bot_uname,
+            point_locked_features=point_locked,
+        ),
         help_markup(key, owner, allowed_features=allowed, is_admin=is_adm, db_user_id=db_uid),
     )
 
@@ -243,7 +295,12 @@ async def _allowed_inline(tg_id: int) -> bool:
         return False
 
 
-async def build_inline_help_article(tg_id: int, query_text: str = "") -> InlineQueryResultArticle | None:
+async def build_inline_help_article(
+    tg_id: int,
+    query_text: str = "",
+    *,
+    bot_username: str | None = None,
+) -> InlineQueryResultArticle | None:
     """ساخت آیتم راهنما برای منوی پاپ‌آپ inline (یا None برای کاربر غیرمجاز)."""
     if not await _allowed_inline(tg_id):
         return None
@@ -253,13 +310,23 @@ async def build_inline_help_article(tg_id: int, query_text: str = "") -> InlineQ
     if len(parts) > 1 and (parts[0].lower() == "help"):
         key = H.resolve_section_for_user(parts[1], allowed, is_admin=is_adm) or "main"
 
-    title = "📖 راهنمای SelfBot Pro" if key == "main" else f"📖 {H.section_title(key)}"
+    bot_uname = (bot_username or _resolve_bot_username(None)).strip().lstrip("@") or "selfer_pro_bot"
+    econ_snap, point_locked = await _safe_live_help_context(db_uid, need_shop=(key == "economy"))
+
+    title = "📖 راهنمای Xp" if key == "main" else f"📖 {H.section_title(key)}"
     return InlineQueryResultArticle(
         id=f"help-{key}",
         title=title,
-        description="راهنمای کامل با دکمه‌های شیشه‌ای",
+        description="راهنمای کامل Xp با دکمه‌های شیشه‌ای",
         input_message_content=InputTextMessageContent(
-            H.section_text_for_user(key, allowed, is_admin=is_adm),
+            H.section_text_for_user(
+                key,
+                allowed,
+                is_admin=is_adm,
+                econ_snap=econ_snap,
+                bot_username=bot_uname,
+                point_locked_features=point_locked,
+            ),
             parse_mode="HTML",
             link_preview_options=_NO_PREVIEW,
         ),
@@ -272,7 +339,8 @@ async def inline_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not iq:
         return
 
-    result = await build_inline_help_article(iq.from_user.id, iq.query or "")
+    bot_uname = _resolve_bot_username(context)
+    result = await build_inline_help_article(iq.from_user.id, iq.query or "", bot_username=bot_uname)
     if result is None:
         await iq.answer([], cache_time=60, is_personal=True)
         return

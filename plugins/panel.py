@@ -190,13 +190,18 @@ class PanelPlugin(BasePlugin):
                 return
             allowed, is_adm = await self._panel_access()
             arg = (event.pattern_match.group(1) or "").strip()
+            bot_uname = (
+                getattr(runtime, "bot_username", None)
+                or getattr(getattr(runtime, "bot", None), "username", None)
+                or "selfer_pro_bot"
+            )
             key = "main"
             if arg:
                 key = H.resolve_section_for_user(arg, allowed, is_admin=is_adm)
                 if not key:
                     await event.edit(
-                        f"❓ بخش «{arg[:40]}» پیدا نشد.\n\n"
-                        + H.text_index_for_user(allowed, is_admin=is_adm),
+                        f"❓ بخش «{html.escape(arg[:40])}» پیدا نشد.\n\n"
+                        + H.text_index_for_user(allowed, is_admin=is_adm, bot_username=bot_uname),
                         parse_mode="html",
                     )
                     return
@@ -206,14 +211,47 @@ class PanelPlugin(BasePlugin):
                 return
 
             # حالت متنی (inline mode ربات خاموش است یا در دسترس نیست)
+            econ_snap = None
+            point_locked = None
+            try:
+                from core.economy_settings import get_economy_snapshot
+                econ_snap = await get_economy_snapshot()
+            except Exception:
+                econ_snap = None
+            if key == "economy":
+                try:
+                    raw_items = await entitlements.list_purchasable_features(self.user_id)
+                    point_locked = [
+                        (
+                            str(it.get("feature_key") or ""),
+                            str(it.get("title_fa") or ""),
+                            int(it.get("unlock_point_cost") or 0),
+                        )
+                        for it in raw_items
+                    ]
+                except Exception:
+                    point_locked = None
+
             if key == "main":
-                text = H.text_index_for_user(allowed, is_admin=is_adm)
+                text = H.text_index_for_user(
+                    allowed,
+                    is_admin=is_adm,
+                    econ_snap=econ_snap,
+                    bot_username=bot_uname,
+                )
             else:
                 text = (
-                    H.section_text_for_user(key, allowed, is_admin=is_adm)
+                    H.section_text_for_user(
+                        key,
+                        allowed,
+                        is_admin=is_adm,
+                        econ_snap=econ_snap,
+                        bot_username=bot_uname,
+                        point_locked_features=point_locked,
+                    )
                     + "\n\n──────────────\n📖 فهرست بخش‌ها: <code>.راهنما</code>"
                 )
-            text += f"\n\n<i>⚠️ نسخه‌ی دکمه‌ای در دسترس نبود: {reason}</i>"
+            text += f"\n\n<i>⚠️ نسخه‌ی دکمه‌ای در دسترس نبود: {html.escape(str(reason))}</i>"
             await event.edit(text, parse_mode="html", link_preview=False)
 
         self._add_handler(
