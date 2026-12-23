@@ -146,7 +146,7 @@ def test_economy_config_stdlib_only_and_wiring():
     assert sorted(eco.TIER_ECONOMY.keys()) == [1, 2, 3, 4, 5, 6]
     assert eco.get_tier_economy(0).tier_order == 1
     assert eco.get_tier_economy(99).tier_order == 6
-    assert len(eco.DEFAULT_FEATURE_POINT_LOCKS) == 10
+    assert len(eco.DEFAULT_FEATURE_POINT_LOCKS) == 11
 
     expected_costs = [0, 7000, 2700, 3600, 4800, 6000]
     assert [mp for _, _, _, mp, _ in db.DEFAULT_LOYALTY_TIERS] == expected_costs

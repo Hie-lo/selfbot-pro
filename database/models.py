@@ -906,3 +906,25 @@ class UserMissionProgress(Base):
     updated_at_utc: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
+
+
+class MutedUser(Base):
+    __tablename__ = "muted_users"
+    __table_args__ = (
+        UniqueConstraint("user_id", "chat_id", "target_tg_id", name="uq_muted_user_chat_target"),
+        Index("idx_muted_users_user_chat", "user_id", "chat_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    target_tg_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    target_label: Mapped[str] = mapped_column(
+        String(128), default="", server_default="", nullable=False
+    )
+    chat_title: Mapped[str] = mapped_column(
+        String(128), default="", server_default="", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(TZDateTime, default=utcnow, nullable=False)

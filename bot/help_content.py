@@ -706,6 +706,9 @@ COMMANDS: list[tuple[str, str]] = [
     (".لیست دشمن", "نمایش لیست"),
     (".بکنش", "ریپلای: ارسال پیاپی"),
     (".بس", "توقف ارسال پیاپی"),
+    (".سکوت", "سکوت کاربر در چت/گروه"),
+    (".سکوت حذف", "لغو سکوت کاربر"),
+    (".سکوت لیست", "لیست سکوت‌ها"),
 ]
 
 
@@ -876,7 +879,7 @@ _SECTION_REQUIREMENTS: dict[str, tuple[str, ...] | None] = {
     "fw_speed": ("forward_channel",),
     "fw_cache": ("forward_channel",),
     "fw_fix": ("forward_channel",),
-    "protect": ("anti_delete", "anti_edit", "timed_saver"),
+    "protect": ("anti_delete", "anti_edit", "timed_saver", "mute_user"),
     "anti_delete": ("anti_delete",),
     "anti_edit": ("anti_edit",),
     "timed": ("timed_saver",),
@@ -958,6 +961,9 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".لیست دشمن": "auto_response",
     ".بکنش": "auto_response",
     ".بس": "auto_response",
+    ".سکوت": "mute_user",
+    ".سکوت حذف": "mute_user",
+    ".سکوت لیست": "mute_user",
 }
 
 _ADMIN_HELP_COMMANDS: tuple[tuple[str, str, str], ...] = (

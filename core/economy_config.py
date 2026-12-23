@@ -24,6 +24,7 @@ MINES_PAID_STAKES: tuple[int, ...] = tuple(x for x in MINES_VALID_STAKES if x > 
 
 DEFAULT_FEATURE_POINT_LOCKS: dict[str, int] = {
     "typing_animation": 350,
+    "mute_user": 450,
     "translate": 750,
     "sticker_convert": 900,
     "save_from_link": 1600,

@@ -68,6 +68,7 @@ from database.models import (
     GlobalFeatureFlag,
     LoyaltyTier,
     LoyaltyUpgradeRequest,
+    MutedUser,
     Reminder,
     SavedMessage,
     StorageTarget,
@@ -896,6 +897,40 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v18b_missions", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۵) مهاجرت یک‌باره‌ی Phase 19C-2 (قابلیت سکوت کاربر: قفل سکه‌ای ۴۵۰ در سطح ۲ به بالا)
+        migrated_v10_mute = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v10_mute_user"
+            )
+        )
+        if migrated_v10_mute != "1":
+            mute_cost = int(DEFAULT_FEATURE_POINT_LOCKS.get("mute_user", 450))
+            await s.execute(
+                sqlite_insert(GlobalFeatureFlag)
+                .values(
+                    feature_key="mute_user",
+                    enabled=True,
+                    is_point_locked=True,
+                    unlock_point_cost=mute_cost,
+                )
+                .on_conflict_do_nothing(index_elements=["feature_key"])
+            )
+            tiers_mute = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            for tr in tiers_mute:
+                feats = _parse_tier_features(tr.features_json)
+                if "mute_user" not in feats:
+                    feats["mute_user"] = int(tr.sort_order) >= 2
+                    tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v10_mute_user", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -5734,3 +5769,70 @@ async def recover_interrupted_betting_sessions(
         "forfeited_stale_pve": forfeited_stale_pve,
         "refunded_coins": refunded_coins,
     }
+
+
+async def add_muted_user(
+    user_id: int,
+    chat_id: int,
+    target_tg_id: int,
+    target_label: str = "",
+    chat_title: str = "",
+) -> bool:
+    """ثبت یا به‌روزرسانی ایمن و idempotent سکوت کاربر در یک چت مشخص."""
+    uid = int(user_id)
+    cid = int(chat_id)
+    tid = int(target_tg_id)
+    lbl = str(target_label or "")[:128]
+    ctitle = str(chat_title or "")[:128]
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(MutedUser)
+            .values(
+                user_id=uid,
+                chat_id=cid,
+                target_tg_id=tid,
+                target_label=lbl,
+                chat_title=ctitle,
+                created_at=utcnow(),
+            )
+            .on_conflict_do_update(
+                index_elements=["user_id", "chat_id", "target_tg_id"],
+                set_={
+                    "target_label": lbl,
+                    "chat_title": ctitle,
+                },
+            )
+        )
+        await s.execute(stmt)
+        return True
+
+
+async def remove_muted_user(
+    user_id: int,
+    chat_id: int,
+    target_tg_id: int,
+) -> bool:
+    """حذف سکوت کاربر در چت مشخص؛ اگر وجود داشت True برمی‌گرداند."""
+    async with _session() as s:
+        res = await s.execute(
+            delete(MutedUser).where(
+                MutedUser.user_id == int(user_id),
+                MutedUser.chat_id == int(chat_id),
+                MutedUser.target_tg_id == int(target_tg_id),
+            )
+        )
+        return bool(res.rowcount and int(res.rowcount) > 0)
+
+
+async def list_muted_users(
+    user_id: int,
+    chat_id: int | None = None,
+) -> list[MutedUser]:
+    """لیست کاربران سایلنت‌شده برای یک اکانت (اختیاری محدود به یک چت)."""
+    async with _session() as s:
+        stmt = select(MutedUser).where(MutedUser.user_id == int(user_id))
+        if chat_id is not None:
+            stmt = stmt.where(MutedUser.chat_id == int(chat_id))
+        stmt = stmt.order_by(MutedUser.id.desc())
+        res = await s.execute(stmt)
+        return list(res.scalars().all())

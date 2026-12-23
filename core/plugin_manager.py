@@ -46,6 +46,7 @@ _PLUGIN_IMPORTS = {
     "NameClockPlugin": ("plugins.name_clock", "NameClockPlugin"),
     "InlineGamesPlugin": ("plugins.inline_games", "InlineGamesPlugin"),
     "ReminderPlugin": ("plugins.reminder", "ReminderPlugin"),
+    "MuteUserPlugin": ("plugins.mute_user", "MuteUserPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -66,6 +67,7 @@ ALWAYS_ON_PLUGINS = {
     "emoji_id": EmojiIdPlugin,
     "inline_games": InlineGamesPlugin,
     "reminder": ReminderPlugin,
+    "mute_user": MuteUserPlugin,
 }
 
 

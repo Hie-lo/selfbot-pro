@@ -51,6 +51,7 @@ FEATURE_NAMES = {
     "name_clock": "🕒 ساعت کنار اسم",
     "inline_games": "🎮 بازی‌های گروهی و شرطی",
     "reminder": "⏰ یادآور هوشمند",
+    "mute_user": "🔇 سکوت کاربر",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -58,7 +59,7 @@ FEATURE_NAMES = {
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
              "forward_channel", "typing_animation", "user_info", "translate",
-             "spam", "ai_prompt", "emoji_id", "inline_games", "reminder"}
+             "spam", "ai_prompt", "emoji_id", "inline_games", "reminder", "mute_user"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -90,6 +91,7 @@ _MANUAL_NAMES = {
     "ساعت کنار اسم": "name_clock",
     "بازی": "inline_games",
     "بازی‌ها": "inline_games",
+    "سکوت": "mute_user",
 }
 
 

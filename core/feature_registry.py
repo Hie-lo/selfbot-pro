@@ -129,6 +129,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("name_clock",),
         help_commands=(".ساعت", ".ساعت روشن", ".ساعت خاموش", ".ساعت فونت"),
     ),
+    "mute_user": FeatureMeta(
+        key="mute_user",
+        title_fa="سکوت کاربر",
+        category="protect",
+        is_core=False,
+        min_default_tier_order=2,
+        plugin_names=("mute_user",),
+        help_commands=(".سکوت", ".سکوت حذف", ".سکوت لیست"),
+    ),
 
     # ── سطح ۳: وفادار (loyal) ──
     "anti_delete": FeatureMeta(

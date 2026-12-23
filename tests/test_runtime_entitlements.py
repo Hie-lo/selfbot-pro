@@ -154,7 +154,7 @@ def test_all_19_features_guarded_in_plugins():
             plugin_key_to_file[m.group(1)] = (fpath, src)
 
     controllable = list_controllable_features()
-    assert len(controllable) == 20
+    assert len(controllable) == 21
     for feat in controllable:
         assert feat.key in plugin_key_to_file, f"No plugin file found for {feat.key}"
         fpath, src = plugin_key_to_file[feat.key]

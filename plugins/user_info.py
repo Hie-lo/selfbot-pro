@@ -365,6 +365,15 @@ class UserInfoPlugin(BasePlugin):
         except Exception:
             pass
 
+        chat_id = getattr(event, "chat_id", None)
+        in_saved_messages = bool(
+            chat_id is not None
+            and (
+                (self._owner_tg and int(chat_id) == int(self._owner_tg))
+                or (self._me_id and int(chat_id) == int(self._me_id))
+            )
+        )
+
         # «.مالک …» → اطلاعات گروه/کانال + مالکش
         verb = raw.split(maxsplit=1)[0].lstrip(".")
         if verb in ("مالک", "مالکین", "owner"):
@@ -372,14 +381,63 @@ class UserInfoPlugin(BasePlugin):
             return
 
         if not body:
-            await self._send_owner(self._usage())
+            if getattr(event, "is_reply", False):
+                reply_msg = None
+                try:
+                    reply_msg = await event.get_reply_message()
+                except Exception as exc:
+                    self.logger.debug(f"get_reply_message failed: {type(exc).__name__}")
+                if reply_msg is not None:
+                    rep_sender = getattr(reply_msg, "sender_id", None)
+                    fwd = getattr(reply_msg, "fwd_from", None)
+                    is_own_msg = bool(
+                        rep_sender is not None
+                        and (
+                            (self._owner_tg and int(rep_sender) == int(self._owner_tg))
+                            or (self._me_id and int(rep_sender) == int(self._me_id))
+                        )
+                    )
+                    if is_own_msg and fwd is not None:
+                        fwd_from_id = getattr(fwd, "from_id", None)
+                        fwd_uid = (
+                            fwd_from_id
+                            if isinstance(fwd_from_id, int)
+                            else getattr(fwd_from_id, "user_id", None)
+                        )
+                        if not isinstance(fwd_uid, int) or fwd_uid <= 0:
+                            await self._send_owner(
+                                "⚠️ اطلاعات فرستنده این پیام فورواردی به‌دلیل تنظیمات حریم خصوصی او مخفی است و آیدی کاربری آن در دسترس نیست.",
+                                in_saved_messages=in_saved_messages,
+                            )
+                            return
+                        body = str(fwd_uid)
+                    else:
+                        if rep_sender is None:
+                            rep_sender = getattr(getattr(reply_msg, "from_id", None), "user_id", None)
+                        if not isinstance(rep_sender, int) or rep_sender <= 0:
+                            await self._send_owner(
+                                "⚠️ فرستنده این پیام یک کانال یا پست ناشناس است و کاربر مشخصی ندارد.",
+                                in_saved_messages=in_saved_messages,
+                            )
+                            return
+                        body = str(rep_sender)
+            elif (
+                getattr(event, "is_private", False)
+                and isinstance(chat_id, int)
+                and chat_id > 0
+                and not in_saved_messages
+            ):
+                body = str(chat_id)
+
+        if not body:
+            await self._send_owner(self._usage(), in_saved_messages=in_saved_messages)
             return
 
         first_word = body.split(maxsplit=1)[0]
 
         # «.کاربر دکمه روشن|خاموش|وضعیت» → دکمه‌های کارت ضدحذف
         if first_word in ("دکمه", "دکمه‌ها", "دکمه ها"):
-            await self._toggle_buttons(body)
+            await self._toggle_buttons(body, in_saved_messages=in_saved_messages)
             return
 
         # «.کاربر سابقه [جست‌وجو|پاکسازی]» → منوی تعاملی کسانی که دیده‌ایم
@@ -390,38 +448,51 @@ class UserInfoPlugin(BasePlugin):
                 n = await db.purge_group_rows(self.user_id)
                 await self._send_owner(
                     f"🧹 <b>{n} ردیف گپ</b> از سابقه پاک شد.\n"
-                    "پیوی‌ها دست‌نخورده ماندند.")
+                    "پیوی‌ها دست‌نخورده ماندند.",
+                    in_saved_messages=in_saved_messages,
+                )
                 return
             page = await self.history_page(0, rest)
-            await self._send_owner(page["text"], kb=self._history_kb(page))
+            await self._send_owner(
+                page["text"],
+                kb=None if in_saved_messages else self._history_kb(page),
+                in_saved_messages=in_saved_messages,
+            )
             return
 
         # «.کاربر بازیابی» → از گزارش‌های ضدحذف، کاربران قدیمی را برگردان
         if first_word in ("بازیابی", "ریکاوری", "recover"):
-            await self._send_owner("🔎 دارم گزارش‌های ضدحذف را می‌خوانم…")
+            await self._send_owner(
+                "🔎 دارم گزارش‌های ضدحذف را می‌خوانم…",
+                in_saved_messages=in_saved_messages,
+            )
             n = await self.recover_reports()
             if not n:
                 await self._send_owner(
                     "📭 چیزی در گزارش‌های ضدحذف پیدا نشد.\n"
                     "اگر پیامِ حذف‌شده‌ای داری، آیدی‌اش را بده:\n"
-                    "<code>.کاربر ‹آیدی›</code>")
+                    "<code>.کاربر ‹آیدی›</code>",
+                    in_saved_messages=in_saved_messages,
+                )
                 return
             page = await self.history_page(0)
             await self._send_owner(
                 f"✅ <b>{n} کاربر</b> از گزارش‌های ضدحذف به سابقه برگشتند "
                 "(با آیدی همان پیام).\n\n" + page["text"],
-                kb=self._history_kb(page))
+                kb=None if in_saved_messages else self._history_kb(page),
+                in_saved_messages=in_saved_messages,
+            )
             return
 
         target, action, payload, deep = self._parse(body)
         if not target:
-            await self._send_owner(self._usage())
+            await self._send_owner(self._usage(), in_saved_messages=in_saved_messages)
             return
 
         res = await self.lookup(target, deep=deep)
 
         if not res.get("ok"):
-            await self._send_card(res, target)
+            await self._send_card(res, target, in_saved_messages=in_saved_messages)
             return
 
         note = ""
@@ -442,7 +513,7 @@ class UserInfoPlugin(BasePlugin):
                     "طرف مقابل هیچ اطلاعی نگرفت." if got.get("ok")
                     else f"❌ پیش‌نویس ساخته نشد: {_esc(got.get('reason'))}")
 
-        await self._send_card(res, target, note=note)
+        await self._send_card(res, target, note=note, in_saved_messages=in_saved_messages)
 
     @staticmethod
     def _parse(body: str) -> tuple[str | None, str | None, str, bool]:
@@ -1547,7 +1618,7 @@ class UserInfoPlugin(BasePlugin):
 
     # ═══════════ کارها (API عمومی برای پنل) ═══════════
 
-    async def _toggle_buttons(self, body: str) -> None:
+    async def _toggle_buttons(self, body: str, *, in_saved_messages: bool = False) -> None:
         """روشن/خاموش کردن دکمه‌های «پیام بده» زیر کارت ضدحذف"""
         from database import db
         rows = {f["feature_name"]: f for f in await db.get_features(self.user_id)}
@@ -1558,19 +1629,27 @@ class UserInfoPlugin(BasePlugin):
         if word in ("روشن", "on", "فعال"):
             cfg["quick_buttons"] = True
             await db.set_feature(self.user_id, "anti_delete", True, cfg)
-            await self._send_owner("✅ دکمه‌های کارت ضدحذف روشن شد. "
-                                   "از این به بعد زیر هر پیام حذف‌شده، "
-                                   "«✉️ پیام بده» و «📂 آماده‌کردن چت» می‌آید.")
+            await self._send_owner(
+                "✅ دکمه‌های کارت ضدحذف روشن شد. "
+                "از این به بعد زیر هر پیام حذف‌شده، "
+                "«✉️ پیام بده» و «📂 آماده‌کردن چت» می‌آید.",
+                in_saved_messages=in_saved_messages,
+            )
         elif word in ("خاموش", "off", "غیرفعال"):
             cfg["quick_buttons"] = False
             await db.set_feature(self.user_id, "anti_delete",
                                  bool(row.get("is_enabled", False)), cfg)
-            await self._send_owner("🔕 دکمه‌های کارت ضدحذف خاموش شد.")
+            await self._send_owner(
+                "🔕 دکمه‌های کارت ضدحذف خاموش شد.",
+                in_saved_messages=in_saved_messages,
+            )
         else:
             state = "روشن ✅" if cfg.get("quick_buttons", True) else "خاموش ❌"
             await self._send_owner(
                 f"🔘 دکمه‌های کارت ضدحذف: <b>{state}</b>\n\n"
-                "<code>.کاربر دکمه روشن</code> · <code>.کاربر دکمه خاموش</code>")
+                "<code>.کاربر دکمه روشن</code> · <code>.کاربر دکمه خاموش</code>",
+                in_saved_messages=in_saved_messages,
+            )
 
     async def display_name(self, uid: int) -> str:
         """نام کاربر از سابقه (برای کارت‌های ضدحذف)"""
@@ -1657,10 +1736,10 @@ class UserInfoPlugin(BasePlugin):
 
     # ═══════════ فرستادن کارت به خودت ═══════════
 
-    async def _send_owner(self, text: str, kb=None) -> bool:
+    async def _send_owner(self, text: str, kb=None, *, in_saved_messages: bool = False) -> bool:
         self._ensure_state()
-        """پیوی ربات کنترلی (فالبک: پیام‌های ذخیره‌شده)"""
-        if self._owner_tg:
+        """پیوی ربات کنترلی (فالبک: پیام‌های ذخیره‌شده؛ اگر در سیو مسیج اجرا شد مستقیماً در همان‌جا)"""
+        if not in_saved_messages and self._owner_tg:
             kwargs = {"reply_markup": kb} if kb is not None else {}
             if await runtime.notify_user(self._owner_tg, text, **kwargs):
                 return True
@@ -1672,7 +1751,14 @@ class UserInfoPlugin(BasePlugin):
             self.logger.error(f"owner notify failed: {e}")
             return False
 
-    async def _send_card(self, info: dict, target: str, note: str = "") -> None:
+    async def _send_card(
+        self,
+        info: dict,
+        target: str,
+        note: str = "",
+        *,
+        in_saved_messages: bool = False,
+    ) -> None:
         from bot.user_panel import card_kb, card_text
 
         payload = dict(info)
@@ -1680,6 +1766,20 @@ class UserInfoPlugin(BasePlugin):
             payload["target"] = target
         photo = payload.pop("photo", None)
         text = card_text(payload, note=note)
+
+        if in_saved_messages:
+            if photo:
+                try:
+                    file_obj = io.BytesIO(photo)
+                    file_obj.name = "profile.jpg"
+                    if len(text) <= 1024:
+                        await self.client.send_file("me", file_obj, caption=text, parse_mode="html")
+                        return
+                    await self.client.send_file("me", file_obj)
+                except Exception as e:  # noqa: BLE001
+                    self.logger.debug(f"saved photo send skipped: {type(e).__name__}: {e}")
+            await self._send_owner(text, kb=None, in_saved_messages=True)
+            return
 
         uid = payload.get("id") if payload.get("ok") else None
         link = payload.get("msg_link")
