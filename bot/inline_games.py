@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -47,7 +48,11 @@ from core.economy_settings import get_economy_snapshot, get_setting_int, is_bet_
 
 _BET_GAME_DISABLED_TOAST = "این بازی شرطی موقتاً توسط مدیریت غیرفعال شده است"
 from core.games_engine import (
+    ESM_FAMIL_CATEGORIES,
+    ESM_FAMIL_MIN_PLAYERS,
     GLASS_BRIDGE_MAX_STEPS,
+    EsmFamilGame,
+    validate_esm_word,
     HILO_MAX_STEPS,
     MINES_BETS,
     MINES_COUNTS,
@@ -99,7 +104,7 @@ logger = logging.getLogger("bot.inline_games")
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 INLINE_GAME_FILTER_PATTERN = re.compile(
-    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|پنالتی|فوتبال|شوت|penalty|pn|رولت|روسی|تفنگ|roulette|rr|شرط)(?:\s|$)",
+    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|اسم(?:\s*فامیل)?|esmfamil|ef|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|پنالتی|فوتبال|شوت|penalty|pn|رولت|روسی|تفنگ|roulette|rr|شرط)(?:\s|$)",
     re.IGNORECASE,
 )
 
@@ -1500,6 +1505,18 @@ def _game_articles_for_user(
         ),
     ))
 
+    t_ef, kb_ef = render_ef_lobby_card("0", host_db_id=db_uid, host_name=first_name, host_gender=host_gender)
+    items.append((
+        "اسم فامیل esmfamil ef",
+        InlineQueryResultArticle(
+            id=f"gm-ef-{db_uid}",
+            title="📝 اسم فامیل (۲ تا ۶ نفر)",
+            description="ورود کلمات در پی‌وی ربات • داوری گروهی 🪙",
+            input_message_content=InputTextMessageContent(t_ef, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+            reply_markup=kb_ef,
+        ),
+    ))
+
     if econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, "mines"):
         t_mn, kb_mn = render_mines_config_card(
             db_uid,
@@ -1695,7 +1712,7 @@ def build_games_hub_view(
 
     cmd_suffix = "، <code>.مین</code>" if _bet_on("mines") else ""
     lines.append(
-        f"\n💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>{cmd_suffix}"
+        f"\n💡 دستورات سلف‌بات: <code>.بازی</code>، <code>.جاسوس</code>، <code>.جرات</code>، <code>.دوز</code>، <code>.سنگ</code>، <code>.اسم فامیل</code>{cmd_suffix}"
     )
 
     kb_rows: list[list] = [
@@ -1706,6 +1723,9 @@ def build_games_hub_view(
         [
             styled_button("🔴 چهار در یک ردیف", switch_inline_query="دوز", style="primary"),
             styled_button("✂️ سنگ‌کاغذقیچی", switch_inline_query="سنگ", style="primary"),
+        ],
+        [
+            styled_button("📝 اسم فامیل (۲-۶ نفر)", switch_inline_query="اسم فامیل", style="primary"),
         ],
     ]
     pve_btns: list = []
@@ -1921,6 +1941,15 @@ async def _get_or_create_lobby_unlocked(
             host_gender=host_gender,
             created_at=now, last_activity_at=now,
         )
+    elif game_type == "ef":
+        g = EsmFamilGame(
+            game_id=gid, msg_key=msg_key, game_type="esm_famil",
+            host_db_id=int(host_db_id), host_tg_id=host_tg, host_name=host_name,
+            host_gender=host_gender,
+            created_at=now, last_activity_at=now,
+            host_id=host_tg,
+            players=[{"id": host_tg, "name": host_name}],
+        )
     else:
         return None, "❌ نوع بازی نامعتبر است."
 
@@ -1949,6 +1978,8 @@ def _render_by_sub(sub: str, g, reward_notes: list[str] | None = None):
         return render_c4_card(g, reward_notes)
     if sub == "rp":
         return render_rps_card(g, reward_notes)
+    if sub == "ef":
+        return render_ef_card(g, reward_notes=reward_notes)
     return "", None
 
 
@@ -1978,6 +2009,846 @@ async def _handle_multiplayer_rematch(query, sub: str, gid: str, msg_key: str, a
     t_txt, t_kb = _render_by_sub(sub, new_g)
     await query.answer("🔁 لابی جدید آماده شد!")
     await _safe_edit(query, t_txt, t_kb)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ۶) اسم فامیل آنلاین (`gm:ef:*` + ورود مرحله‌به‌مرحله در پی‌وی ربات)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def render_ef_lobby_card(
+    gid: str,
+    *,
+    host_db_id: int | None = None,
+    host_name: str = "میزبان",
+    host_gender: str | None = None,
+    players: list[dict] | None = None,
+    timer_seconds: int = 90,
+    total_rounds: int = 1,
+) -> tuple[str, InlineKeyboardMarkup]:
+    plist = list(players) if players else [{"id": 0, "name": host_name}]
+    lines = [
+        "📝 <b>اسم فامیل گروهی (۲ تا ۶ نفر)</b>",
+        "┄┄┄┄┄┄┄┄┄┄",
+        f"👑 میزبان: {sanitize_display_name(plist[0].get('name') or host_name, gender=host_gender if not players else None)}",
+        f"⏱ زمان هر دور: <b>{int(timer_seconds)} ثانیه</b>   •   🔁 تعداد دور: <b>{int(total_rounds)}</b>",
+        "",
+        f"👥 <b>بازیکنان ({len(plist)}/6):</b>",
+    ]
+    for idx, p in enumerate(plist, start=1):
+        nm = sanitize_display_name(p.get("name") or "بازیکن")
+        crown = " 👑" if idx == 1 else ""
+        lines.append(f"  \u200f{idx}. {nm}{crown}")
+    lines.append("\n💡 کلمات در پی‌وی ربات ثبت می‌شوند تا چت شلوغ نشود.")
+
+    suf = f"0:{int(host_db_id or 0)}" if gid == "0" else str(gid)
+    kb = InlineKeyboardMarkup([
+        [
+            styled_button("✋ ورود به بازی", callback_data=f"gm:ef:j:{suf}", style="primary"),
+            styled_button("🚪 خروج", callback_data=f"gm:ef:lv:{suf}"),
+        ],
+        [
+            styled_button(f"⏱ زمان: {int(timer_seconds)}ث", callback_data=f"gm:ef:tm:{suf}"),
+            styled_button(f"🔁 دورها: {int(total_rounds)}", callback_data=f"gm:ef:rd:{suf}"),
+        ],
+        [
+            styled_button("▶️ شروع بازی", callback_data=f"gm:ef:st:{suf}", style="success"),
+            styled_button("❌ لغو بازی", callback_data=f"gm:ef:x:{suf}", style="danger"),
+        ],
+    ])
+    return "\n".join(lines), kb
+
+
+def render_ef_playing_card(
+    g: EsmFamilGame,
+    bot_username: str = "selfer_pro_bot",
+) -> tuple[str, InlineKeyboardMarkup]:
+    rem = max(0, int(round(g.round_deadline - time.monotonic())))
+    uname = (bot_username or "selfer_pro_bot").strip().lstrip("@") or "selfer_pro_bot"
+    lines = [
+        f"📝 <b>اسم فامیل — دور {g.current_round} از {g.total_rounds}</b>",
+        "┄┄┄┄┄┄┄┄┄┄",
+        f"🔤 <b>حرف این دور:</b> « <b>{html.escape(g.current_letter)}</b> »",
+        f"⏳ زمان باقی‌مانده: <b>{rem} ثانیه</b>",
+    ]
+    if g.stop_triggered_by is not None:
+        fin_nm = sanitize_display_name(g.get_player_name(g.stop_triggered_by))
+        lines.append(f"⚡ {fin_nm} تمام شد — تایمر ۱۵ ثانیه‌ای فعال است!")
+    lines.append("\n👥 <b>وضعیت بازیکنان:</b>")
+    for p in g.players:
+        uid = int(p["id"])
+        nm = sanitize_display_name(p.get("name") or "بازیکن")
+        done_cnt = g.answered_count(uid)
+        mark = "🎯 تکمیل" if done_cnt >= len(ESM_FAMIL_CATEGORIES) else f"⏳ {done_cnt}/6"
+        lines.append(f"  • \u200f{nm} — {mark}")
+    lines.append("\n👇 دکمه زیر را بزن و کلمات را در پی‌وی ربات بفرست:")
+
+    kb = InlineKeyboardMarkup([
+        [
+            styled_button(
+                "✍️ ورود کلمات در پی‌وی ربات",
+                url=f"https://t.me/{uname}?start=ef_{g.game_id}",
+                style="primary",
+            )
+        ],
+        [
+            styled_button("🔄 بروزرسانی وضعیت", callback_data=f"gm:ef:rf:{g.game_id}"),
+            styled_button("❌ لغو بازی", callback_data=f"gm:ef:x:{g.game_id}", style="danger"),
+        ],
+    ])
+    return "\n".join(lines), kb
+
+
+def render_ef_round_results_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
+    g.recalculate_round_scores()
+    lines = [
+        f"📊 <b>نتایج دور {g.current_round} از {g.total_rounds} — حرف «{html.escape(g.current_letter)}»</b>",
+        "┄┄┄┄┄┄┄┄┄┄",
+    ]
+    ranked = sorted(
+        g.players,
+        key=lambda p: (-g.round_scores.get(int(p["id"]), 0), -g.total_scores.get(int(p["id"]), 0), int(p["id"])),
+    )
+    lines.append("🏅 <b>امتیاز بازیکنان:</b>")
+    for idx, p in enumerate(ranked, start=1):
+        uid = int(p["id"])
+        nm = sanitize_display_name(p.get("name") or "بازیکن")
+        r_pts = g.round_scores.get(uid, 0)
+        t_pts = g.total_scores.get(uid, 0)
+        lines.append(f"  \u200f{idx}. {nm}: <b>+{r_pts}</b> (کل: {t_pts})")
+
+    lines.append("\n📋 <b>خلاصه کلمات:</b>")
+    for cat_idx, cat_name in enumerate(ESM_FAMIL_CATEGORIES):
+        parts_row: list[str] = []
+        for slot_idx, p in enumerate(g.players):
+            uid = int(p["id"])
+            nm = sanitize_display_name(p.get("name") or "بازیکن", max_len=14)
+            raw_word = (g.submissions.get(uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
+            pts = g.round_word_points.get((cat_idx, uid), 0)
+            if not raw_word:
+                parts_row.append(f"{nm}: —")
+            elif g.is_word_rejected(cat_idx, slot_idx):
+                parts_row.append(f"{nm}: <s>{html.escape(raw_word)}</s> (۰)")
+            else:
+                parts_row.append(f"{nm}: {html.escape(raw_word)} ({pts})")
+        candidate = f"• <b>{html.escape(cat_name)}:</b> " + " · ".join(parts_row)
+        if sum(len(x) + 1 for x in lines) + len(candidate) < 3750:
+            lines.append(candidate)
+
+    rows: list[list] = [
+        [styled_button("🔍 بازبینی و اعتراض", callback_data=f"gm:ef:rev:{g.game_id}", style="primary")]
+    ]
+    if g.current_round < g.total_rounds:
+        rows.append([
+            styled_button(
+                f"➡️ راند بعدی ({g.current_round + 1}/{g.total_rounds})",
+                callback_data=f"gm:ef:nx:{g.game_id}",
+                style="success",
+            )
+        ])
+    else:
+        rows.append([
+            styled_button("🏁 ثبت نتیجه نهایی", callback_data=f"gm:ef:fin:{g.game_id}", style="success")
+        ])
+    return "\n".join(lines)[:3950], InlineKeyboardMarkup(rows)
+
+
+def render_ef_review_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
+    g.recalculate_round_scores()
+    cat_idx = max(0, min(len(ESM_FAMIL_CATEGORIES) - 1, int(g.review_active_cat)))
+    cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    thr = g.rejection_threshold()
+
+    lines = [
+        f"🔍 <b>بازبینی و اعتراض — دسته «{html.escape(cat_name)}»</b>",
+        f"🔤 حرف «{html.escape(g.current_letter)}»  •  حد نصاب رد کلمه: <b>{thr} رای</b>",
+        "┄┄┄┄┄┄┄┄┄┄",
+    ]
+    vote_buttons: list = []
+    for slot_idx, p in enumerate(g.players):
+        uid = int(p["id"])
+        nm = sanitize_display_name(p.get("name") or "بازیکن", max_len=16)
+        raw_word = (g.submissions.get(uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
+        voters = g.dispute_votes.get((cat_idx, slot_idx), set())
+        rejected = g.is_word_rejected(cat_idx, slot_idx)
+        pts = g.round_word_points.get((cat_idx, uid), 0)
+        if not raw_word:
+            lines.append(f"  • \u200f{nm}: <i>خالی / رد شده</i> (۰ امتیاز)")
+        else:
+            w_esc = html.escape(raw_word)
+            if rejected:
+                lines.append(f"  • \u200f{nm}: <s>{w_esc}</s> — ❌ مردود ({len(voters)}/{thr} رای)")
+            else:
+                lines.append(f"  • \u200f{nm}: <b>{w_esc}</b> — {pts} امتیاز (اعتراض: {len(voters)}/{thr})")
+            lbl = f"{'✅' if rejected else '🚫'} {sanitize_plain_name(p.get('name') or 'بازیکن', max_len=10)}: {raw_word[:12]} ({len(voters)}/{thr})"
+            vote_buttons.append(
+                styled_button(lbl[:40], callback_data=f"gm:ef:rv:{g.game_id}:{cat_idx}:{slot_idx}")
+            )
+
+    rows: list[list] = []
+    tab_row_1 = [
+        styled_button(
+            f"• {ESM_FAMIL_CATEGORIES[i]} •" if i == cat_idx else ESM_FAMIL_CATEGORIES[i],
+            callback_data=f"gm:ef:rc:{g.game_id}:{i}",
+            style="primary" if i == cat_idx else None,
+        )
+        for i in range(3)
+    ]
+    tab_row_2 = [
+        styled_button(
+            f"• {ESM_FAMIL_CATEGORIES[i]} •" if i == cat_idx else ESM_FAMIL_CATEGORIES[i],
+            callback_data=f"gm:ef:rc:{g.game_id}:{i}",
+            style="primary" if i == cat_idx else None,
+        )
+        for i in range(3, 6)
+    ]
+    rows.extend([tab_row_1, tab_row_2])
+    for i in range(0, len(vote_buttons), 2):
+        rows.append(vote_buttons[i:i + 2])
+    rows.append([styled_button("✅ بازگشت به نتایج دور", callback_data=f"gm:ef:rdn:{g.game_id}", style="success")])
+    return "\n".join(lines)[:3950], InlineKeyboardMarkup(rows)
+
+
+def render_ef_finished_card(
+    g: EsmFamilGame,
+    reward_notes: list[str] | None = None,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    ranked = g.finalize_match()
+    medals = ("🥇", "🥈", "🥉")
+    lines = [
+        "🏆 <b>پایان بازی اسم فامیل</b>",
+        f"🔁 {g.total_rounds} دور تکمیل شد",
+        "┄┄┄┄┄┄┄┄┄┄",
+    ]
+    for idx, (_uid, name, score) in enumerate(ranked):
+        badge = medals[idx] if idx < 3 else f"{idx + 1}."
+        lines.append(f"  \u200f{badge} {sanitize_display_name(name)} — <b>{score}</b> امتیاز")
+    if reward_notes:
+        lines.append("\n🪙 <b>پاداش وفاداری:</b>")
+        for note in reward_notes:
+            lines.append(f"  • \u200f{note}")
+    return "\n".join(lines)[:3950], None
+
+
+def render_ef_card(
+    g: EsmFamilGame,
+    *,
+    bot_username: str = "selfer_pro_bot",
+    reward_notes: list[str] | None = None,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    if g.status == "lobby":
+        return render_ef_lobby_card(
+            g.game_id,
+            host_db_id=g.host_db_id,
+            host_name=g.host_name,
+            host_gender=g.host_gender,
+            players=g.players,
+            timer_seconds=g.timer_seconds,
+            total_rounds=g.total_rounds,
+        )
+    if g.status == "playing":
+        return render_ef_playing_card(g, bot_username=bot_username)
+    if g.status == "review":
+        return render_ef_review_card(g)
+    if g.status == "round_results":
+        return render_ef_round_results_card(g)
+    if g.status == "finished":
+        return render_ef_finished_card(g, reward_notes=reward_notes)
+    return "❌ این بازی اسم فامیل لغو شده است.", None
+
+
+async def _safe_edit_ef_card(
+    bot,
+    g: EsmFamilGame,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None,
+) -> None:
+    if bot is None:
+        return
+    try:
+        if g.inline_message_id:
+            await bot.edit_message_text(
+                inline_message_id=g.inline_message_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+                link_preview_options=_NO_PREVIEW,
+            )
+        elif g.chat_id is not None and g.message_id is not None:
+            await bot.edit_message_text(
+                chat_id=g.chat_id,
+                message_id=g.message_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+                link_preview_options=_NO_PREVIEW,
+            )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            logger.debug(f"ef card edit skipped: {exc}")
+    except Exception as exc:
+        logger.debug(f"ef card edit error: {exc}")
+
+
+async def _settle_ef_rewards(g: EsmFamilGame) -> list[str]:
+    if g.settled:
+        return []
+    ranked = g.finalize_match()
+    g.settled = True
+    max_score = max((score for _, _, score in ranked), default=0)
+    if max_score <= 0:
+        return ["💤 به دلیل ثبت نشدن امتیاز، سکه‌ای واریز نشد."]
+
+    notes: list[str] = []
+    winners = {uid for uid, _, score in ranked if score == max_score}
+    all_pids = g.player_ids()
+    host_uid = int(g.host_id)
+    for uid, name, _score in ranked:
+        won = uid in winners
+        is_host = uid == host_uid
+        pts = (
+            (loyalty.GAME_REWARD_COMPETITIVE_WIN if won else 0)
+            + (loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0)
+        )
+        opp_key = "|".join(str(pid) for pid in sorted(all_pids) if pid != uid) or None
+        res = await loyalty.grant_game_reward(
+            uid,
+            pts,
+            game_type="esm_famil",
+            won=bool(won),
+            is_host=is_host,
+            is_win=bool(won),
+            host_bonus_portion=loyalty.GAME_REWARD_HOST_COMPLETION if is_host else 0,
+            opponent_key=opp_key,
+        )
+        tag = "برد + میزبانی" if (won and is_host) else ("برد" if won else ("میزبانی" if is_host else "مشارکت"))
+        line = _format_reward_entry(name, res, requested_pts=pts, reason_tag=tag)
+        if line:
+            notes.append(line)
+    return notes
+
+
+async def _ef_timer_loop(bot, g: EsmFamilGame) -> None:
+    round_num = int(g.current_round)
+    try:
+        while True:
+            rem = g.round_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            await asyncio.sleep(rem)
+
+        async with g.lock:
+            if g.status != "playing" or int(g.current_round) != round_num:
+                return
+            if time.monotonic() < g.round_deadline - 0.05:
+                return
+            g.end_round_to_results()
+            t_txt, t_kb = render_ef_round_results_card(g)
+        await _safe_edit_ef_card(bot, g, t_txt, t_kb)
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.debug(f"ef timer loop error: {exc}")
+
+
+def _build_ef_pv_prompt(g: EsmFamilGame, cat_idx: int) -> tuple[str, InlineKeyboardMarkup]:
+    cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    letter_esc = html.escape(g.current_letter)
+    text = (
+        f"📝 <b>اسم فامیل — دور {g.current_round} از {g.total_rounds}</b>\n"
+        f"🔤 حرف این دور: « <b>{letter_esc}</b> »\n"
+        f"📂 دسته <b>{cat_idx + 1} از 6</b>: <b>{html.escape(cat_name)}</b>\n\n"
+        f"✍️ یک کلمه فارسی تک‌خطی با حرف «{letter_esc}» بفرستید:"
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_button("⏭ رد کردن این دسته", callback_data=f"gm:ef:sk:{g.game_id}:{g.current_round}:{cat_idx}")]
+    ])
+    return text, kb
+
+
+async def _after_ef_step(
+    bot,
+    g: EsmFamilGame,
+    tg_uid: int,
+    next_idx: int | None,
+    *,
+    pv_chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE | None = None,
+    bot_username: str = "selfer_pro_bot",
+    reply_msg=None,
+) -> None:
+    if next_idx is not None:
+        p_txt, p_kb = _build_ef_pv_prompt(g, next_idx)
+        if reply_msg is not None:
+            await reply_msg.reply_text(p_txt, reply_markup=p_kb, parse_mode="HTML")
+        elif bot is not None:
+            await bot.send_message(chat_id=pv_chat_id, text=p_txt, reply_markup=p_kb, parse_mode="HTML")
+        return
+
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("ef_input", None)
+
+    if g.is_all_finished():
+        g.end_round_to_results()
+        r_txt, r_kb = render_ef_round_results_card(g)
+        await _safe_edit_ef_card(bot, g, r_txt, r_kb)
+        done_txt = "🎉 تمام ۶ دسته تکمیل شد! همه بازیکنان تمام کردند و نتیجه در گروه نمایش داده شد."
+        if reply_msg is not None:
+            await reply_msg.reply_text(done_txt, parse_mode="HTML")
+        elif bot is not None:
+            await bot.send_message(chat_id=pv_chat_id, text=done_txt, parse_mode="HTML")
+        return
+
+    triggered, rem = g.apply_first_finisher_grace(tg_uid)
+    if triggered and bot is not None:
+        g.cancel_timer()
+        try:
+            g.timer_task = asyncio.create_task(_ef_timer_loop(bot, g))
+        except RuntimeError:
+            pass
+
+    p_card, p_kb = render_ef_playing_card(g, bot_username=bot_username)
+    await _safe_edit_ef_card(bot, g, p_card, p_kb)
+
+    done_txt = "✅ تمام ۶ دسته شما ثبت شد! نتیجه در گروه ثبت گردید و به‌زودی دور تمام می‌شود."
+    if reply_msg is not None:
+        await reply_msg.reply_text(done_txt, parse_mode="HTML")
+    elif bot is not None:
+        await bot.send_message(chat_id=pv_chat_id, text=done_txt, parse_mode="HTML")
+
+    if triggered and bot is not None:
+        fin_nm = sanitize_display_name(g.get_player_name(tg_uid))
+        secs = max(1, int(round(rem)))
+        alert_txt = (
+            f"⚡ بازیکن {fin_nm} کلماتش را تمام کرد!\n"
+            f"⏳ فقط <b>{secs} ثانیه</b> فرصت باقی‌مانده است."
+        )
+        for uid, cid in list(g.pv_chat_ids.items()):
+            if int(uid) == int(tg_uid):
+                continue
+            if g.next_unanswered_index(int(uid)) is None:
+                continue
+            try:
+                await bot.send_message(chat_id=int(cid), text=alert_txt, parse_mode="HTML")
+            except Exception:
+                pass
+
+
+async def handle_esm_famil_deeplink(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    gid: str,
+) -> None:
+    """ورود بازیکن به پی‌وی ربات از طریق لینک `/start ef_<gid>` (باز برای همه بازیکنان حتی مهمان)."""
+    msg = update.effective_message
+    tg_user = update.effective_user
+    chat = update.effective_chat
+    if msg is None or tg_user is None or chat is None:
+        return
+
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
+        context.user_data.pop("profile_input", None)
+
+    g = get_game(str(gid or "").strip())
+    if not isinstance(g, EsmFamilGame):
+        if context and getattr(context, "user_data", None) is not None:
+            context.user_data.pop("ef_input", None)
+        await msg.reply_text("⏳ این بازی پیدا نشد یا منقضی شده است.")
+        return
+
+    tg_uid = int(tg_user.id)
+    actor_name = _actor_name(tg_user)
+    async with g.lock:
+        if g.status != "playing":
+            if context and getattr(context, "user_data", None) is not None:
+                context.user_data.pop("ef_input", None)
+            await msg.reply_text("⏳ این دور بازی در حال حاضر فعال نیست.")
+            return
+        if not g.has_player(tg_uid):
+            await msg.reply_text("⛔ شما در لیست بازیکنان این بازی حضور ندارید.")
+            return
+        g.pv_chat_ids[tg_uid] = int(chat.id)
+        g.update_player_name(tg_uid, actor_name)
+        idx = g.next_unanswered_index(tg_uid)
+        if idx is None:
+            if context and getattr(context, "user_data", None) is not None:
+                context.user_data.pop("ef_input", None)
+            await msg.reply_text("✅ شما تمام ۶ دسته این دور را ثبت کرده‌اید! منتظر پایان دور در گروه بمانید.")
+            return
+        if context and getattr(context, "user_data", None) is not None:
+            context.user_data["ef_input"] = {"gid": g.game_id, "round": int(g.current_round)}
+        p_txt, p_kb = _build_ef_pv_prompt(g, idx)
+        await msg.reply_text(p_txt, reply_markup=p_kb, parse_mode="HTML")
+
+
+async def handle_esm_famil_text_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> bool:
+    """دریافت تک‌کلمه مرحله‌ای در پی‌وی ربات برای اسم فامیل (بدون بررسی اشتراک)."""
+    if not context or getattr(context, "user_data", None) is None:
+        return False
+    state = context.user_data.get("ef_input")
+    if not isinstance(state, dict):
+        return False
+    chat = update.effective_chat
+    msg = update.effective_message
+    tg_user = update.effective_user
+    if chat is None or getattr(chat, "type", None) != "private" or msg is None or tg_user is None:
+        return False
+
+    gid = str(state.get("gid") or "")
+    expected_round = int(state.get("round") or 0)
+    g = get_game(gid)
+    if not isinstance(g, EsmFamilGame):
+        context.user_data.pop("ef_input", None)
+        await msg.reply_text("⏳ مهلت این بازی اسم فامیل به پایان رسیده است.")
+        return True
+
+    tg_uid = int(tg_user.id)
+    bot_username = _resolve_bot_username(context)
+    async with g.lock:
+        if g.status != "playing" or int(g.current_round) != expected_round or not g.has_player(tg_uid):
+            context.user_data.pop("ef_input", None)
+            await msg.reply_text("⏳ مهلت این دور به پایان رسیده است.")
+            return True
+
+        g.pv_chat_ids[tg_uid] = int(chat.id)
+        idx = g.next_unanswered_index(tg_uid)
+        if idx is None:
+            context.user_data.pop("ef_input", None)
+            await msg.reply_text("✅ شما تمام ۶ دسته این دور را تکمیل کرده‌اید.")
+            return True
+
+        raw_text = msg.text or ""
+        ok, cleaned, err = validate_esm_word(raw_text, g.current_letter)
+        if not ok:
+            if err == "multiline":
+                err_txt = "⚠️ ارسال چندخطی یا فله‌ای مجاز نیست؛ لطفاً هر دسته را در یک خط جداگانه بفرستید."
+            elif err == "wrong_letter":
+                err_txt = f"❌ کلمه باید با حرف «<b>{html.escape(g.current_letter)}</b>» شروع شود. دوباره بفرستید یا رد کنید:"
+            elif err in ("invalid_chars", "too_short", "spam_repeat"):
+                err_txt = "❌ لطفاً یک کلمه فارسی معتبر (حداقل ۲ حرف، بدون عدد و حروف انگلیسی) بفرستید:"
+            else:
+                err_txt = "❌ کلمه نامعتبر است؛ دوباره بفرستید یا از دکمه رد کردن استفاده کنید:"
+            await msg.reply_text(err_txt, parse_mode="HTML")
+            return True
+
+        g.submit_word(tg_uid, idx, cleaned)
+        next_idx = g.next_unanswered_index(tg_uid)
+        await _after_ef_step(
+            context.bot,
+            g,
+            tg_uid,
+            next_idx,
+            pv_chat_id=int(chat.id),
+            context=context,
+            bot_username=bot_username,
+            reply_msg=msg,
+        )
+        return True
+
+
+def _capture_ef_msg_coords(g: EsmFamilGame, query) -> None:
+    imid = getattr(query, "inline_message_id", None)
+    if imid:
+        g.inline_message_id = str(imid)
+    elif getattr(query, "message", None) is not None:
+        g.chat_id = int(query.message.chat_id)
+        g.message_id = int(query.message.message_id)
+
+
+async def _handle_ef_callback(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    parts: list[str],
+    msg_key: str,
+    actor_tg: int,
+    actor_name: str,
+) -> None:
+    if len(parts) < 4:
+        await query.answer("❌ دستور نامعتبر", show_alert=True)
+        return
+    act = parts[2]
+    gid_token = parts[3]
+    bot_username = _resolve_bot_username(context)
+
+    if act == "sk" and len(parts) == 6:
+        try:
+            rnum = int(parts[4])
+            cidx = int(parts[5])
+        except ValueError:
+            await query.answer("❌ شناسه نامعتبر", show_alert=True)
+            return
+        g = get_game(gid_token)
+        if not isinstance(g, EsmFamilGame):
+            if context and getattr(context, "user_data", None) is not None:
+                context.user_data.pop("ef_input", None)
+            await query.answer("⏳ این بازی منقضی شده است.", show_alert=False)
+            return
+        async with g.lock:
+            ok, _reason = g.skip_category(actor_tg, rnum, cidx)
+            if not ok:
+                await query.answer("⏳ این مرحله قبلاً ثبت یا رد شده است.", show_alert=False)
+                return
+            cat_name = ESM_FAMIL_CATEGORIES[cidx]
+            pv_cid = int(query.message.chat_id) if getattr(query, "message", None) else int(actor_tg)
+            g.pv_chat_ids[actor_tg] = pv_cid
+            await query.answer(f"⏭ دسته {cat_name} رد شد.")
+            await _safe_edit(query, f"⏭ دسته «<b>{html.escape(cat_name)}</b>» رد شد.", None)
+            next_idx = g.next_unanswered_index(actor_tg)
+            await _after_ef_step(
+                context.bot,
+                g,
+                actor_tg,
+                next_idx,
+                pv_chat_id=pv_cid,
+                context=context,
+                bot_username=bot_username,
+            )
+        return
+
+    # اقدامات لابی (با پشتیبانی ایجاد تنبل روی gid == "0")
+    if act in ("j", "lv", "tm", "rd", "st", "x"):
+        g: EsmFamilGame | None = None
+        is_lazy_token = (gid_token == "0" and len(parts) == 5)
+        if is_lazy_token:
+            try:
+                host_db_id = int(parts[4])
+            except ValueError:
+                await query.answer("❌ شناسه نامعتبر", show_alert=True)
+                return
+            if is_msg_cancelled(msg_key):
+                await query.answer("⏳ این بازی قبلاً لغو شده است.", show_alert=True)
+                return
+            async with get_creation_lock(msg_key):
+                existing = get_game_by_msg_key(msg_key)
+                if isinstance(existing, EsmFamilGame):
+                    g = existing
+                else:
+                    if act == "lv":
+                        await query.answer("شما در این بازی حضور ندارید.", show_alert=False)
+                        return
+                    if act in ("tm", "rd", "st", "x"):
+                        host_user = await db.get_user_by_id(host_db_id)
+                        if host_user is None or int(host_user["telegram_id"]) != actor_tg:
+                            await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
+                            return
+                        if act == "x":
+                            mark_msg_cancelled(msg_key)
+                            await query.answer("بازی لغو شد.")
+                            await _safe_edit(query, "❌ بازی اسم فامیل توسط سازنده لغو شد.", None)
+                            return
+                        if act == "st":
+                            await query.answer("👥 حداقل ۲ بازیکن برای شروع لازم است.", show_alert=True)
+                            return
+                    created, err = await _get_or_create_lobby_unlocked("ef", host_db_id, msg_key)
+                    if err or not isinstance(created, EsmFamilGame):
+                        await query.answer(err or "⛔ امکان ساخت لابی وجود ندارد.", show_alert=True)
+                        return
+                    g = created
+        else:
+            loaded = get_game(gid_token)
+            if not isinstance(loaded, EsmFamilGame):
+                await query.answer("⏳ این بازی منقضی شده است.", show_alert=True)
+                return
+            g = loaded
+
+        async with g.lock:
+            _capture_ef_msg_coords(g, query)
+            if act == "j":
+                g.update_player_name(actor_tg, actor_name)
+                ok, reason = g.add_player(actor_tg, actor_name)
+                if reason == "already_in":
+                    await query.answer("شما از قبل در این لابی هستید.")
+                    if is_lazy_token:
+                        t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+                        await _safe_edit(query, t_txt, t_kb)
+                    return
+                if not ok:
+                    msg = "⛔ ظرفیت لابی تکمیل است (حداکثر ۶ نفر)." if reason == "full" else "⛔ بازی در حال اجراست."
+                    await query.answer(msg, show_alert=True)
+                    return
+                await query.answer("✋ به بازی پیوستید!")
+                t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+                await _safe_edit(query, t_txt, t_kb)
+                return
+
+            if act == "lv":
+                ok, reason = g.remove_player(actor_tg)
+                if not ok:
+                    await query.answer("شما در این بازی حضور ندارید.", show_alert=False)
+                    return
+                if reason == "empty":
+                    mark_msg_cancelled(msg_key)
+                    await query.answer("لابی خالی شد و بازی لغو گردید.")
+                    await _safe_edit(query, "❌ تمام بازیکنان لابی را ترک کردند و بازی لغو شد.", None)
+                    return
+                msg = "🚪 خارج شدید و میزبانی منتقل شد." if reason == "host_transferred" else "🚪 از لابی خارج شدید."
+                await query.answer(msg)
+                t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+                await _safe_edit(query, t_txt, t_kb)
+                return
+
+            if actor_tg != int(g.host_id):
+                await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
+                return
+
+            if act == "tm":
+                if g.status != "lobby":
+                    await query.answer("تغییر زمان فقط در لابی ممکن است.", show_alert=True)
+                    return
+                sec = g.cycle_timer()
+                await query.answer(f"⏱ زمان هر دور: {sec} ثانیه")
+                t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+                await _safe_edit(query, t_txt, t_kb)
+                return
+
+            if act == "rd":
+                if g.status != "lobby":
+                    await query.answer("تغییر تعداد دور فقط در لابی ممکن است.", show_alert=True)
+                    return
+                rds = g.cycle_rounds()
+                await query.answer(f"🔁 تعداد دورها: {rds}")
+                t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+                await _safe_edit(query, t_txt, t_kb)
+                return
+
+            if act == "st":
+                if g.status != "lobby":
+                    await query.answer("بازی قبلاً شروع شده است.", show_alert=True)
+                    return
+                if len(g.players) < ESM_FAMIL_MIN_PLAYERS:
+                    await query.answer("👥 حداقل ۲ بازیکن برای شروع لازم است.", show_alert=True)
+                    return
+                g.start_new_round()
+                try:
+                    g.timer_task = asyncio.create_task(_ef_timer_loop(context.bot, g))
+                except RuntimeError:
+                    pass
+                await query.answer("🚀 بازی شروع شد!")
+                t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+                await _safe_edit(query, t_txt, t_kb)
+                return
+
+            if act == "x":
+                g.status = "cancelled"
+                g.cancel_timer()
+                mark_msg_cancelled(msg_key)
+                await query.answer("بازی لغو شد.")
+                await _safe_edit(query, "❌ بازی اسم فامیل توسط سازنده لغو شد.", None)
+                return
+
+    g = get_game(gid_token)
+    if not isinstance(g, EsmFamilGame):
+        await query.answer("⏳ این بازی منقضی شده است.", show_alert=True)
+        return
+
+    async with g.lock:
+        _capture_ef_msg_coords(g, query)
+        if act == "rf":
+            if g.status == "playing" and time.monotonic() >= g.round_deadline:
+                g.end_round_to_results()
+            g.touch()
+            await query.answer("🔄 وضعیت بروزرسانی شد.")
+            t_txt, t_kb = render_ef_card(g, bot_username=bot_username)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if not g.has_player(actor_tg):
+            await query.answer("⛔ شما در این بازی حضور ندارید.", show_alert=True)
+            return
+
+        if act == "rev":
+            if g.status not in ("round_results", "review"):
+                await query.answer("بازبینی فقط در صفحه نتایج دور ممکن است.", show_alert=True)
+                return
+            g.status = "review"
+            g.review_opened_by = actor_tg
+            g.review_active_cat = 0
+            g.touch()
+            await query.answer("🔍 حالت بازبینی و اعتراض باز شد.")
+            t_txt, t_kb = render_ef_review_card(g)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if act == "rc" and len(parts) == 5:
+            if g.status != "review":
+                await query.answer("حالت بازبینی فعال نیست.", show_alert=True)
+                return
+            try:
+                cidx = int(parts[4])
+            except ValueError:
+                await query.answer("❌ نامعتبر", show_alert=True)
+                return
+            g.review_active_cat = max(0, min(len(ESM_FAMIL_CATEGORIES) - 1, cidx))
+            g.touch()
+            await query.answer()
+            t_txt, t_kb = render_ef_review_card(g)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if act == "rv" and len(parts) == 6:
+            try:
+                cidx = int(parts[4])
+                sidx = int(parts[5])
+            except ValueError:
+                await query.answer("❌ نامعتبر", show_alert=True)
+                return
+            ok, now_voted, _reason = g.toggle_dispute_vote(actor_tg, cidx, sidx)
+            if not ok:
+                await query.answer("⛔ ثبت رای روی این مورد ممکن نیست.", show_alert=True)
+                return
+            await query.answer("🚫 رای اعتراض ثبت شد." if now_voted else "👍 رای اعتراض برداشته شد.")
+            t_txt, t_kb = render_ef_review_card(g)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if act == "rdn":
+            if g.status not in ("review", "round_results"):
+                await query.answer("این دور هنوز به مرحله نتایج نرسیده است.", show_alert=True)
+                return
+            g.status = "round_results"
+            g.recalculate_round_scores()
+            g.touch()
+            await query.answer("✅ بازگشت به نتایج دور.")
+            t_txt, t_kb = render_ef_round_results_card(g)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if act == "nx":
+            if actor_tg != int(g.host_id):
+                await query.answer("⛔ فقط سازنده بازی می‌تواند دور بعد را شروع کند.", show_alert=True)
+                return
+            if g.status not in ("round_results", "review") or g.current_round >= g.total_rounds:
+                await query.answer("دور بعدی وجود ندارد.", show_alert=True)
+                return
+            g.advance_to_next_round()
+            try:
+                g.timer_task = asyncio.create_task(_ef_timer_loop(context.bot, g))
+            except RuntimeError:
+                pass
+            await query.answer(f"➡️ دور {g.current_round} شروع شد!")
+            t_txt, t_kb = render_ef_playing_card(g, bot_username=bot_username)
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+        if act == "fin":
+            if actor_tg != int(g.host_id):
+                await query.answer("⛔ فقط سازنده بازی می‌تواند نتیجه نهایی را ثبت کند.", show_alert=True)
+                return
+            if g.status not in ("round_results", "review") or g.settled:
+                await query.answer("نتیجه نهایی قبلاً ثبت شده یا هنوز آماده نیست.", show_alert=True)
+                return
+            notes = await _settle_ef_rewards(g)
+            t_txt, t_kb = render_ef_finished_card(g, reward_notes=notes)
+            await query.answer("🏁 نتیجه نهایی ثبت شد!")
+            await _safe_edit(query, t_txt, t_kb)
+            return
+
+    await query.answer("❌ دستور نامعتبر", show_alert=True)
 
 
 def _map_pve_start_error(err: str, policy: BetTierPolicy) -> str:
@@ -2302,6 +3173,11 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         t_txt, t_kb = render_spyfall_card(g, notes)
                         await _safe_edit(query, t_txt, t_kb)
                     return
+
+    # ── ۲) اسم فامیل (`gm:ef:...`) ──
+    if sub == "ef":
+        await _handle_ef_callback(query, context, parts, msg_key, actor_tg, actor_name)
+        return
 
     # ── ۲) جرأت یا حقیقت (`gm:td:...`) ──
     if sub == "td":

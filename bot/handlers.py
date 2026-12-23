@@ -117,6 +117,8 @@ from bot.inline_games import (
     INLINE_GAME_FILTER_PATTERN,
     cb_betting_games,
     cb_inline_games,
+    handle_esm_famil_deeplink,
+    handle_esm_famil_text_input,
     inline_game_query,
     inline_popup_launcher,
 )
@@ -263,6 +265,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
         context.user_data.pop("profile_input", None)
+        context.user_data.pop("ef_input", None)
     tg_user = update.effective_user
     existing_user = await db.get_user(tg_user.id)
     was_registered = existing_user is not None
@@ -297,6 +300,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"nickname seed skipped: {exc}")
 
     raw_start_arg = str(args[0] or "").strip() if args else ""
+    if raw_start_arg.startswith("ef_") and len(raw_start_arg) > 3:
+        if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
+            return
+        await handle_esm_famil_deeplink(update, context, raw_start_arg[3:])
+        return
     if raw_start_arg in ("shop", "profile") or raw_start_arg.startswith("shop_"):
         if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
             return
@@ -361,6 +369,7 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("bc_draft", None)
         context.user_data.pop("cp_input", None)
         context.user_data.pop("profile_input", None)
+        context.user_data.pop("ef_input", None)
     await query.answer()
     user = await get_or_create_user(update)
     text, markup = await render_main_menu_for_user(update.effective_user, user)
@@ -1228,6 +1237,10 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
 
     # اولویت ۷: ورودی متنی ویرایش پروفایل کاربری (فقط وقتی هیچ state اولویت‌دارتری فعال نیست)
+    if context.user_data.get("ef_input") and not context.user_data.get("awaiting_receipt"):
+        if await handle_esm_famil_text_input(update, context):
+            return
+
     if context.user_data.get("profile_input") and not context.user_data.get("awaiting_receipt"):
         if await handle_profile_input(update, context):
             return
@@ -1894,6 +1907,9 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if context.user_data.get("bc_draft"):
             if (cb and not (cb.data or "").startswith("bc:")) or is_slash:
                 context.user_data.pop("bc_draft", None)
+        if context.user_data.get("ef_input"):
+            if (cb and not (cb.data or "").startswith("gm:ef:")) or is_slash:
+                context.user_data.pop("ef_input", None)
         if context.user_data.get("profile_input"):
             if (cb and not (cb.data or "").startswith("pf:")) or is_slash:
                 context.user_data.pop("profile_input", None)

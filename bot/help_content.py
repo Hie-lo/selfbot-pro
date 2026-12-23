@@ -432,7 +432,7 @@ SECTIONS: dict[str, dict] = {
             "❤️ <b>انیمیشن:</b> <code>.قلب</code> (۱ تا ۶) و <code>.گربه</code>\n"
             "✍️ <b>تایپ:</b> <code>.بنویس سلام</code>\n"
             "🔁 <b>اسپم:</b> <code>.اسپم 5 سلام</code> / <code>.spam 5 hi</code> (حداکثر ۱۰۰ بار)\n"
-            "🎮 <b>بازی‌ها:</b> <code>.بازی</code> · <code>.جاسوس</code> · <code>.جرات</code> / <code>.حقیقت</code> · <code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.مین</code>\n"
+            "🎮 <b>بازی‌ها:</b> <code>.بازی</code> · <code>.جاسوس</code> · <code>.جرات</code> / <code>.حقیقت</code> · <code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.اسم فامیل</code> · <code>.مین</code>\n"
             "👇 برای دیدن ۶ بازی شرطی و قوانین اسکرو، بخش «🎲 بازی‌های شرطی و قوانین» را باز کن."
         ),
     },
@@ -545,6 +545,7 @@ COMMANDS: list[tuple[str, str]] = [
     (".جرات / .حقیقت", "جرأت یا حقیقت"),
     (".دوز", "چهار در ردیف"),
     (".سنگ / .دوئل", "سنگ کاغذ قیچی"),
+    (".اسم فامیل", "اسم فامیل گروهی"),
     (".مین", "مین‌روب شرطی"),
     ("هوش مصنوعی", ""),
     (".ai / .پرامپت ‹سوال›", "پرامپت، ویکی‌پدیا و .پرامپت جدید"),
@@ -793,6 +794,7 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".جرات / .حقیقت": "inline_games",
     ".دوز": "inline_games",
     ".سنگ / .دوئل": "inline_games",
+    ".اسم فامیل": "inline_games",
     ".مین": "inline_games",
     ".ai / .پرامپت ‹سوال›": "ai_prompt",
     ".ai روشن / .ai خاموش": "ai_reply",
@@ -1017,7 +1019,7 @@ def _render_fun_section(
         blocks.append(
             "🎮 <b>بازی‌های گروهی و شرطی (🪙 سکه)</b>\n"
             "<code>.بازی</code> · <code>.جاسوس</code> · <code>.جرات</code> / <code>.حقیقت</code> · "
-            "<code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.مین</code>\n"
+            "<code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.اسم فامیل</code> · <code>.مین</code>\n"
             f"با تایپ {handle} در هر چت هم مستقیماً منوی بازی‌ها باز می‌شود. جزئیات ۶ بازی شرطی را در «🎲 بازی‌های شرطی و قوانین» ببین."
         )
     return "\n\n".join(blocks)

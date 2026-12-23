@@ -25,6 +25,8 @@ _CMD_TO_QUERY: dict[str, str] = {
     "سنگ": "سنگ",
     "دوئل": "سنگ",
     "مین": "مین",
+    "اسم": "اسم فامیل",
+    "اسمفامیل": "اسم فامیل",
 }
 
 _GAME_USAGE_FALLBACK = (
@@ -130,7 +132,7 @@ class InlineGamesPlugin(BasePlugin):
         self._add_handler(
             _on_game_cmd,
             events.NewMessage(
-                pattern=r"^\.(بازی|جاسوس|جرات|حقیقت|دوز|سنگ|دوئل|مین)(?:\s|$)",
+                pattern=r"^\.(بازی|جاسوس|جرات|حقیقت|دوز|سنگ|دوئل|مین|اسم\s+فامیل)(?:\s|$)",
                 outgoing=True,
             ),
         )

@@ -98,7 +98,7 @@ FEATURES: dict[str, FeatureMeta] = {
         is_core=False,
         min_default_tier_order=1,
         plugin_names=("inline_games",),
-        help_commands=(".بازی", ".جاسوس", ".جرات", ".حقیقت", ".دوز", ".سنگ", ".دوئل", ".مین"),
+        help_commands=(".بازی", ".جاسوس", ".جرات", ".حقیقت", ".دوز", ".سنگ", ".دوئل", ".مین", ".اسم فامیل"),
     ),
 
     # ── سطح ۲: فعال (active) ──

@@ -559,7 +559,7 @@ class PanelPlugin(BasePlugin):
         self._add_handler(
             games_off_launcher,
             events.NewMessage(
-                pattern=r"^\.(بازی|جاسوس|جرات|حقیقت|دوز|سنگ|دوئل|مین)(?:\s|$)",
+                pattern=r"^\.(بازی|جاسوس|جرات|حقیقت|دوز|سنگ|دوئل|مین|اسم\s+فامیل)(?:\s|$)",
                 outgoing=True,
             ),
         )

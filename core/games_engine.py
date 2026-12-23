@@ -2189,6 +2189,423 @@ def get_creation_lock(msg_key: str) -> asyncio.Lock:
     return lock
 
 
+import re as _re
+
+ESM_FAMIL_CATEGORIES: tuple[str, ...] = ("اسم", "فامیل", "شهر", "میوه", "حیوان", "اشیا")
+ESM_FAMIL_LETTERS: tuple[str, ...] = (
+    "ا", "ب", "پ", "ت", "ج", "چ", "ح", "خ", "د", "ر", "ز", "س", "ش",
+    "ص", "ع", "ف", "ق", "ک", "گ", "ل", "م", "ن", "و", "ه", "ی",
+)
+ESM_FAMIL_TIMER_OPTIONS: tuple[int, ...] = (60, 90, 120)
+ESM_FAMIL_ROUND_OPTIONS: tuple[int, ...] = (1, 3)
+ESM_FAMIL_MIN_PLAYERS: int = 2
+ESM_FAMIL_MAX_PLAYERS: int = 6
+ESM_FAMIL_GRACE_SECONDS: float = 15.0
+
+_ESM_CHAR_MAP = str.maketrans({
+    "ي": "ی",
+    "ى": "ی",
+    "ك": "ک",
+    "ة": "ه",
+    "أ": "ا",
+    "إ": "ا",
+    "ٱ": "ا",
+    "ؤ": "و",
+})
+_ESM_KEY_EXTRA_MAP = str.maketrans({
+    "آ": "ا",
+    "ئ": "ی",
+    "ء": "",
+})
+_ESM_LETTER_HEAD_MAP = {
+    "آ": "ا",
+    "أ": "ا",
+    "إ": "ا",
+    "ٱ": "ا",
+    "ي": "ی",
+    "ى": "ی",
+    "ك": "ک",
+}
+_ESM_DIACRITICS_RE = _re.compile(r"[\u064b-\u065f\u0670\u0640\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_ESM_ALLOWED_WORD_RE = _re.compile(
+    r"^[آابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیءأإؤئ\s\u200c]+$"
+)
+_ESM_TRIPLE_REPEAT_RE = _re.compile(r"(.)\1\1")
+
+
+def normalize_esm_word(raw: str) -> str:
+    """نرمال‌سازی متن کلمه فارسی برای نمایش و اعتبارسنجی (حفظ آ و فاصله/نیم‌فاصله تمیز)."""
+    text = str(raw or "")
+    text = _ESM_DIACRITICS_RE.sub("", text)
+    text = text.translate(_ESM_CHAR_MAP)
+    text = _re.sub(r"[\t ]+", " ", text).strip()
+    text = _re.sub(r"\u200c+", "\u200c", text)
+    return text
+
+
+def esm_compare_key(word: str) -> str:
+    """کلید مقایسه یکسان‌ساز برای تشخیص کلمات تکراری (مثل آب سیب / آب‌سیب / اب سیب)."""
+    cleaned = normalize_esm_word(word)
+    cleaned = _re.sub(r"[\s\u200c]+", "", cleaned)
+    cleaned = cleaned.translate(_ESM_KEY_EXTRA_MAP)
+    return cleaned
+
+
+def validate_esm_word(raw: str, target_letter: str) -> tuple[bool, str, str]:
+    """اعتبارسنجی ضدهرزنامه و تطابق حرف اول کلمه ارسالی در اسم‌فامیل."""
+    raw_str = str(raw or "")
+    if "\n" in raw_str or "\r" in raw_str:
+        return False, "", "multiline"
+
+    cleaned = normalize_esm_word(raw_str)
+    if not cleaned:
+        return False, "", "empty"
+
+    if not _ESM_ALLOWED_WORD_RE.fullmatch(cleaned):
+        return False, "", "invalid_chars"
+
+    compact = _re.sub(r"[\s\u200c]+", "", cleaned)
+    if len(compact) < 2:
+        return False, "", "too_short"
+    if len(cleaned) > 40 or len(compact) > 32:
+        return False, "", "too_long"
+
+    compact_key = compact.translate(_ESM_KEY_EXTRA_MAP)
+    if len(set(compact_key)) < 2 or _ESM_TRIPLE_REPEAT_RE.search(compact_key):
+        return False, "", "spam_repeat"
+
+    first_ch = _ESM_LETTER_HEAD_MAP.get(cleaned[0], cleaned[0])
+    target_norm = _ESM_LETTER_HEAD_MAP.get(target_letter, target_letter)
+    if first_ch != target_norm:
+        return False, "", "wrong_letter"
+
+    return True, cleaned, "ok"
+
+
+@dataclass
+class EsmFamilGame(BaseGameSession):
+    timer_seconds: int = 90
+    total_rounds: int = 1
+    current_round: int = 1
+    status: str = "lobby"  # lobby | playing | round_results | review | finished | cancelled
+    players: list[dict[str, Any]] = field(default_factory=list)
+    inline_message_id: str | None = None
+    chat_id: int | None = None
+    message_id: int | None = None
+    current_letter: str = ""
+    used_letters: list[str] = field(default_factory=list)
+    round_deadline: float = 0.0
+    round_started_at: float = 0.0
+    stop_triggered_by: int | None = None
+    timer_task: asyncio.Task | None = field(default=None, repr=False, compare=False)
+    submissions: dict[int, list[str | None]] = field(default_factory=dict)
+    finished_players: list[int] = field(default_factory=list)
+    pv_chat_ids: dict[int, int] = field(default_factory=dict)
+    review_active_cat: int = 0
+    review_opened_by: int | None = None
+    dispute_votes: dict[tuple[int, int], set[int]] = field(default_factory=dict)
+    prior_scores: dict[int, int] = field(default_factory=dict)
+    round_scores: dict[int, int] = field(default_factory=dict)
+    round_word_points: dict[tuple[int, int], int] = field(default_factory=dict)
+    total_scores: dict[int, int] = field(default_factory=dict)
+    settled: bool = False
+    max_players: int = ESM_FAMIL_MAX_PLAYERS
+    host_id: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.host_id and self.host_tg_id:
+            self.host_id = int(self.host_tg_id)
+        elif self.host_id and not self.host_tg_id:
+            self.host_tg_id = int(self.host_id)
+        if not self.players and self.host_id:
+            self.players = [{"id": int(self.host_id), "name": str(self.host_name or "میزبان")}]
+        for p in self.players:
+            uid = int(p["id"])
+            self.prior_scores.setdefault(uid, 0)
+            self.total_scores.setdefault(uid, self.prior_scores[uid])
+
+    def cancel_timer(self) -> None:
+        """لغو ایمن تسک تایمر دور فعال بدون لغو خودِ تسک در حال اجرا."""
+        task = self.timer_task
+        self.timer_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    def player_ids(self) -> list[int]:
+        return [int(p["id"]) for p in self.players]
+
+    def has_player(self, uid: int) -> bool:
+        target = int(uid)
+        return any(int(p["id"]) == target for p in self.players)
+
+    def get_player_name(self, uid: int) -> str:
+        target = int(uid)
+        for p in self.players:
+            if int(p["id"]) == target:
+                return str(p.get("name") or "بازیکن")
+        return "بازیکن"
+
+    def update_player_name(self, uid: int, name: str) -> None:
+        clean = str(name or "").strip()
+        if not clean:
+            return
+        target = int(uid)
+        for p in self.players:
+            if int(p["id"]) == target:
+                p["name"] = clean
+                if target == int(self.host_id):
+                    self.host_name = clean
+                return
+
+    def add_player(self, uid: int, name: str) -> tuple[bool, str]:
+        if self.status != "lobby":
+            return False, "not_lobby"
+        uid_int = int(uid)
+        clean_name = str(name or "بازیکن").strip() or "بازیکن"
+        if self.has_player(uid_int):
+            self.update_player_name(uid_int, clean_name)
+            return False, "already_in"
+        if len(self.players) >= self.max_players:
+            return False, "full"
+        self.players.append({"id": uid_int, "name": clean_name})
+        self.prior_scores.setdefault(uid_int, 0)
+        self.total_scores.setdefault(uid_int, self.prior_scores[uid_int])
+        self.touch()
+        return True, "joined"
+
+    def remove_player(self, uid: int) -> tuple[bool, str]:
+        if self.status != "lobby":
+            return False, "not_lobby"
+        uid_int = int(uid)
+        idx = next((i for i, p in enumerate(self.players) if int(p["id"]) == uid_int), -1)
+        if idx < 0:
+            return False, "not_in"
+        self.players.pop(idx)
+        self.prior_scores.pop(uid_int, None)
+        self.round_scores.pop(uid_int, None)
+        self.total_scores.pop(uid_int, None)
+        self.touch()
+        if not self.players:
+            self.status = "cancelled"
+            self.cancel_timer()
+            return True, "empty"
+        if uid_int == int(self.host_id):
+            self.host_id = int(self.players[0]["id"])
+            self.host_tg_id = self.host_id
+            self.host_name = str(self.players[0].get("name") or "میزبان")
+            return True, "host_transferred"
+        return True, "left"
+
+    def cycle_timer(self) -> int:
+        try:
+            idx = ESM_FAMIL_TIMER_OPTIONS.index(self.timer_seconds)
+            self.timer_seconds = ESM_FAMIL_TIMER_OPTIONS[(idx + 1) % len(ESM_FAMIL_TIMER_OPTIONS)]
+        except ValueError:
+            self.timer_seconds = 90
+        self.touch()
+        return self.timer_seconds
+
+    def cycle_rounds(self) -> int:
+        try:
+            idx = ESM_FAMIL_ROUND_OPTIONS.index(self.total_rounds)
+            self.total_rounds = ESM_FAMIL_ROUND_OPTIONS[(idx + 1) % len(ESM_FAMIL_ROUND_OPTIONS)]
+        except ValueError:
+            self.total_rounds = 1
+        self.touch()
+        return self.total_rounds
+
+    def start_new_round(self, now_mono: float | None = None) -> str:
+        self.cancel_timer()
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        available = [ch for ch in ESM_FAMIL_LETTERS if ch not in self.used_letters]
+        if not available:
+            available = list(ESM_FAMIL_LETTERS)
+        letter = secrets.choice(available)
+        self.current_letter = letter
+        self.used_letters.append(letter)
+        self.status = "playing"
+        self.round_started_at = now
+        self.round_deadline = now + float(self.timer_seconds)
+        self.stop_triggered_by = None
+        self.finished_players = []
+        self.pv_chat_ids = {}
+        self.review_active_cat = 0
+        self.review_opened_by = None
+        self.dispute_votes = {}
+        self.round_word_points = {}
+        self.submissions = {
+            int(p["id"]): [None] * len(ESM_FAMIL_CATEGORIES)
+            for p in self.players
+        }
+        self.round_scores = {int(p["id"]): 0 for p in self.players}
+        for p in self.players:
+            uid = int(p["id"])
+            self.prior_scores.setdefault(uid, 0)
+            self.total_scores[uid] = self.prior_scores[uid]
+        self.touch(now)
+        return letter
+
+    def next_unanswered_index(self, uid: int) -> int | None:
+        subs = self.submissions.get(int(uid))
+        if subs is None:
+            return None
+        for idx, val in enumerate(subs):
+            if val is None:
+                return idx
+        return None
+
+    def answered_count(self, uid: int) -> int:
+        subs = self.submissions.get(int(uid)) or []
+        return sum(1 for val in subs if val is not None)
+
+    def submit_word(self, uid: int, cat_idx: int, cleaned_word: str) -> tuple[bool, str]:
+        if self.status != "playing":
+            return False, "not_playing"
+        uid_int = int(uid)
+        subs = self.submissions.get(uid_int)
+        if subs is None or not (0 <= cat_idx < len(ESM_FAMIL_CATEGORIES)):
+            return False, "not_player"
+        if subs[cat_idx] is not None:
+            return False, "already_answered"
+        subs[cat_idx] = cleaned_word
+        self.touch()
+        if self.next_unanswered_index(uid_int) is None and uid_int not in self.finished_players:
+            self.finished_players.append(uid_int)
+        return True, "ok"
+
+    def skip_category(self, uid: int, round_num: int, cat_idx: int) -> tuple[bool, str]:
+        if self.status != "playing":
+            return False, "not_playing"
+        if int(round_num) != int(self.current_round):
+            return False, "stale_round"
+        uid_int = int(uid)
+        subs = self.submissions.get(uid_int)
+        if subs is None or not (0 <= cat_idx < len(ESM_FAMIL_CATEGORIES)):
+            return False, "not_player"
+        if subs[cat_idx] is not None:
+            return False, "already_answered"
+        if self.next_unanswered_index(uid_int) != cat_idx:
+            return False, "stale_step"
+        subs[cat_idx] = ""
+        self.touch()
+        if self.next_unanswered_index(uid_int) is None and uid_int not in self.finished_players:
+            self.finished_players.append(uid_int)
+        return True, "skipped"
+
+    def is_all_finished(self) -> bool:
+        if not self.players:
+            return False
+        return all(self.next_unanswered_index(int(p["id"])) is None for p in self.players)
+
+    def apply_first_finisher_grace(self, uid: int, now_mono: float | None = None) -> tuple[bool, float]:
+        """اعمال تایمر ۱۵ ثانیه‌ای نفر اول؛ هرگز مهلت باقی‌مانده را افزایش نمی‌دهد."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        remaining = max(0.0, self.round_deadline - now)
+        if self.stop_triggered_by is not None:
+            return False, remaining
+        self.stop_triggered_by = int(uid)
+        if remaining > ESM_FAMIL_GRACE_SECONDS:
+            self.round_deadline = now + ESM_FAMIL_GRACE_SECONDS
+            remaining = ESM_FAMIL_GRACE_SECONDS
+        self.touch(now)
+        return True, remaining
+
+    def rejection_threshold(self) -> int:
+        return max(1, ((len(self.players) - 1) // 2) + 1)
+
+    def is_word_rejected(self, cat_idx: int, slot_idx: int) -> bool:
+        voters = self.dispute_votes.get((cat_idx, slot_idx))
+        return bool(voters and len(voters) >= self.rejection_threshold())
+
+    def toggle_dispute_vote(self, voter_uid: int, cat_idx: int, slot_idx: int) -> tuple[bool, bool, str]:
+        if self.status not in ("review", "round_results"):
+            return False, False, "bad_state"
+        voter = int(voter_uid)
+        if not self.has_player(voter):
+            return False, False, "not_player"
+        if not (0 <= cat_idx < len(ESM_FAMIL_CATEGORIES)) or not (0 <= slot_idx < len(self.players)):
+            return False, False, "bad_index"
+        target_uid = int(self.players[slot_idx]["id"])
+        raw_word = (self.submissions.get(target_uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
+        if not raw_word:
+            return False, False, "empty_word"
+        key = (cat_idx, slot_idx)
+        voters = self.dispute_votes.setdefault(key, set())
+        if voter in voters:
+            voters.remove(voter)
+            if not voters:
+                self.dispute_votes.pop(key, None)
+            now_voted = False
+        else:
+            voters.add(voter)
+            now_voted = True
+        self.recalculate_round_scores()
+        self.touch()
+        return True, now_voted, "ok"
+
+    def recalculate_round_scores(self) -> None:
+        """محاسبه کاملاً تکرارپذیر (idempotent) امتیاز دور و کل بر اساس کلمات غیرمردود."""
+        self.round_word_points = {}
+        self.round_scores = {int(p["id"]): 0 for p in self.players}
+
+        for cat_idx in range(len(ESM_FAMIL_CATEGORIES)):
+            buckets: dict[str, list[int]] = {}
+            for slot_idx, p in enumerate(self.players):
+                uid = int(p["id"])
+                raw_word = (self.submissions.get(uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
+                if not raw_word or self.is_word_rejected(cat_idx, slot_idx):
+                    self.round_word_points[(cat_idx, uid)] = 0
+                    continue
+                ckey = esm_compare_key(raw_word)
+                if not ckey:
+                    self.round_word_points[(cat_idx, uid)] = 0
+                    continue
+                buckets.setdefault(ckey, []).append(uid)
+
+            for uids in buckets.values():
+                pts = 10 if len(uids) == 1 else 5
+                for uid in uids:
+                    self.round_word_points[(cat_idx, uid)] = pts
+                    self.round_scores[uid] = self.round_scores.get(uid, 0) + pts
+
+        for p in self.players:
+            uid = int(p["id"])
+            self.total_scores[uid] = self.prior_scores.get(uid, 0) + self.round_scores.get(uid, 0)
+
+    def end_round_to_results(self) -> None:
+        self.cancel_timer()
+        self.status = "round_results"
+        self.recalculate_round_scores()
+        self.touch()
+
+    def advance_to_next_round(self, now_mono: float | None = None) -> str:
+        """فریز امتیاز دورهای قبلی و شروع دور بعد."""
+        self.recalculate_round_scores()
+        for p in self.players:
+            uid = int(p["id"])
+            self.prior_scores[uid] = self.total_scores.get(uid, 0)
+        self.current_round += 1
+        return self.start_new_round(now_mono=now_mono)
+
+    def finalize_match(self) -> list[tuple[int, str, int]]:
+        """تثبیت رده‌بندی نهایی بازی؛ بدون تغییر چندباره prior_scores."""
+        self.cancel_timer()
+        self.recalculate_round_scores()
+        self.status = "finished"
+        self.touch()
+        ranked = sorted(
+            ((int(p["id"]), str(p.get("name") or "بازیکن"), self.total_scores.get(int(p["id"]), 0))
+             for p in self.players),
+            key=lambda item: (-item[2], item[0]),
+        )
+        return ranked
+
+
 def evict_expired_games(now_mono: float | None = None) -> int:
     """پاک‌سازی بازی‌های منقضی/رهاشده و نگه‌داشتن سقف RAM روی ۵۰۰ بازی."""
     now = time.monotonic() if now_mono is None else float(now_mono)
@@ -2206,6 +2623,9 @@ def evict_expired_games(now_mono: float | None = None) -> int:
         g = _games_by_id.pop(gid, None)
         if g is not None:
             _game_id_by_msg_key.pop(g.msg_key, None)
+            cancel_fn = getattr(g, "cancel_timer", None)
+            if callable(cancel_fn):
+                cancel_fn()
             removed += 1
 
     while len(_games_by_id) >= MAX_ACTIVE_GAMES:
@@ -2213,6 +2633,9 @@ def evict_expired_games(now_mono: float | None = None) -> int:
         g = _games_by_id.pop(oldest_gid, None)
         if g is not None:
             _game_id_by_msg_key.pop(g.msg_key, None)
+            cancel_fn = getattr(g, "cancel_timer", None)
+            if callable(cancel_fn):
+                cancel_fn()
             removed += 1
 
     return removed
@@ -2257,7 +2680,11 @@ def mark_msg_cancelled(msg_key: str, now_mono: float | None = None) -> None:
     _cancelled_msg_keys[msg_key] = now + CANCELLED_TTL_SECONDS
     gid = _game_id_by_msg_key.pop(msg_key, None)
     if gid:
-        _games_by_id.pop(gid, None)
+        g = _games_by_id.pop(gid, None)
+        if g is not None:
+            cancel_fn = getattr(g, "cancel_timer", None)
+            if callable(cancel_fn):
+                cancel_fn()
 
 
 def is_msg_cancelled(msg_key: str, now_mono: float | None = None) -> bool:
@@ -2273,6 +2700,10 @@ def is_msg_cancelled(msg_key: str, now_mono: float | None = None) -> bool:
 
 def clear_all_games() -> None:
     """پاک‌سازی کامل رجیستری بازی‌ها (مناسب تست‌ها)."""
+    for g in list(_games_by_id.values()):
+        cancel_fn = getattr(g, "cancel_timer", None)
+        if callable(cancel_fn):
+            cancel_fn()
     _games_by_id.clear()
     _game_id_by_msg_key.clear()
     _cancelled_msg_keys.clear()
