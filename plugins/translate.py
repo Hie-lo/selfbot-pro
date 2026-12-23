@@ -16,6 +16,7 @@ from bot.translate_panel import (
     normalize_lang_codes,
 )
 from core import runtime
+from core.error_messages import humanize_inline_error
 from database import db
 from plugins.base import BasePlugin
 
@@ -120,19 +121,14 @@ class TranslatePlugin(BasePlugin):
                 self.client.inline_query(self._bot_peer, query, entity=event.chat_id),
                 timeout=10,
             )
-        except asyncio.TimeoutError:
-            return "ربات کنترلی به موقع پاسخ نداد"
+        except asyncio.TimeoutError as e:
+            return humanize_inline_error(e)
         except Exception as e:
             name = type(e).__name__
             self.logger.warning(f"inline translate query failed ({name}: {e})")
-            if "BotInlineDisabled" in name:
-                return "inline mode ربات خاموش است (BotFather ← /setinline)"
-            if "FloodWait" in name:
-                return f"محدودیت موقت تلگرام ({getattr(e, 'seconds', '?')} ثانیه)"
-            return name
-
+            return humanize_inline_error(e)
         if not results:
-            return "ربات نتیجه‌ای برنگرداند (اکانت برای ربات شناخته‌شده نیست)"
+            return "ربات نتیجه‌ای برنگرداند؛ یک‌بار در پی‌وی ربات /start را بزن."
 
         reply_to = getattr(event, "reply_to_msg_id", None)
         try:
@@ -140,9 +136,7 @@ class TranslatePlugin(BasePlugin):
         except Exception as e:
             name = type(e).__name__
             self.logger.warning(f"inline translate send failed ({name}: {e})")
-            if "Forbidden" in name or "Inline" in name:
-                return "ارسال پیام inline در این چت مجاز نیست"
-            return name
+            return humanize_inline_error(e)
 
         try:
             await event.delete()

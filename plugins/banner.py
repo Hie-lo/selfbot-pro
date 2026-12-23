@@ -34,17 +34,26 @@ class BannerPlugin(BasePlugin):
             interval = int(event.pattern_match.group(1))
             if interval < 10:
                 await event.delete()
-                await self.client.send_message(event.chat_id, "❌ حداقل ۱۰ ثانیه.")
+                await self.client.send_message(
+                    event.chat_id,
+                    "❌ فاصله ارسال بنر باید حداقل ۱۰ ثانیه باشد؛ نمونه روی ریپلای: .تنظیم بنر 60",
+                )
                 return
             if not event.is_reply:
                 await event.delete()
-                await self.client.send_message(event.chat_id, "❌ روی پیام ریپلای کنید.")
+                await self.client.send_message(
+                    event.chat_id,
+                    "❌ این دستور را روی پیام مورد نظرت ریپلای کن؛ نمونه: .تنظیم بنر 60",
+                )
                 return
 
             reply = await event.get_reply_message()
             if not reply:
                 await event.delete()
-                await self.client.send_message(event.chat_id, "❌ پیام مبدأ پیدا نشد.")
+                await self.client.send_message(
+                    event.chat_id,
+                    "❌ پیام اصلی پیدا نشد؛ احتمالاً حذف شده است.",
+                )
                 return
 
             chat_id = event.chat_id

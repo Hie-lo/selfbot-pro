@@ -8,6 +8,7 @@ import os
 import subprocess
 from telethon import events
 from plugins.base import BasePlugin
+from core.error_messages import humanize_error
 from core.media import fast_download_media, fast_send_file
 from config import DOWNLOADS_DIR
 
@@ -53,13 +54,17 @@ class StickerConvertPlugin(BasePlugin):
                 return
             if not event.is_reply:
                 await event.delete()
-                await self.client.send_message(event.chat_id, "❌ روی استیکر ریپلای کنید.")
+                await self.client.send_message(
+                    event.chat_id, "❌ این دستور را روی یک استیکر ریپلای کن تا تبدیل شود."
+                )
                 return
 
             reply = await event.get_reply_message()
             if not reply or not reply.sticker:
                 await event.delete()
-                await self.client.send_message(event.chat_id, "❌ این پیام استیکر نیست.")
+                await self.client.send_message(
+                    event.chat_id, "❌ این پیام استیکر نیست؛ روی یک استیکر ریپلای کن."
+                )
                 return
 
             await event.delete()
@@ -71,7 +76,9 @@ class StickerConvertPlugin(BasePlugin):
             try:
                 fp = await fast_download_media(self.client, reply, folder)
                 if not fp:
-                    await self.client.send_message(event.chat_id, "❌ دانلود ناموفق.")
+                    await self.client.send_message(
+                        event.chat_id, "❌ دانلود فایل استیکر انجام نشد؛ لطفاً دوباره امتحان کن."
+                    )
                     return
                 temp_files.append(fp)
 
@@ -165,14 +172,16 @@ class StickerConvertPlugin(BasePlugin):
                 self.logger.info("Sticker converted")
 
             except ImportError:
+                self.logger.error("Sticker convert failed: Pillow not installed")
                 await self.client.send_message(
                     event.chat_id,
-                    "❌ Pillow نصب نیست: <code>pip install Pillow</code>",
-                    parse_mode="html",
+                    "❌ تبدیل استیکر موقتاً روی سرور در دسترس نیست؛ لطفاً کمی بعد دوباره امتحان کن.",
                 )
             except Exception as e:
                 self.logger.error(f"Convert error: {e}")
-                await self.client.send_message(event.chat_id, f"❌ خطا: {str(e)[:100]}")
+                await self.client.send_message(
+                    event.chat_id, f"❌ {humanize_error(e, action='تبدیل استیکر')}"
+                )
             finally:
                 for p in temp_files:
                     if p and os.path.exists(p):

@@ -16,6 +16,7 @@ from telethon import events, functions, types
 from telethon.errors import FloodWaitError
 
 from core import entitlements, runtime
+from core.error_messages import humanize_inline_error
 from core.access import eligible
 from core.name_clock_fonts import (
     DEFAULT_FONT_ID,
@@ -74,24 +75,16 @@ async def send_inline_clock_panel(client, event, cache_peer: list | None = None)
             client.inline_query(peer, "clock", entity=event.chat_id),
             timeout=10,
         )
-    except asyncio.TimeoutError:
-        return "ربات به موقع پاسخ نداد"
+    except asyncio.TimeoutError as e:
+        return humanize_inline_error(e)
     except Exception as e:
-        name = type(e).__name__
-        if "BotInlineDisabled" in name:
-            return "inline mode ربات خاموش است"
-        if "FloodWait" in name:
-            return f"محدودیت موقت تلگرام ({getattr(e, 'seconds', '?')} ثانیه)"
-        return name
+        return humanize_inline_error(e)
     if not results:
-        return "ربات نتیجه‌ای برنگرداند"
+        return "ربات نتیجه‌ای برنگرداند؛ یک‌بار در پی‌وی ربات /start را بزن."
     try:
         await results[0].click(event.chat_id, reply_to=getattr(event, "reply_to_msg_id", None))
     except Exception as e:
-        name = type(e).__name__
-        if "Forbidden" in name or "Inline" in name:
-            return "ارسال inline در این چت مجاز نیست"
-        return name
+        return humanize_inline_error(e)
     try:
         await event.delete()
     except Exception:

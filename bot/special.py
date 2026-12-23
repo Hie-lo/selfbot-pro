@@ -31,6 +31,7 @@ from telegram import InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from bot.ui_theme import styled_button
+from core.error_messages import humanize_error, humanize_toast
 
 logger = logging.getLogger("special")
 
@@ -324,7 +325,13 @@ async def route_special_callbacks(update: Update,
         st = _state(context)
         res = await plugin.chat_owner_from_entity(item.get("entity"), "لیست پنل")
         if not res.get("ok"):
-            await q.answer(f"پیدا نشد: {res.get('reason')}", show_alert=True)
+            await q.answer(
+                humanize_toast(
+                    humanize_error(res.get("reason"), action="دریافت اطلاعات چت"),
+                    fallback="اطلاعات این چت پیدا نشد؛ دوباره تلاش کن.",
+                ),
+                show_alert=True,
+            )
             return
 
         st["idx"] = idx
@@ -504,7 +511,7 @@ async def _enable_listen(user_id: int, src_id, src_title: str, dst_id,
         return True, ""
     except Exception as e:                          # noqa: BLE001
         logger.error(f"enable listen failed: {e}")
-        return False, f"{type(e).__name__}: {str(e)[:120]}"
+        return False, humanize_error(e, action="فعال‌سازی مانیتور کانال")
 
 
 # ═══════════════════════════════════

@@ -11,6 +11,7 @@ import re
 from telethon import events
 
 from core import entitlements, runtime
+from core.error_messages import humanize_inline_error
 from database import db
 from plugins.base import BasePlugin, require_entitlement_for_client
 
@@ -96,16 +97,10 @@ async def execute_inline_game_command(
             except Exception:
                 pass
             return
-    except asyncio.TimeoutError:
-        err_reason = "پاسخ ربات زمان‌بر شد"
+    except asyncio.TimeoutError as e:
+        err_reason = humanize_inline_error(e)
     except Exception as e:
-        name = type(e).__name__
-        if "Forbidden" in name or "Inline" in name:
-            err_reason = "ارسال پیام inline در این چت مجاز نیست"
-        elif "FloodWait" in name:
-            err_reason = f"محدودیت موقت تلگرام ({getattr(e, 'seconds', '?')} ثانیه)"
-        else:
-            err_reason = name
+        err_reason = humanize_inline_error(e)
 
     fallback = _GAME_USAGE_FALLBACK.format(bot=bot_username) + f"\n\n<i>⚠️ ({err_reason})</i>"
     try:

@@ -19,6 +19,7 @@ from telethon import events
 from bot import help_content as H
 from config import ADMIN_TELEGRAM_ID
 from core import entitlements, runtime
+from core.error_messages import humanize_error, humanize_inline_error
 from database import db
 from plugins.base import BasePlugin
 
@@ -228,7 +229,10 @@ class PanelPlugin(BasePlugin):
             allowed, is_adm = await self._panel_access()
 
             if not feat_key or not self._is_visible_feature(feat_key, allowed, is_adm):
-                await event.edit(f"❌ قابلیت «{feat_name}» پیدا نشد.")
+                await event.edit(
+                    f"❌ قابلیت «{feat_name}» پیدا نشد.\n"
+                    "برای دیدن نام دقیق قابلیت‌ها بزن: .پنل"
+                )
                 return
 
             if feat_key in ALWAYS_ON:
@@ -250,7 +254,7 @@ class PanelPlugin(BasePlugin):
             from core.plugin_manager import enable_plugin
             loaded = await enable_plugin(self.user_id, feat_key, self.client)
             if not loaded:
-                await event.edit("❌ فعال‌سازی ناموفق بود.")
+                await event.edit("❌ الان روشن نشد؛ وضعیت اتصال را با .وضعیت بررسی کن.")
                 return
 
             await db.set_feature(self.user_id, feat_key, True)
@@ -299,7 +303,10 @@ class PanelPlugin(BasePlugin):
             allowed, is_adm = await self._panel_access()
 
             if not feat_key or not self._is_visible_feature(feat_key, allowed, is_adm):
-                await event.edit(f"❌ قابلیت «{feat_name}» پیدا نشد.")
+                await event.edit(
+                    f"❌ قابلیت «{feat_name}» پیدا نشد.\n"
+                    "برای دیدن نام دقیق قابلیت‌ها بزن: .پنل"
+                )
                 return
 
             if feat_key in ALWAYS_ON:
@@ -394,7 +401,10 @@ class PanelPlugin(BasePlugin):
                     except Exception as e:      # noqa: BLE001
                         self.logger.error(f"ai bootstrap failed: {type(e).__name__}: {e}")
                         await self.client.send_message(
-                            chat_id, f"⚠️ قابلیت روشن شد ولی فعال‌سازی چت خطا داد: {e}")
+                            chat_id,
+                            f"⚠️ قابلیت روشن شد ولی فعال‌سازی خودکار این چت انجام نشد: "
+                            f"{humanize_error(e, action='فعال‌سازی چت هوش مصنوعی')}",
+                        )
                     return
                 await self.client.send_message(
                     chat_id,
@@ -535,18 +545,14 @@ class PanelPlugin(BasePlugin):
                 self.client.inline_query(self._bot_peer, query, entity=event.chat_id),
                 timeout=10,
             )
-        except asyncio.TimeoutError:
-            return "ربات کنترلی به موقع پاسخ نداد"
+        except asyncio.TimeoutError as e:
+            return humanize_inline_error(e)
         except Exception as e:
             name = type(e).__name__
             self.logger.warning(f"inline help query failed ({name}: {e})")
-            if "BotInlineDisabled" in name:
-                return "inline mode ربات خاموش است (BotFather ← /setinline)"
-            if "FloodWait" in name:
-                return f"محدودیت موقت تلگرام ({getattr(e, 'seconds', '?')} ثانیه)"
-            return name
+            return humanize_inline_error(e)
         if not results:
-            return "ربات نتیجه‌ای برنگرداند (اکانت برای ربات شناخته‌شده نیست)"
+            return "ربات نتیجه‌ای برنگرداند؛ یک‌بار در پی‌وی ربات /start را بزن."
 
         reply_to = event.reply_to_msg_id
         try:
@@ -554,9 +560,7 @@ class PanelPlugin(BasePlugin):
         except Exception as e:
             name = type(e).__name__
             self.logger.warning(f"inline help send failed ({name}: {e})")
-            if "Forbidden" in name or "Inline" in name:
-                return "ارسال پیام inline در این چت مجاز نیست"
-            return name
+            return humanize_inline_error(e)
 
         try:
             await event.delete()

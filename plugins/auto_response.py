@@ -19,6 +19,7 @@ import asyncio
 from telethon import events
 from telethon.errors import FloodWaitError, SlowModeWaitError
 from plugins.base import BasePlugin
+from core.error_messages import humanize_error
 from database import db
 
 # «A wait of 123 seconds is required» / «FLOOD_WAIT_123» → 123
@@ -440,8 +441,7 @@ class AutoResponsePlugin(BasePlugin):
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                f"❌ ذخیره نشد: <code>{type(e).__name__}</code>\n"
-                f"<i>{str(e)[:200]}</i>",
+                f"❌ {html.escape(humanize_error(e, action='ذخیره تنظیمات پاسخ خودکار'))}",
                 parse_mode="html",
             )
             return

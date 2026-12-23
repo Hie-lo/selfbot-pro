@@ -14,6 +14,7 @@ from telegram.ext import ContextTypes
 
 from bot.ui_theme import styled_button
 
+from core.error_messages import humanize_error, humanize_toast
 from core.version import code_version
 from database import db
 from plugins import ai_engine as E
@@ -820,7 +821,10 @@ async def cb_ai_draft(update: Update, context: ContextTypes.DEFAULT_TYPE,
             + (" (ریپلای روی پیامش)" if r_to else "") + f":\n\n{_esc(draft['reply'])}")
     except Exception as e:
         logger.error(f"draft send failed: {e}")
-        await q.answer(f"خطا: {type(e).__name__}", show_alert=True)
+        await q.answer(
+            humanize_toast(humanize_error(e, action="ارسال پاسخ هوش مصنوعی")),
+            show_alert=True,
+        )
     return True
 
 
@@ -917,7 +921,8 @@ async def handle_ai_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
             drop_draft(draft_id)
             await update.message.reply_text(f"✅ ارسال شد به {_esc(draft['name'])}.")
         except Exception as e:
-            await update.message.reply_text(f"❌ خطا: {type(e).__name__}")
+            logger.warning(f"ai draft edit send failed: {e}")
+            await update.message.reply_text(f"❌ {humanize_error(e, action='ارسال پیام')}")
         return True
 
     return False

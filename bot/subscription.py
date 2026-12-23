@@ -127,7 +127,8 @@ async def cb_buy_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     plan = PLANS.get(plan_key)
     if not plan:
         await query.edit_message_text(
-            t("error_general"), reply_markup=back_kb("subscription")
+            "❌ این پلن اشتراک پیدا نشد؛ از منوی «💎 اشتراک» دوباره انتخاب کنید.",
+            reply_markup=back_kb("subscription"),
         )
         return
 
@@ -158,14 +159,16 @@ async def cb_send_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     plan = PLANS.get(plan_key)
     if not plan:
         await query.edit_message_text(
-            t("error_general"), reply_markup=back_kb("subscription")
+            "❌ این پلن اشتراک پیدا نشد؛ از منوی «💎 اشتراک» دوباره انتخاب کنید.",
+            reply_markup=back_kb("subscription"),
         )
         return
 
     user = await db.get_user(update.effective_user.id)
     if not user:
         await query.edit_message_text(
-            t("error_general"), reply_markup=back_kb("subscription")
+            "❌ حساب کاربری شما پیدا نشد؛ لطفاً یک‌بار /start را بزنید.",
+            reply_markup=back_kb("subscription"),
         )
         return
 

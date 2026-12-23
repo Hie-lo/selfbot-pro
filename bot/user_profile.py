@@ -38,6 +38,7 @@ from core.economy_settings import (
     get_economy_state,
     tier_economy_from_snapshot,
 )
+from core.error_messages import humanize_toast
 from core.feature_registry import get_feature, is_core_feature
 from database import db
 
@@ -702,8 +703,17 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
                 await query.answer("حضور روزانه امروزت قبلاً ثبت شده است.", show_alert=False)
             elif res.get("error") == "missions_disabled":
                 await query.answer("⛔ بخش ماموریت‌ها موقتاً توسط مدیریت غیرفعال شده است.", show_alert=True)
+            elif res.get("error") == "user_banned":
+                await query.answer("⛔ امکان ثبت حضور در وضعیت فعلی حساب وجود ندارد.", show_alert=True)
+                return
             else:
-                await query.answer("⛔ امکان ثبت حضور روزانه وجود ندارد.", show_alert=True)
+                await query.answer(
+                    humanize_toast(
+                        None,
+                        fallback="⛔ ثبت حضور روزانه الان انجام نشد؛ دوباره تلاش کن.",
+                    ),
+                    show_alert=True,
+                )
                 return
             text, kb = await render_missions_view(tg_user.id)
             await _safe_edit(query, text, kb, context=context)
@@ -736,8 +746,20 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
                 await query.answer("⏳ این ماموریت هنوز تکمیل نشده است.", show_alert=True)
             elif res.get("error") == "missions_disabled":
                 await query.answer("⛔ بخش ماموریت‌ها موقتاً توسط مدیریت غیرفعال شده است.", show_alert=True)
+            elif res.get("error") == "invalid_mission":
+                await query.answer("❌ این ماموریت معتبر نیست؛ صفحه را تازه کن.", show_alert=True)
+                return
+            elif res.get("error") == "user_banned":
+                await query.answer("⛔ امکان دریافت جایزه در وضعیت فعلی حساب وجود ندارد.", show_alert=True)
+                return
             else:
-                await query.answer("⛔ امکان دریافت جایزه وجود ندارد.", show_alert=True)
+                await query.answer(
+                    humanize_toast(
+                        None,
+                        fallback="⛔ دریافت جایزه الان انجام نشد؛ دوباره تلاش کن.",
+                    ),
+                    show_alert=True,
+                )
                 return
             text, kb = await render_missions_view(tg_user.id)
             await _safe_edit(query, text, kb, context=context)

@@ -17,6 +17,7 @@ import logging
 
 from telegram import InlineKeyboardMarkup
 from bot.ui_theme import styled_button
+from core.error_messages import humanize_error, humanize_toast
 
 logger = logging.getLogger("user_panel")
 
@@ -391,7 +392,13 @@ async def cb_user(update, context, user_id: int) -> bool:
                 "نمی‌خواهی مطلع شود، «آماده‌کردن چت» (پیش‌نویس) را بزن.",
                 kb=card_kb(uid, res.get("username")))
         else:
-            await q.answer(f"❌ ارسال نشد: {res.get('reason')}", show_alert=True)
+            await q.answer(
+                humanize_toast(
+                    humanize_error(res.get("reason"), action="ارسال پیام"),
+                    fallback="❌ ارسال پیام الان انجام نشد؛ دوباره تلاش کن.",
+                ),
+                show_alert=True,
+            )
         return True
 
     if action == "noop":
@@ -461,7 +468,13 @@ async def cb_user(update, context, user_id: int) -> bool:
             await q.answer("خطا در خواندن اطلاعات", show_alert=True)
             return True
         if not res.get("ok"):
-            await q.answer(f"پیدا نشد: {res.get('reason')}", show_alert=True)
+            await q.answer(
+                humanize_toast(
+                    humanize_error(res.get("reason"), action="یافتن مالک چت"),
+                    fallback="اطلاعات مالک پیدا نشد؛ دوباره تلاش کن.",
+                ),
+                show_alert=True,
+            )
             return True
         await _edit(q, res["text"], kb=res.get("kb"))
         return True

@@ -28,6 +28,7 @@ from config import (
     MAX_LOGIN_ATTEMPTS,
 )
 from bot.texts import t
+from core.error_messages import humanize_error, humanize_login_error
 from bot.keyboards import (
     features_kb,
     storage_menu_kb,
@@ -982,7 +983,7 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except ValueError as e:
         await safe_send(
             update.effective_chat,
-            t("login_failed", error=str(e)),
+            t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
@@ -995,7 +996,7 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data.clear()
         await safe_send(
             update.effective_chat,
-            t("login_failed", error="خطا در ارسال کد"),
+            t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
@@ -1098,7 +1099,7 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
     except ValueError as e:
         context.user_data.clear()
         await query.edit_message_text(
-            t("login_failed", error=str(e)),
+            t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
@@ -1109,7 +1110,7 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         await client_manager.cleanup_pending(user["id"])
         context.user_data.clear()
         await query.edit_message_text(
-            t("login_failed", error="کد اشتباه یا منقضی شده"),
+            t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
@@ -1273,7 +1274,7 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.clear()
         await safe_send(
             update.effective_chat,
-            t("login_failed", error="رمز دوعاملی اشتباه"),
+            t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
@@ -1784,8 +1785,8 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
     except Exception as e:
         logger.error(f"Monitor add failed: {e}")
         await update.message.reply_text(
-            f"❌ خطا در ثبت مسیر:\n<code>{html.escape(str(e)[:200])}</code>\n\n"
-            f"مطمئن شو اکانتت عضو کانال‌هاست.",
+            f"❌ {html.escape(humanize_error(e, action='ثبت مسیر مانیتور'))}\n\n"
+            "مطمئن شو اکانتت عضو کانال‌های مبدأ و مقصد است.",
             parse_mode="HTML",
         )
 

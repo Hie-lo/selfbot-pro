@@ -15,6 +15,7 @@ from plugins.base import (
     resolve_storage_peer,
     send_with_peer_fallback,
 )
+from core.error_messages import humanize_error
 from core.media import cleanup_recents, fast_download_media, fast_send_file, sanitize_media
 from database import db
 from config import CLEAN_RECENTS_MODE, DOWNLOADS_DIR
@@ -109,7 +110,7 @@ class TimedSaverPlugin(BasePlugin):
                 try:
                     await self.client.send_message(
                         my_id,
-                        f"⚠️ ذخیره پیام تایم‌دار ناموفق بود:\n{str(e)[:150]}",
+                        f"⚠️ {humanize_error(e, action='ذخیره پیام تایم‌دار')}",
                     )
                 except Exception as notify_err:
                     self.logger.debug(f"Timed error notice failed: {notify_err}")

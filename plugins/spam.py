@@ -11,7 +11,7 @@ from telethon import events
 from telethon.errors import FloodWaitError
 
 from core.digits import to_ascii
-from plugins.base import BasePlugin
+from plugins.base import BasePlugin, schedule_auto_delete
 
 MAX_SPAM_COUNT = 100
 SEND_INTERVAL_SECONDS = 0.1
@@ -21,6 +21,25 @@ class SpamPlugin(BasePlugin):
     name = "spam"
     description = "ارسال چندباره‌ی متن"
     always_on = True
+
+    async def _warn_invalid(self, event, text: str) -> None:
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        try:
+            warn = await self.client.send_message(event.chat_id, text)
+        except Exception:
+            return
+        me_id = None
+        try:
+            if hasattr(self.client, "get_me"):
+                me = await self.client.get_me()
+                me_id = getattr(me, "id", None)
+        except Exception:
+            me_id = None
+        if me_id is None or event.chat_id != me_id:
+            schedule_auto_delete(self.client, event.chat_id, warn, 10, self.logger)
 
     async def start(self):
 
@@ -36,15 +55,20 @@ class SpamPlugin(BasePlugin):
             try:
                 count = int(raw_count)
             except ValueError:
+                await self._warn_invalid(event, "❌ تعداد ارسال معتبر نیست؛ نمونه: .اسپم 5 سلام")
+                return
+
+            if count <= 0 or not text:
+                await self._warn_invalid(
+                    event,
+                    "❌ تعداد باید بزرگ‌تر از ۰ و متن غیرخالی باشد؛ نمونه: .اسپم 5 سلام",
+                )
                 return
 
             try:
                 await event.delete()
             except Exception:
                 pass
-
-            if count <= 0 or not text:
-                return
 
             count = min(count, MAX_SPAM_COUNT)
             reply_to = getattr(event, "reply_to_msg_id", None)

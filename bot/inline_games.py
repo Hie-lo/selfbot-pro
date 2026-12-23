@@ -2911,7 +2911,7 @@ def _map_pvp_error(err: str, policy: BetTierPolicy, max_pvp: int = 2) -> str:
         "user_banned": "⛔ حساب کاربری شما مسدود است.",
         "banned": "⛔ حساب کاربری شما مسدود است.",
         "lobby_full": "⛔ ظرفیت این میز تکمیل شده است.",
-        "already_joined": "ℹ️ قبلاً وارد این میز شده‌اید.",
+        "already_joined": "⚠️ قبلاً وارد این میز شده‌اید.",
     }
     return mapping.get(err, "❌ امکان انجام این عملیات وجود ندارد.")[:200]
 
@@ -3472,7 +3472,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         release_after = True
                         return
                     if actor_tg in g_pvp.player_ids:
-                        await query.answer("ℹ️ توی این میز هستی!", show_alert=True)
+                        await query.answer("⚠️ توی این میز هستی!", show_alert=True)
                         return
                     if g_pvp.status != "open" or len(g_pvp.players) >= g_pvp.max_players:
                         await query.answer("⛔ این میز دیگر عضو جدید نمی‌پذیرد.", show_alert=True)
@@ -3576,7 +3576,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         await query.answer("⛔ میزبان برای خروج باید میز را لغو کند.", show_alert=True)
                         return
                     if actor_tg not in g_pvp.player_ids:
-                        await query.answer("ℹ️ توی این میز نیستی.", show_alert=True)
+                        await query.answer("⚠️ توی این میز نیستی.", show_alert=True)
                         return
 
                     lv_res = await db.refund_single_lobby_entry(sid, actor_tg)

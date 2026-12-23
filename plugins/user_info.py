@@ -48,6 +48,7 @@ from telethon.tl.types import InputPhoneContact
 
 from core import runtime
 from core.digits import to_ascii
+from core.error_messages import humanize_error
 from plugins.base import BasePlugin
 
 MAX_TEXT = 4000
@@ -702,8 +703,15 @@ class UserInfoPlugin(BasePlugin):
                     "reason": f"تلگرام محدودت کرد؛ {e.seconds} ثانیه صبر کن "
                               "(ممکن است موقت باشد)"}
         except Exception as e:                        # noqa: BLE001
-            return {"ok": False, "reason": f"جست‌وجو با شماره نشد — "
-                                           f"{type(e).__name__}: {e}"}
+            self.logger.debug(f"phone lookup failed: {type(e).__name__}: {e}")
+            return {
+                "ok": False,
+                "reason": humanize_error(
+                    e,
+                    action="جست‌وجو با شماره",
+                    default="جست‌وجو با شماره الان انجام نشد؛ کمی بعد دوباره تلاش کن.",
+                ),
+            }
 
         users = list(getattr(res, "users", None) or [])
         if not users:
@@ -851,7 +859,12 @@ class UserInfoPlugin(BasePlugin):
                         return chat, "لینک دعوت"
                     return None, "لینک دعوت معتبر است ولی هنوز عضو نشده‌ای"
                 except Exception as e:             # noqa: BLE001
-                    return None, f"لینک دعوت خوانده نشد ({type(e).__name__})"
+                    self.logger.debug(f"invite lookup failed: {type(e).__name__}: {e}")
+                    return None, humanize_error(
+                        e,
+                        action="بررسی لینک دعوت",
+                        default="لینک دعوت معتبر نیست یا قابل بررسی نبود.",
+                    )
             raw = tail
 
         # یوزرنیم
@@ -1039,7 +1052,14 @@ class UserInfoPlugin(BasePlugin):
             return {"ok": False, "reason": f"محدودیت تلگرام — {e.seconds} ثانیه صبر کن"}
         except Exception as e:                     # noqa: BLE001
             self.logger.debug(f"owner lookup failed: {type(e).__name__}: {e}")
-            return {"ok": False, "reason": f"{type(e).__name__}"}
+            return {
+                "ok": False,
+                "reason": humanize_error(
+                    e,
+                    action="یافتن مالک چت",
+                    default="فهرست اعضا در این چت قابل مشاهده نیست.",
+                ),
+            }
 
     # ═══════════ بازیابی از گزارش‌های ضدحذف ═══════════
     #
@@ -1364,8 +1384,15 @@ class UserInfoPlugin(BasePlugin):
         except FloodWaitError as e:
             return {"ok": False, "reason": f"محدودیت تلگرام — {e.seconds} ثانیه صبر کن"}
         except Exception as e:                   # noqa: BLE001
-            return {"ok": False, "reason": f"با این یوزرنیم چیزی پیدا نشد "
-                                           f"({type(e).__name__})"}
+            self.logger.debug(f"username lookup failed: {type(e).__name__}: {e}")
+            return {
+                "ok": False,
+                "reason": humanize_error(
+                    e,
+                    action="جست‌وجو با یوزرنیم",
+                    default="با این یوزرنیم کاربری پیدا نشد.",
+                ),
+            }
         if not isinstance(ent, tl.User):
             kind = "کانال" if isinstance(ent, tl.Channel) else "گروه"
             return {"ok": False, "reason": f"این یوزرنیم مربوط به یک {kind} است، "
@@ -1588,7 +1615,11 @@ class UserInfoPlugin(BasePlugin):
         except FloodWaitError as e:
             return {"ok": False, "reason": f"محدودیت تلگرام — {e.seconds} ثانیه صبر کن"}
         except Exception as e:                   # noqa: BLE001
-            return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+            self.logger.debug(f"prepare_chat failed: {type(e).__name__}: {e}")
+            return {
+                "ok": False,
+                "reason": humanize_error(e, action="آماده‌کردن پیش‌نویس چت"),
+            }
 
     async def send_message(self, uid: int, text: str) -> dict:
         self._ensure_state()
@@ -1606,7 +1637,11 @@ class UserInfoPlugin(BasePlugin):
         except FloodWaitError as e:
             return {"ok": False, "reason": f"محدودیت تلگرام — {e.seconds} ثانیه صبر کن"}
         except Exception as e:                   # noqa: BLE001
-            return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+            self.logger.debug(f"send_message failed: {type(e).__name__}: {e}")
+            return {
+                "ok": False,
+                "reason": humanize_error(e, action="ارسال پیام"),
+            }
 
     def chat_links(self, uid: int) -> dict:
         self._ensure_state()

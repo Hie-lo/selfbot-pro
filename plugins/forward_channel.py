@@ -28,6 +28,7 @@ from config import (
     FORWARD_SPEED,
 )
 from core import cache_forward, forwarder
+from core.error_messages import humanize_error
 from core.security import validate_telegram_chat_link
 from database import db
 
@@ -172,7 +173,8 @@ class ForwardChannelPlugin(BasePlugin):
                     if str(e) == "job_running":
                         await self._report("⏳ یک فوروارد در حال اجراست. صبر کنید.")
                     else:
-                        await self._report(f"❌ شروع ناموفق: {e}")
+                        logger.warning(f"Cached forward start failed: {e}")
+                        await self._report(f"❌ {humanize_error(e, action='شروع فوروارد')}")
                     return
 
                 await cache_forward.wait_job(job)
@@ -200,7 +202,8 @@ class ForwardChannelPlugin(BasePlugin):
                 if str(e) == "job_running":
                     await self._report("⏳ یک فوروارد در حال اجراست. صبر کنید.")
                 else:
-                    await self._report(f"❌ شروع ناموفق: {e}")
+                    logger.warning(f"Forward start failed: {e}")
+                    await self._report(f"❌ {humanize_error(e, action='شروع فوروارد')}")
                 return
 
             await forwarder.wait_job(job)
@@ -224,7 +227,7 @@ class ForwardChannelPlugin(BasePlugin):
                 )
             except Exception as e:
                 self.logger.error(f"release unfinished jobs failed: {e}")
-                await self._report(f"❌ بستن ناموفق: {e}")
+                await self._report(f"❌ {humanize_error(e, action='بستن فوروارد')}")
                 return
 
             for row in closed:
@@ -289,7 +292,7 @@ class ForwardChannelPlugin(BasePlugin):
                 )
             except Exception as e:
                 self.logger.error(f"delete failed: {e}")
-                await self._report(f"❌ حذف ناموفق: {e}")
+                await self._report(f"❌ {humanize_error(e, action='حذف فوروارد')}")
                 return
             for row in closed:
                 await forwarder.free_job_cache(row["id"])

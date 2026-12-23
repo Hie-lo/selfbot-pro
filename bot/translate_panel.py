@@ -30,6 +30,7 @@ from telegram.ext import ContextTypes
 from bot.help_panel import _allowed_inline
 from bot.ui_theme import styled_button
 from core import ai_context, ai_providers, entitlements, runtime
+from core.error_messages import humanize_error
 from database import db
 
 
@@ -208,7 +209,7 @@ async def translate_with_library(text: str, target_lang_code: str) -> tuple[str 
         return None, "مهلت پاسخ سرویس ترجمه تمام شد؛ دوباره امتحان کن."
     except Exception as e:
         logger.warning(f"Translation library error: {type(e).__name__}: {e}")
-        return None, f"خطا در سرویس ترجمه ({type(e).__name__})."
+        return None, f"خطا در سرویس ترجمه؛ {humanize_error(e, action='ترجمه پیام')}"
 
     if not result or not str(result).strip():
         return None, "سرویس ترجمه پاسخی برنگرداند؛ دوباره امتحان کن."
@@ -256,7 +257,7 @@ async def translate_with_ai(
         return None, "مهلت پاسخ سرویس AI تمام شد؛ دوباره امتحان کن."
     except Exception as e:
         logger.warning(f"Translation AI error: {type(e).__name__}: {e}")
-        return None, f"خطا در ارتباط با سرویس AI ({type(e).__name__})."
+        return None, f"خطا در سرویس ترجمه؛ {humanize_error(e, action='ارتباط با سرویس AI')}"
 
     if not reply or not reply.strip():
         return None, "سرویس AI پاسخی نداد؛ چند لحظه بعد دوباره امتحان کن."

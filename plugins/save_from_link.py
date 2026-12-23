@@ -9,6 +9,7 @@ from telethon import events
 from telethon.errors import MediaInvalidError
 from plugins.base import BasePlugin
 from config import CLEAN_RECENTS_MODE, DOWNLOADS_DIR
+from core.error_messages import humanize_error
 from core.media import (
     cleanup_recents,
     fast_download_media,
@@ -37,7 +38,10 @@ class SaveFromLinkPlugin(BasePlugin):
 
             if not result:
                 await event.delete()
-                await self.client.send_message(event.chat_id, "❌ لینک نامعتبر.")
+                await self.client.send_message(
+                    event.chat_id,
+                    "❌ لینک معتبر نیست؛ نمونه: .ذخیره https://t.me/channel/123",
+                )
                 return
 
             channel_ref, msg_id = result
@@ -56,7 +60,10 @@ class SaveFromLinkPlugin(BasePlugin):
 
                 msg = await self.client.get_messages(entity, ids=msg_id)
                 if not msg:
-                    await self.client.send_message(dest_id, "❌ پیام پیدا نشد.")
+                    await self.client.send_message(
+                        dest_id,
+                        "❌ پیام پیدا نشد؛ مطمئن شو لینک درست است و در کانال خصوصی عضو هستی.",
+                    )
                     return
 
                 caption = f"🔗 ذخیره از: {url}"
@@ -90,7 +97,9 @@ class SaveFromLinkPlugin(BasePlugin):
 
             except Exception as e:
                 self.logger.error(f"Save from link error: {e}")
-                await self.client.send_message(dest_id, f"❌ خطا: {str(e)[:150]}")
+                await self.client.send_message(
+                    dest_id, f"❌ {humanize_error(e, action='ذخیره پیام از لینک')}"
+                )
 
         self._add_handler(
             save_cmd,

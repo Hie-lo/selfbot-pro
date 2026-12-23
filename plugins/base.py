@@ -293,7 +293,7 @@ def _reset_entitlement_warning_state() -> None:
     _AUTO_DELETE_TASKS.clear()
 
 
-def _schedule_auto_delete(
+def schedule_auto_delete(
     client,
     chat_id: int | str,
     target_msg,
@@ -327,6 +327,9 @@ def _schedule_auto_delete(
         return
     _AUTO_DELETE_TASKS.add(task)
     task.add_done_callback(_AUTO_DELETE_TASKS.discard)
+
+
+_schedule_auto_delete = schedule_auto_delete
 
 
 def _build_lock_fallback_html(

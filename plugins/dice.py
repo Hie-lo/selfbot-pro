@@ -8,7 +8,7 @@ import asyncio
 from telethon import events
 from telethon.errors import FloodWaitError
 from telethon.tl.types import InputMediaDice
-from plugins.base import BasePlugin
+from plugins.base import BasePlugin, schedule_auto_delete
 from core.digits import to_ascii
 
 persian_to_english = to_ascii
@@ -27,6 +27,25 @@ class DicePlugin(BasePlugin):
     name = "dice"
     description = "تاس تقلبی"
     always_on = True
+
+    async def _warn_invalid(self, event, text: str) -> None:
+        try:
+            await event.delete()
+        except Exception:
+            pass
+        try:
+            warn = await self.client.send_message(event.chat_id, text)
+        except Exception:
+            return
+        me_id = None
+        try:
+            if hasattr(self.client, "get_me"):
+                me = await self.client.get_me()
+                me_id = getattr(me, "id", None)
+        except Exception:
+            me_id = None
+        if me_id is None or event.chat_id != me_id:
+            schedule_auto_delete(self.client, event.chat_id, warn, 10, self.logger)
 
     async def _roll_dice(
         self, event, emoji: str, target: int, max_attempts: int, delay: float
@@ -85,10 +104,10 @@ class DicePlugin(BasePlugin):
             try:
                 target = int(num_str)
             except ValueError:
-                await event.delete()
+                await self._warn_invalid(event, "❌ عدد تاس معتبر نیست؛ مثلاً بزن: .تاس 6")
                 return
             if not (1 <= target <= 6):
-                await event.delete()
+                await self._warn_invalid(event, "❌ عدد تاس باید بین ۱ تا ۶ باشد؛ مثلاً: .تاس 6")
                 return
             await self._roll_dice(event, "🎲", target, max_attempts=100, delay=0.05)
 
@@ -107,11 +126,17 @@ class DicePlugin(BasePlugin):
             try:
                 target = int(num_str)
             except ValueError:
-                await event.delete()
+                await self._warn_invalid(
+                    event,
+                    f"❌ عدد هدف معتبر نیست؛ مثلاً بزن: .تاس {emoji} {DICE_RANGES.get(emoji, (1, 6))[1]}",
+                )
                 return
             mn, mx = DICE_RANGES.get(emoji, (1, 6))
             if not (mn <= target <= mx):
-                await event.delete()
+                await self._warn_invalid(
+                    event,
+                    f"❌ برای {emoji} عدد باید بین {mn} تا {mx} باشد.",
+                )
                 return
             max_att = 200 if emoji == "🎰" else 100
             await self._roll_dice(event, emoji, target, max_attempts=max_att, delay=0.03)

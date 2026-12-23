@@ -10,6 +10,7 @@ import html
 
 from telethon import events, types, utils
 from plugins.base import BasePlugin, resolve_entity_safe
+from core.error_messages import humanize_error
 from core.media import sanitize_media, send_media_clean
 from database import db
 
@@ -239,7 +240,9 @@ class ChannelMonitorPlugin(BasePlugin):
             self.logger.warning(f"Channel not found: src={src_ref}, dst={dst_ref}")
         except Exception as e:
             await event.delete()
-            await self.client.send_message(event.chat_id, f"❌ خطا: {str(e)[:150]}")
+            await self.client.send_message(
+                event.chat_id, f"❌ {humanize_error(e, action='تنظیم مانیتور کانال')}"
+            )
             self.logger.error(f"Add monitor error: {e}")
 
     async def _remove_monitor(self, event):
@@ -247,14 +250,16 @@ class ChannelMonitorPlugin(BasePlugin):
         if len(parts) < 3:
             await event.delete()
             await self.client.send_message(
-                event.chat_id, "❌ فرمت: `.مانیتور حذف @منبع`"
+                event.chat_id, "❌ آیدی کانال وارد نشده؛ نمونه: .مانیتور حذف @منبع"
             )
             return
 
         src_ref = parts[2].strip()
         if not src_ref:
             await event.delete()
-            await self.client.send_message(event.chat_id, "❌ آیدی کانال خالیه.")
+            await self.client.send_message(
+                event.chat_id, "❌ آیدی کانال خالی است؛ نمونه: .مانیتور حذف @منبع"
+            )
             return
 
         try:
@@ -270,13 +275,19 @@ class ChannelMonitorPlugin(BasePlugin):
             await self.client.send_message(event.chat_id, "✅ حذف شد.")
             self.logger.info(f"Route removed: {src_id}")
         except Exception as e:
+            self.logger.warning(f"Remove monitor error: {e}")
             await event.delete()
-            await self.client.send_message(event.chat_id, f"❌ خطا: {e}")
+            await self.client.send_message(
+                event.chat_id, f"❌ {humanize_error(e, action='حذف مسیر مانیتور')}"
+            )
 
     async def _list_monitor(self, event):
         if not self._routes:
             await event.delete()
-            await self.client.send_message(event.chat_id, "📭 خالی.")
+            await self.client.send_message(
+                event.chat_id,
+                "📭 هنوز هیچ کانالی برای مانیتور ثبت نشده؛ برای شروع بزن: .مانیتور @منبع @مقصد",
+            )
             return
 
         text = "📡 <b>مسیرها:</b>\n\n"

@@ -10,7 +10,7 @@ TEXTS = {
         "برای تهیه به بخش «💎 اشتراک» بروید."
     ),
     "subscription_active": "✅ اشتراک فعال\n📅 انقضا: {expires}",
-    "subscription_expired": "⚠️ اشتراک منقضی شده.",
+    "subscription_expired": "⚠️ اشتراک شما منقضی شده است؛ برای استفاده مجدد از «💎 اشتراک» تمدید کنید.",
     "login_start": (
         "📱 شماره تلفن خود را وارد کنید.\n\n"
         "مثال: +989121234567"
@@ -28,8 +28,8 @@ TEXTS = {
     "login_failed": "❌ خطا: {error}",
     "login_timeout": "⏱ زمان تمام شد.",
     "login_too_many": "🚫 تلاش بیش از حد.",
-    "login_invalid_phone": "❌ شماره نامعتبر.",
-    "login_invalid_code": "❌ کد نامعتبر.",
+    "login_invalid_phone": "❌ شماره موبایل معتبر نیست؛ لطفاً با کد کشور بنویس، مثلاً +989123456789.",
+    "login_invalid_code": "❌ کد تایید معتبر نیست؛ کد ۵ رقمی تلگرام را دوباره وارد کن.",
     "login_already": "⚠️ قبلاً متصل شده.",
     "panel_title": (
         "⚙️ <b>پنل سلف‌بات</b>\n\n"
@@ -46,9 +46,9 @@ TEXTS = {
     ),
     "status_connected": "🟢 متصل",
     "status_disconnected": "🔴 قطع",
-    "error_general": "❌ خطا رخ داد.",
+    "error_general": "❌ خطای موقتی رخ داد؛ لطفاً دوباره تلاش کنید یا به منوی اصلی برگردید.",
     "error_banned": "🚫 مسدود شدید.",
-    "error_no_account": "❌ اول اکانت متصل کنید.",
+    "error_no_account": "❌ ابتدا از «🔗 اتصال اکانت» اکانت خود را متصل کنید.",
     "btn_panel": "⚙️ پنل",
     "btn_connect": "🔗 اتصال",
     "btn_disconnect": "🔌 قطع",
