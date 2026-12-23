@@ -38,7 +38,11 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from config import ADMIN_TELEGRAM_ID, DB_DSN
-from core.economy_config import DEFAULT_FEATURE_POINT_LOCKS, TIER_ECONOMY
+from core.economy_config import (
+    DEFAULT_FEATURE_POINT_LOCKS,
+    TIER_ECONOMY,
+    calc_pvp_rake_and_payout,
+)
 from core.feature_registry import (
     default_features_for_tier_order,
     get_feature,
@@ -104,6 +108,24 @@ def _notify_entitlement_change(user_id: int | None = None) -> None:
             fn(user_id)
         except Exception as e:
             logger.debug(f"entitlement invalidator error: {e}")
+
+
+_ECONOMY_INVALIDATORS: list[Callable[[], None]] = []
+
+
+def register_economy_invalidator(fn: Callable[[], None]) -> None:
+    """ثبت شنونده‌ی ابطال کش تنظیمات اقتصاد (بدون circular import با core.economy_settings)."""
+    if fn not in _ECONOMY_INVALIDATORS:
+        _ECONOMY_INVALIDATORS.append(fn)
+
+
+def _notify_economy_change() -> None:
+    """اطلاع‌رسانی فوری ابطال کش تنظیمات اقتصاد پس از هر تغییر روی system_settings."""
+    for fn in list(_ECONOMY_INVALIDATORS):
+        try:
+            fn()
+        except Exception as e:
+            logger.debug(f"economy invalidator error: {e}")
 
 
 _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -3520,6 +3542,55 @@ async def set_user_feature_override(
     return None if mode == "inherit" else mode
 
 
+async def get_system_setting(key: str) -> str | None:
+    """خواندن مقدار رشته‌ای یک تنظیم سیستمی."""
+    k = str(key or "").strip()
+    if not k:
+        return None
+    async with _session() as s:
+        val = await s.scalar(select(SystemSetting.value).where(SystemSetting.key == k))
+        return None if val is None else str(val)
+
+
+async def get_all_system_settings() -> dict[str, str]:
+    """خواندن یک‌جای تمام کلیدهای system_settings."""
+    async with _session() as s:
+        rows = (await s.execute(select(SystemSetting.key, SystemSetting.value))).all()
+        return {str(k): str(v) for k, v in rows if k is not None and v is not None}
+
+
+async def set_system_setting(key: str, value: str) -> str:
+    """درج یا بروزرسانی یک تنظیم متنی در system_settings همراه با ابطال فوری کش اقتصاد."""
+    k = str(key or "").strip()
+    if not k:
+        raise ValueError("Setting key must be a non-empty string")
+    sv = str(value)
+    async with _session() as s:
+        stmt = (
+            sqlite_insert(SystemSetting)
+            .values(key=k, value=sv)
+            .on_conflict_do_update(
+                index_elements=["key"],
+                set_={"value": sv},
+            )
+        )
+        await s.execute(stmt)
+    _notify_economy_change()
+    return sv
+
+
+async def delete_system_settings(keys: list[str] | tuple[str, ...] | set[str]) -> int:
+    """حذف اتمیک لیستی از کلیدهای system_settings و ابطال فوری کش اقتصاد."""
+    clean_keys = [str(k).strip() for k in keys if str(k or "").strip()]
+    if not clean_keys:
+        return 0
+    async with _session() as s:
+        res = await s.execute(delete(SystemSetting).where(SystemSetting.key.in_(clean_keys)))
+        deleted = int(res.rowcount or 0)
+    _notify_economy_change()
+    return deleted
+
+
 async def get_system_settings_int(keys: list[str] | tuple[str, ...]) -> dict[str, int]:
     """Fetch integer system settings for requested keys."""
     if not keys:
@@ -3554,6 +3625,7 @@ async def set_system_setting_int(key: str, value: int) -> int:
             )
         )
         await s.execute(stmt)
+    _notify_economy_change()
     return iv
 
 
@@ -5318,6 +5390,10 @@ async def settle_pvp_session(
     win_uid = int(winner_user_id)
     now_utc = utcnow()
 
+    from core.economy_settings import get_setting_int
+
+    live_rake_pct = await get_setting_int("pvp_rake_percent")
+
     async with _begin_immediate_session() as s:
         sess = await s.get(BettingSession, sid)
         if sess is None or sess.mode != "pvp" or sess.status != "active":
@@ -5339,11 +5415,7 @@ async def settle_pvp_session(
             return {"ok": False, "error": "winner_not_participant"}
 
         total_pot = int(sess.total_pot or 0)
-        rake_pct = int(sess.rake_percent or 0)
-        rake = (total_pot * rake_pct) // 100
-        if rake_pct > 0 and total_pot > 0:
-            rake = max(1, rake)
-        net_payout = max(0, total_pot - rake)
+        rake, net_payout = calc_pvp_rake_and_payout(total_pot, live_rake_pct)
 
         res = await s.execute(
             update(BettingSession)
@@ -5355,6 +5427,7 @@ async def settle_pvp_session(
             .values(
                 status="settled",
                 winner_user_id=win_uid,
+                rake_percent=live_rake_pct,
                 rake_burned=rake,
                 payout_total=net_payout,
                 updated_at_utc=now_utc,

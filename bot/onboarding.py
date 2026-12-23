@@ -19,6 +19,7 @@ from bot.texts import t
 from bot.ui_theme import styled_button
 from bot.user_profile import render_user_profile_for_user
 from core import entitlements
+from core.economy_settings import effective_int, get_economy_state
 from core.feature_registry import FEATURES
 from database import db
 
@@ -128,11 +129,20 @@ async def render_onboarding_step(
         )
         safe_name = html.escape(str(first_name))
         need_gender = user.get("gender") not in ("male", "female")
-        gender_nudge = (
-            "\n\n✨ برای شخصی‌سازی بازی‌ها و تکمیل سریع پروفایل (🎁 <b>+۱۰۰ سکه هدیه</b>)، جنسیت خود را انتخاب کنید:"
-            if need_gender
-            else "\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری» می‌توانید <b>+۱۰۰ 🪙 سکه هدیه</b> دریافت کنید!"
-        )
+        _, ov_ob = await get_economy_state()
+        pf_bonus = effective_int(ov_ob, "profile_completion_bonus", 100)
+        if pf_bonus > 0:
+            gender_nudge = (
+                f"\n\n✨ برای شخصی‌سازی بازی‌ها و تکمیل سریع پروفایل (🎁 <b>+{pf_bonus:,} سکه هدیه</b>)، جنسیت خود را انتخاب کنید:"
+                if need_gender
+                else f"\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری» می‌توانید <b>+{pf_bonus:,} 🪙 سکه هدیه</b> دریافت کنید!"
+            )
+        else:
+            gender_nudge = (
+                "\n\n✨ برای شخصی‌سازی بازی‌ها، جنسیت خود را انتخاب کنید:"
+                if need_gender
+                else ""
+            )
         text = (
             "👋 <b>۱/۳ — خوش آمدید!</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"

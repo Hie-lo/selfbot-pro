@@ -21,6 +21,7 @@ from telegram.ext import ContextTypes
 from config import ADMIN_TELEGRAM_ID
 from bot.ui_theme import styled_button
 from core import loyalty
+from core.economy_settings import effective_int, get_economy_state
 from core.loyalty import (
     GENDER_CHANGE_COST,
     IRAN_PROVINCES,
@@ -219,6 +220,7 @@ def render_profile_editor_view(
     user: dict,
     *,
     bonus_banner: str | None = None,
+    profile_bonus: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     pid = html.escape(str(user.get("public_id") or "---"), quote=True)
     nick = user.get("nickname")
@@ -253,16 +255,19 @@ def render_profile_editor_view(
         "</blockquote>"
     )
 
+    pf_bonus = PROFILE_COMPLETION_BONUS if profile_bonus is None else max(0, int(profile_bonus))
     if claimed:
         lines.append(
-            f"🎁 تکمیل پروفایل: <code>{done_cnt}/5</code> • ✅ پاداش {PROFILE_COMPLETION_BONUS} سکه دریافت شده\n"
+            f"🎁 تکمیل پروفایل: <code>{done_cnt}/5</code> • ✅ پاداش {pf_bonus:,} سکه دریافت شده\n"
             f"🪙 موجودی سکه: <b>{coins:,}</b>"
         )
-    else:
+    elif pf_bonus > 0:
         lines.append(
             f"🎁 پیشرفت تکمیل: <code>{done_cnt}/5</code> مورد\n"
-            f"▫️ با تکمیل ۵ مورد اصلی (بدون نیاز به بیوگرافی)، <b>🪙 +{PROFILE_COMPLETION_BONUS} سکه</b> هدیه بگیرید!"
+            f"▫️ با تکمیل ۵ مورد اصلی (بدون نیاز به بیوگرافی)، <b>🪙 +{pf_bonus:,} سکه</b> هدیه بگیرید!"
         )
+    else:
+        lines.append(f"🎁 پیشرفت تکمیل پروفایل: <code>{done_cnt}/5</code> مورد")
 
     rows: list[list] = [
         [
@@ -407,6 +412,20 @@ async def _safe_edit(
         raise
 
 
+async def _render_live_profile_editor(
+    user: dict,
+    *,
+    bonus_banner: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    _, overrides = await get_economy_state()
+    pf_bonus = effective_int(overrides, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
+    return render_profile_editor_view(
+        user,
+        bonus_banner=bonus_banner,
+        profile_bonus=pf_bonus,
+    )
+
+
 async def _maybe_claim_bonus_banner(db_uid: int, *, bot=None) -> tuple[str | None, dict]:
     try:
         res = await loyalty.claim_profile_completion_bonus(db_uid)
@@ -414,22 +433,30 @@ async def _maybe_claim_bonus_banner(db_uid: int, *, bot=None) -> tuple[str | Non
         logger.debug(f"profile bonus claim skipped: {exc}")
         res = {"awarded": 0}
     u_fresh = await db.get_user_by_id(db_uid)
-    if res.get("awarded", 0) > 0:
-        inv_bonus = int(res.get("invitee_referral_bonus") or 0)
-        if inv_bonus > 0:
-            base_bonus = int(res.get("profile_bonus") or PROFILE_COMPLETION_BONUS)
-            banner = (
-                f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
-                f"<b>🪙 +{int(res['awarded'])} سکه</b> جایزه به حساب شما اضافه شد "
-                f"({base_bonus} تکمیل پروفایل + {inv_bonus} هدیه دعوت)!"
-            )
-        else:
-            banner = (
-                f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
-                f"<b>🪙 +{int(res['awarded'])} سکه</b> جایزه به حساب شما اضافه شد!"
-            )
+    if res.get("reason") == "claimed":
+        awarded_val = int(res.get("awarded") or 0)
+        banner: str | None = None
+        if awarded_val > 0:
+            inv_bonus = int(res.get("invitee_referral_bonus") or 0)
+            if inv_bonus > 0:
+                base_bonus = int(res.get("profile_bonus") or 0)
+                banner = (
+                    f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
+                    f"<b>🪙 +{awarded_val:,} سکه</b> جایزه به حساب شما اضافه شد "
+                    f"({base_bonus:,} تکمیل پروفایل + {inv_bonus:,} هدیه دعوت)!"
+                )
+            else:
+                banner = (
+                    f"🎉 <b>تبریک!</b> پروفایل شما کامل شد و "
+                    f"<b>🪙 +{awarded_val:,} سکه</b> جایزه به حساب شما اضافه شد!"
+                )
 
-        if int(res.get("referrer_awarded") or 0) > 0 and res.get("referrer_telegram_id") and bot is not None:
+        if (
+            int(res.get("referrer_awarded") or 0) > 0
+            and not res.get("referral_disabled")
+            and res.get("referrer_telegram_id")
+            and bot is not None
+        ):
             raw_nick = str((u_fresh or {}).get("nickname") or "").strip()
             safe_nick = html.escape(raw_nick) if raw_nick else "یک کاربر جدید"
             used_m = int(res.get("referrer_month_used") or 0)
@@ -521,7 +548,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             context.user_data.pop("profile_input", None)
         user = await ensure_seeded_nickname(from_user, user)
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await query.answer()
         await _safe_edit(query, txt, kb, context=context)
         return
@@ -553,10 +580,13 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         else:
             txt, kb = await _render_main_menu(from_user, u_cur)
             if not bool(u_cur.get("profile_bonus_claimed", False)):
-                txt = (
-                    f"{txt}\n\n"
-                    f"🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{PROFILE_COMPLETION_BONUS} 🪙 سکه هدیه بگیرید!"
-                )
+                _, ov_sg = await get_economy_state()
+                pf_b = effective_int(ov_sg, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
+                if pf_b > 0:
+                    txt = (
+                        f"{txt}\n\n"
+                        f"🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{pf_b:,} 🪙 سکه هدیه بگیرید!"
+                    )
         await _safe_edit(query, txt, kb)
         return
 
@@ -608,7 +638,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             else f"✅ جنسیت تغییر کرد (-{GENDER_CHANGE_COST} سکه)"
         )
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await query.answer(toast, show_alert=(st == "changed_paid"))
         await _safe_edit(query, txt, kb)
         return
@@ -645,7 +675,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         await db.update_user_profile(uid, age=age_v)
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await query.answer(f"✅ سن روی {age_v} سال تنظیم شد.")
         await _safe_edit(query, txt, kb)
         return
@@ -678,7 +708,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         prov_name = IRAN_PROVINCES[p_idx]
         await db.update_user_profile(uid, province=prov_name)
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await query.answer(f"✅ استان: {prov_name}")
         await _safe_edit(query, txt, kb)
         return
@@ -711,7 +741,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         await db.update_user_profile(uid, photo_file_id=fid)
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await query.answer("✅ عکس پروفایل تلگرام ذخیره شد!")
         await _safe_edit(query, txt, kb)
         return
@@ -719,7 +749,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if act == "phdel" and len(parts) == 2:
         await db.update_user_profile(uid, photo_file_id=None)
         u_fresh = await db.get_user_by_id(uid) or user
-        txt, kb = render_profile_editor_view(u_fresh)
+        txt, kb = await _render_live_profile_editor(u_fresh)
         await query.answer("🗑 عکس پروفایل حذف شد.")
         await _safe_edit(query, txt, kb)
         return
@@ -760,7 +790,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if act == "biodel" and len(parts) == 2:
         await db.update_user_profile(uid, bio=None)
         u_fresh = await db.get_user_by_id(uid) or user
-        txt, kb = render_profile_editor_view(u_fresh)
+        txt, kb = await _render_live_profile_editor(u_fresh)
         await query.answer("🗑 بیوگرافی پاک شد.")
         await _safe_edit(query, txt, kb)
         return
@@ -865,7 +895,7 @@ async def handle_profile_input(update: Update, context: ContextTypes.DEFAULT_TYP
         user_data.pop("profile_input", None)
         await db.update_user_profile(uid, photo_file_id=fid)
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await msg.reply_text(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
         return True
 
@@ -895,7 +925,7 @@ async def handle_profile_input(update: Update, context: ContextTypes.DEFAULT_TYP
         user_data.pop("profile_input", None)
         await db.update_user_profile(uid, **{field: clean_val})
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
-        txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
+        txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
         await msg.reply_text(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
         return True
 

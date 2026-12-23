@@ -41,7 +41,8 @@ from core.betting_engine import (
     release_session_lock,
     user_level_from_tier_slug,
 )
-from core.economy_config import get_tier_economy, tehran_day_key
+from core.economy_config import calc_pvp_rake_and_payout, get_tier_economy, tehran_day_key
+from core.economy_settings import get_setting_int
 from core.games_engine import (
     GLASS_BRIDGE_MAX_STEPS,
     HILO_MAX_STEPS,
@@ -1134,10 +1135,15 @@ def render_bridge_card(
 _PENALTY_ZONE_FA: dict[str, str] = {"l": "چپ", "c": "وسط", "r": "راست"}
 
 
-def _pvp_pot_and_net(stake: int, players_count: int) -> tuple[int, int, int]:
+def _pvp_pot_and_net(
+    stake: int,
+    players_count: int,
+    pvp_rake_percent: int | None = None,
+) -> tuple[int, int, int, int]:
+    pct = PVP_RAKE_PERCENT if pvp_rake_percent is None else max(0, min(50, int(pvp_rake_percent)))
     pot = max(0, int(stake)) * max(1, int(players_count))
-    rake = max(1, (pot * PVP_RAKE_PERCENT) // 100) if (PVP_RAKE_PERCENT > 0 and pot > 0) else 0
-    return pot, rake, max(0, pot - rake)
+    rake, net = calc_pvp_rake_and_payout(pot, pct)
+    return pot, rake, net, pct
 
 
 def render_penalty_card(
@@ -1146,17 +1152,24 @@ def render_penalty_card(
     winner_balance: int | None = None,
     net_payout: int | None = None,
     rake_burned: int | None = None,
+    pvp_rake_percent: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """رندر لابی، ضربه فعال (مخفی‌نگه‌داشتن انتخاب) و پایان پنالتی PvP با بهداشت کامل HTML و BiDi."""
     p0_safe = sanitize_display_name(g.players[0][1], max_len=24) if g.players else "بازیکن"
-    pot, rake, net_win = _pvp_pot_and_net(g.stake, max(2, len(g.players)))
+    pot, rake, net_win, rake_pct = _pvp_pot_and_net(g.stake, max(2, len(g.players)), pvp_rake_percent)
+    rake_desc = (
+        "۰٪ کارمزد — کل میز برای برنده"
+        if rake_pct <= 0
+        else f"{rake_pct}٪ کارمزد میز — {100 - rake_pct}٪ کل میز برای برنده"
+    )
+    rake_short = "بدون کارمزد" if rake_pct <= 0 else f"{rake_pct}٪ کارمزد"
 
     if g.status == "open":
         lines = [
             f"⚽ <b>پنالتی شرطی (۲ نفره)</b> • میز <code>{g.session_id}</code>",
             f"👤 میزبان: <b>{p0_safe}</b>",
             f"💰 شرط نفر: <code>{g.stake:,}</code> سکه | مجموع میز: <code>{pot:,}</code> سکه",
-            f"🏆 جایزه برنده: <code>{net_win:,}</code> سکه (۱۰٪ کارمزد میز — ۹۰٪ کل میز برای برنده)",
+            f"🏆 جایزه برنده: <code>{net_win:,}</code> سکه ({rake_desc})",
             "",
             f"👥 بازیکنان (<code>{len(g.players)}/2</code>):",
             f"▫️ بازیکن ۱: <b>{p0_safe}</b>",
@@ -1190,7 +1203,7 @@ def render_penalty_card(
         lines = [
             "⚽ <b>ضربات پنالتی شرطی</b>",
             f"📊 نتیجه — بازیکن ۱ <b>{p0_safe}</b> <code>{g.score[0]}</code> : <code>{g.score[1]}</code> <b>{p1_safe}</b>",
-            f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه (۱۰٪ کارمزد)",
+            f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه ({rake_short})",
             kick_hdr,
             f"🎯 شوت‌زن: <b>{s_safe}</b> ({s_st})",
             f"🧤 دروازه‌بان: <b>{k_safe}</b> ({k_st})",
@@ -1245,7 +1258,7 @@ def render_penalty_card(
         hdr = "⏱ <b>برد با انصراف/تاخیر حریف!</b>" if g.result == "timeout_win" else "🏆 <b>پایان مسابقه!</b>"
         lines.append(hdr)
         lines.append(f"🏆 برنده: <b>{win_safe}</b>")
-        lines.append(f"💰 جایزه برنده: <code>{pay_show:,}</code> سکه (۱۰٪ کارمزد میز: <code>{rake_show:,}</code>)")
+        lines.append(f"💰 جایزه برنده: <code>{pay_show:,}</code> سکه ({rake_short}: <code>{rake_show:,}</code>)")
         if winner_balance is not None:
             lines.append(f"💳 موجودی برنده: <code>{int(winner_balance):,}</code> سکه")
 
@@ -1261,17 +1274,24 @@ def render_roulette_card(
     winner_balance: int | None = None,
     net_payout: int | None = None,
     rake_burned: int | None = None,
+    pvp_rake_percent: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """رندر لابی، خشاب فعال و برنده نهایی رولت روسی PvP با بهداشت کامل HTML و BiDi."""
     host_safe = sanitize_display_name(g.player_name(g.host_user_id), max_len=24)
-    pot, rake, net_win = _pvp_pot_and_net(g.stake, len(g.players))
+    pot, rake, net_win, rake_pct = _pvp_pot_and_net(g.stake, len(g.players), pvp_rake_percent)
+    rake_desc = (
+        "کارمزد میز: ۰٪ (کل میز برای آخرین بازمانده)"
+        if rake_pct <= 0
+        else f"کارمزد میز: {rake_pct}٪ ({100 - rake_pct}٪ کل میز برای آخرین بازمانده)"
+    )
+    rake_short = "بدون کارمزد" if rake_pct <= 0 else f"{rake_pct}٪ کارمزد"
 
     if g.status == "open":
         lines = [
             f"🔫 <b>رولت روسی شرطی</b> (<code>{len(g.players)}/{g.max_players}</code> نفر)",
             f"👤 میزبان: <b>{host_safe}</b>",
             f"💰 شرط نفر: <code>{g.stake:,}</code> سکه | مجموع فعلی میز: <code>{pot:,}</code> سکه",
-            "💸 کارمزد میز: ۱۰٪ (۹۰٪ کل میز برای آخرین بازمانده)",
+            f"💸 {rake_desc}",
             "",
             "👥 بازیکنان حاضر:",
         ]
@@ -1299,7 +1319,7 @@ def render_roulette_card(
         cur_safe = sanitize_display_name(g.player_name(cur_uid), max_len=24)
         lines = [
             "🔫 <b>رولت روسی شرطی</b>",
-            f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه (۱۰٪ کارمزد)",
+            f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه ({rake_short})",
             f"🔫 خشاب: <code>۱</code> گلوله در <code>{g.chambers_left}</code> خانه",
             f"🎯 نوبت شلیک: <b>{cur_safe}</b>",
         ]
@@ -1343,7 +1363,7 @@ def render_roulette_card(
             lines.append(f"💥 بازیکن <b>{act_safe}</b> تیر خورد و حذف شد.")
     lines.extend([
         f"🏆 برنده نهایی: <b>{win_safe}</b>",
-        f"💰 جایزه برنده: <code>{pay_show:,}</code> سکه (۱۰٪ کارمزد میز: <code>{rake_show:,}</code>)",
+        f"💰 جایزه برنده: <code>{pay_show:,}</code> سکه ({rake_short}: <code>{rake_show:,}</code>)",
     ])
     if winner_balance is not None:
         lines.append(f"💳 موجودی برنده: <code>{int(winner_balance):,}</code> سکه")
@@ -1367,6 +1387,7 @@ def _pve_stake_article(
     *,
     daily_net_profit: int = 0,
     bot_username: str = "selfer_pro_bot",
+    pvp_rake_percent: int | None = None,
 ) -> tuple[str, InlineQueryResultArticle]:
     spec = _PVE_ARTICLE_SPECS[game_type]
     t_card, kb_card = build_stake_picker_card(
@@ -1375,6 +1396,7 @@ def _pve_stake_article(
         actor,
         daily_net_profit=daily_net_profit,
         bot_username=bot_username,
+        pvp_rake_percent=pvp_rake_percent,
     )
     art_id = f"{spec['id_prefix']}-{actor['id']}" if actor is not None else f"{spec['id_prefix']}-guest"
     desc = spec["desc"] if actor is not None else "برای شروع بازی شرطی در Xp ثبت‌نام کن"
@@ -1420,6 +1442,7 @@ def _game_articles_for_user(
     actor: dict | None = None,
     daily_bet_net_profit: int = 0,
     bot_username: str = "selfer_pro_bot",
+    pvp_rake_percent: int | None = None,
 ) -> list[tuple[str, InlineQueryResultArticle]]:
     items: list[tuple[str, InlineQueryResultArticle]] = []
 
@@ -1505,6 +1528,7 @@ def _game_articles_for_user(
                 pve_actor,
                 daily_net_profit=daily_bet_net_profit,
                 bot_username=bot_username,
+                pvp_rake_percent=pvp_rake_percent,
             )
         )
 
@@ -1548,6 +1572,7 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     bal = int(actor.get("loyalty_points") or 0)
     tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
     bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
+    live_rake_pct = await get_setting_int("pvp_rake_percent")
     articles = _game_articles_for_user(
         db_uid,
         iq.from_user.id,
@@ -1558,6 +1583,7 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         actor=actor,
         daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
         bot_username=bot_uname,
+        pvp_rake_percent=live_rake_pct,
     )
     results = _match_game_articles(articles, iq.query or "")
     await iq.answer(results, cache_time=0, is_personal=True)
@@ -1588,6 +1614,7 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
         bal = int(actor.get("loyalty_points") or 0)
         tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
         bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
+        live_rake_pct = await get_setting_int("pvp_rake_percent")
         results.extend(
             art
             for _, art in _game_articles_for_user(
@@ -1600,6 +1627,7 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
                 actor=actor,
                 daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
                 bot_username=bot_uname,
+                pvp_rake_percent=live_rake_pct,
             )
         )
 
@@ -2938,6 +2966,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             policy = get_bet_tier_policy(tier_order)
             dk = tehran_day_key()
             sess_key = f"{code2}:{nonce[:16]}"
+            live_rake_pct = await get_setting_int("pvp_rake_percent")
             try:
                 async with pvp_st_lock:
                     lob_res = await db.create_pvp_betting_lobby(
@@ -2945,7 +2974,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         game_type,
                         actor_tg,
                         amt,
-                        PVP_RAKE_PERCENT,
+                        live_rake_pct,
                         policy,
                         dk,
                         max_players=max_p,
@@ -2968,7 +2997,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             )
                             register_penalty_game(g_pn)
                             start_toast = f"⚽ میز پنالتی با شرط {amt:,} سکه باز شد!"
-                            t_txt, t_kb = render_penalty_card(g_pn)
+                            t_txt, t_kb = render_penalty_card(g_pn, pvp_rake_percent=live_rake_pct)
                         else:
                             g_rr = RussianRouletteGame.create_lobby(
                                 session_id=sid,
@@ -2979,7 +3008,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             )
                             register_roulette_game(g_rr)
                             start_toast = f"🔫 میز رولت روسی با شرط {amt:,} سکه باز شد!"
-                            t_txt, t_kb = render_roulette_card(g_rr)
+                            t_txt, t_kb = render_roulette_card(g_rr, pvp_rake_percent=live_rake_pct)
                     except Exception:
                         try:
                             await db.refund_betting_session(sid, status="refunded")
@@ -3120,12 +3149,14 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         bet_stat = await db.get_user_daily_bet_stat(actor_tg, tehran_day_key())
+        live_rake_pct = await get_setting_int("pvp_rake_percent")
         t_pick, kb_pick = build_stake_picker_card(
             game_type,
             picker_label,
             user,
             daily_net_profit=int(bet_stat.get("net_profit") or 0),
             bot_username=_resolve_bot_username(context),
+            pvp_rake_percent=live_rake_pct,
         )
         await query.answer(f"{icon} مبلغ شرط دست جدید را انتخاب کنید.")
         await _safe_edit(query, t_pick, kb_pick)
@@ -3355,6 +3386,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         get_pvp = get_penalty_game if code2 == "pn" else get_roulette_game
         unreg_pvp = unregister_penalty_game if code2 == "pn" else unregister_roulette_game
         render_pvp = render_penalty_card if code2 == "pn" else render_roulette_card
+        live_rake_pct = await get_setting_int("pvp_rake_percent")
         pvp_lock = get_session_lock(f"pvp:{sid}")
         release_after = False
 
@@ -3444,12 +3476,12 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             else "🔫 ظرفیت تکمیل شد و رولت روسی شروع شد!"
                         )
                         await query.answer(toast_msg)
-                        t_txt, t_kb = render_pvp(g_pvp)
+                        t_txt, t_kb = render_pvp(g_pvp, pvp_rake_percent=live_rake_pct)
                         await _safe_edit(query, t_txt, t_kb)
                         return
 
                     await query.answer(f"✅ وارد میز شدی! ({len(g_pvp.players)}/{g_pvp.max_players})")
-                    t_txt, t_kb = render_pvp(g_pvp)
+                    t_txt, t_kb = render_pvp(g_pvp, pvp_rake_percent=live_rake_pct)
                     await _safe_edit(query, t_txt, t_kb)
                     return
 
@@ -3485,7 +3517,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
                     g_pvp.leave(actor_tg)
                     await query.answer(f"🚪 از میز خارج شدی و {g_pvp.stake:,} سکه برگشت."[:200])
-                    t_txt, t_kb = render_roulette_card(g_pvp)
+                    t_txt, t_kb = render_roulette_card(g_pvp, pvp_rake_percent=live_rake_pct)
                     await _safe_edit(query, t_txt, t_kb)
                     return
 
@@ -3531,7 +3563,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         raise
 
                     await query.answer("🔫 بازی رولت روسی شروع شد!")
-                    t_txt, t_kb = render_roulette_card(g_pvp)
+                    t_txt, t_kb = render_roulette_card(g_pvp, pvp_rake_percent=live_rake_pct)
                     await _safe_edit(query, t_txt, t_kb)
                     return
 
@@ -3610,7 +3642,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             return
                         z_fa = _PENALTY_ZONE_FA[zone]
                         await query.answer(f"✅ انتخاب تو ({z_fa}) ثبت شد — منتظر حریف."[:200])
-                        t_txt, t_kb = render_penalty_card(g_pvp)
+                        t_txt, t_kb = render_penalty_card(g_pvp, pvp_rake_percent=live_rake_pct)
                         await _safe_edit(query, t_txt, t_kb)
                         return
 
@@ -3629,7 +3661,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         last_k = g_pvp.kicks[-1]
                         last_msg = "⚽ گل شد!" if last_k[5] else "🧤 دروازه‌بان مهار کرد!"
                         await query.answer(f"{last_msg} — نوبت ضربه {g_pvp.kick_idx + 1}"[:200])
-                        t_txt, t_kb = render_penalty_card(g_pvp)
+                        t_txt, t_kb = render_penalty_card(g_pvp, pvp_rake_percent=live_rake_pct)
                         await _safe_edit(query, t_txt, t_kb)
                         return
 
@@ -3647,7 +3679,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             await _safe_edit(query, t_exp, kb_exp)
                             return
                         await query.answer("🤝 تساوی پس از ۱۶ ضربه! سکه هر دو بازیکن بازگشت.", show_alert=True)
-                        t_txt, t_kb = render_penalty_card(g_pvp)
+                        t_txt, t_kb = render_penalty_card(g_pvp, pvp_rake_percent=live_rake_pct)
                         await _safe_edit(query, t_txt, t_kb)
                         return
 
@@ -3673,6 +3705,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         winner_balance=int(settle_res.get("winner_balance") or 0),
                         net_payout=pay_amt,
                         rake_burned=int(settle_res["rake_burned"]),
+                        pvp_rake_percent=live_rake_pct,
                     )
                     await _safe_edit(query, t_txt, t_kb)
                     return
@@ -3729,6 +3762,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         winner_balance=int(settle_res.get("winner_balance") or 0),
                         net_payout=pay_amt,
                         rake_burned=int(settle_res["rake_burned"]),
+                        pvp_rake_percent=live_rake_pct,
                     )
                     await _safe_edit(query, t_txt, t_kb)
                     return
@@ -3776,7 +3810,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             else "😮‍💨 کلیک! شانس آوردی و زنده موندی."
                         )
                         await query.answer(toast, show_alert=(r_kind == "hit"))
-                        t_txt, t_kb = render_roulette_card(g_pvp)
+                        t_txt, t_kb = render_roulette_card(g_pvp, pvp_rake_percent=live_rake_pct)
                         await _safe_edit(query, t_txt, t_kb)
                         return
 
@@ -3788,7 +3822,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     unreg_pvp(sid)
                     release_after = True
                     if not settle_res.get("ok"):
-                        await query.answer("⏳ مهلت این بازی به پایان رسیده است.", show_alert=True)
+                        await query.answer("⏳ مهلت این مسابقه به پایان رسیده است.", show_alert=True)
                         t_exp, kb_exp = _render_pvp_closed_notice(
                             "rr", host_uid, "⏳ مهلت این بازی به پایان رسیده است."
                         )
@@ -3805,6 +3839,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         winner_balance=int(settle_res.get("winner_balance") or 0),
                         net_payout=pay_amt,
                         rake_burned=int(settle_res["rake_burned"]),
+                        pvp_rake_percent=live_rake_pct,
                     )
                     await _safe_edit(query, t_txt, t_kb)
                     return
@@ -3850,7 +3885,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                             await _safe_edit(query, t_exp, kb_exp)
                             return
                         await query.answer("⏱ بازیکن غایب حذف شد و بازی ادامه دارد.")
-                        t_txt, t_kb = render_roulette_card(g_pvp)
+                        t_txt, t_kb = render_roulette_card(g_pvp, pvp_rake_percent=live_rake_pct)
                         await _safe_edit(query, t_txt, t_kb)
                         return
 
@@ -3879,6 +3914,7 @@ async def cb_betting_games(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         winner_balance=int(settle_res.get("winner_balance") or 0),
                         net_payout=pay_amt,
                         rake_burned=int(settle_res["rake_burned"]),
+                        pvp_rake_percent=live_rake_pct,
                     )
                     await _safe_edit(query, t_txt, t_kb)
                     return

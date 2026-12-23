@@ -142,6 +142,8 @@ from bot.onboarding import (
     should_auto_onboard,
 )
 from bot.start_messages import render_registered_start_text
+from core.economy_settings import effective_int, get_economy_state
+from core.loyalty import PROFILE_COMPLETION_BONUS
 from core.crypto import encrypt, decrypt
 from core import client_manager, access, entitlements
 
@@ -272,8 +274,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             username=tg_user.username or "",
         )
         await db.audit_log(user["id"], "register", "New user")
+    snap_eco, overrides_eco = await get_economy_state()
+    ref_enabled = bool(snap_eco.get("referral_enabled", 1))
+    pf_bonus = effective_int(overrides_eco, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
+
     args = getattr(context, "args", None)
-    if args and not is_admin_id(tg_user.id):
+    if args and ref_enabled and not is_admin_id(tg_user.id):
         m = _REF_START_RE.match(str(args[0] or "").strip())
         if m:
             try:
@@ -330,9 +336,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if (
         not is_admin_id(tg_user.id)
+        and pf_bonus > 0
         and not bool(user.get("profile_bonus_claimed", False))
     ):
-        text = f"{text}\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
+        text = f"{text}\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{pf_bonus:,} 🪙 سکه هدیه بگیرید!"
     await update.message.reply_text(
         text,
         parse_mode="HTML",
@@ -1119,8 +1126,10 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         if trial_activated:
             ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
         u_fresh_login = await db.get_user_by_id(user["id"]) or user
-        if not bool(u_fresh_login.get("profile_bonus_claimed", False)):
-            ok_text += "\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
+        _, ov_login = await get_economy_state()
+        pf_bonus_login = effective_int(ov_login, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
+        if pf_bonus_login > 0 and not bool(u_fresh_login.get("profile_bonus_claimed", False)):
+            ok_text += f"\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{pf_bonus_login:,} 🪙 سکه هدیه بگیرید!"
         await query.edit_message_text(
             ok_text,
             reply_markup=await main_kb_for_user(
@@ -1272,8 +1281,10 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if trial_activated:
             ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
         u_fresh_login = await db.get_user_by_id(user["id"]) or user
-        if not bool(u_fresh_login.get("profile_bonus_claimed", False)):
-            ok_text += "\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
+        _, ov_login = await get_economy_state()
+        pf_bonus_login = effective_int(ov_login, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
+        if pf_bonus_login > 0 and not bool(u_fresh_login.get("profile_bonus_claimed", False)):
+            ok_text += f"\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{pf_bonus_login:,} 🪙 سکه هدیه بگیرید!"
         await safe_send(
             update.effective_chat,
             ok_text,

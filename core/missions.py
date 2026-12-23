@@ -21,12 +21,12 @@ from core.economy_config import (
     MILESTONE_MISSION_SPECS,
     MISSION_EVENT_TARGETS,
     MISSION_SPECS_BY_KEY,
-    get_daily_mission_reward,
     get_mission_reward,
-    get_tier_economy,
+    split_daily_mission_reward,
     tehran_day_key,
     tier_order_from_slug,
 )
+from core.economy_settings import get_economy_snapshot, tier_economy_from_snapshot
 from database import db
 from database.models import (
     LoyaltyTier,
@@ -63,20 +63,26 @@ async def _apply_mission_payout_in_tx(
     *,
     uid: int,
     day_key: str,
-    tier_order: int,
+    base_game_daily_cap: int,
     coin_reward: int,
     cap_boost: int,
 ) -> tuple[int, int, int]:
     """واریز اتمیک سکه و افزایش سقف بازی روزانه داخل همان تراکنش `BEGIN IMMEDIATE`."""
-    res_bal = await session.execute(
-        sa_text(
-            "UPDATE users SET "
-            "loyalty_points = COALESCE(loyalty_points, 0) + :coins "
-            "WHERE id = :uid RETURNING loyalty_points"
-        ),
-        {"coins": int(coin_reward), "uid": int(uid)},
-    )
-    new_balance = int(res_bal.scalar_one())
+    if int(coin_reward) > 0:
+        res_bal = await session.execute(
+            sa_text(
+                "UPDATE users SET "
+                "loyalty_points = COALESCE(loyalty_points, 0) + :coins "
+                "WHERE id = :uid RETURNING loyalty_points"
+            ),
+            {"coins": int(coin_reward), "uid": int(uid)},
+        )
+        new_balance = int(res_bal.scalar_one())
+    else:
+        bal_val = await session.scalar(
+            select(func.coalesce(User.loyalty_points, 0)).where(User.id == int(uid))
+        )
+        new_balance = int(bal_val or 0)
 
     if cap_boost > 0:
         await session.execute(
@@ -108,8 +114,7 @@ async def _apply_mission_payout_in_tx(
         )
         or 0
     )
-    eco = get_tier_economy(tier_order)
-    effective_daily_cap = int(eco.base_game_daily_cap) + bonus_cap_today
+    effective_daily_cap = int(base_game_daily_cap) + bonus_cap_today
     return new_balance, effective_daily_cap, bonus_cap_today
 
 
@@ -136,6 +141,10 @@ async def record_mission_event(
     except (TypeError, ValueError):
         return False
     if amt <= 0:
+        return False
+
+    snap = await get_economy_snapshot()
+    if not bool(snap.get("missions_enabled", 1)):
         return False
 
     ident = int(user_id_or_telegram_id)
@@ -190,6 +199,10 @@ async def checkin_daily_mission(
     now_utc: datetime | None = None,
 ) -> dict:
     """ثبت اتمیک حضور روزانه (`daily_checkin`) + واریز سکه و افزایش سقف بازی امروز."""
+    snap = await get_economy_snapshot()
+    if not bool(snap.get("missions_enabled", 1)):
+        return {"ok": False, "error": "missions_disabled"}
+
     tg_id = int(telegram_id)
     now_dt = _normalize_utc(now_utc)
     day_key = tehran_day_key(now_dt)
@@ -205,7 +218,10 @@ async def checkin_daily_mission(
 
         uid = int(user.id)
         tier_order = await _resolve_tier_order_in_tx(s, user.tier_slug)
-        coin_reward, cap_boost = get_daily_mission_reward(tier_order, "daily_checkin")
+        eco = tier_economy_from_snapshot(snap, tier_order)
+        coin_reward, cap_boost = split_daily_mission_reward(
+            eco.mission_direct_daily, eco.mission_boost_cap, "daily_checkin"
+        )
 
         await s.execute(
             sqlite_insert(UserMissionProgress)
@@ -253,7 +269,7 @@ async def checkin_daily_mission(
             s,
             uid=uid,
             day_key=day_key,
-            tier_order=tier_order,
+            base_game_daily_cap=int(eco.base_game_daily_cap),
             coin_reward=coin_reward,
             cap_boost=cap_boost,
         )
@@ -284,6 +300,10 @@ async def claim_mission_reward(
     if mkey == "daily_checkin":
         return await checkin_daily_mission(telegram_id, now_utc=now_utc)
 
+    snap = await get_economy_snapshot()
+    if not bool(snap.get("missions_enabled", 1)):
+        return {"ok": False, "error": "missions_disabled"}
+
     tg_id = int(telegram_id)
     now_dt = _normalize_utc(now_utc)
     day_key = tehran_day_key(now_dt)
@@ -300,7 +320,13 @@ async def claim_mission_reward(
 
         uid = int(user.id)
         tier_order = await _resolve_tier_order_in_tx(s, user.tier_slug)
-        coin_reward, cap_boost = get_mission_reward(tier_order, mkey)
+        eco = tier_economy_from_snapshot(snap, tier_order)
+        if spec.period == "daily":
+            coin_reward, cap_boost = split_daily_mission_reward(
+                eco.mission_direct_daily, eco.mission_boost_cap, mkey
+            )
+        else:
+            coin_reward, cap_boost = get_mission_reward(tier_order, mkey)
 
         upd = await s.execute(
             update(UserMissionProgress)
@@ -344,7 +370,7 @@ async def claim_mission_reward(
             s,
             uid=uid,
             day_key=day_key,
-            tier_order=tier_order,
+            base_game_daily_cap=int(eco.base_game_daily_cap),
             coin_reward=coin_reward,
             cap_boost=cap_boost,
         )
@@ -367,6 +393,8 @@ async def get_user_missions_snapshot(
     now_utc: datetime | None = None,
 ) -> dict:
     """دریافت نمای فقط-خواندنی ماموریت‌های روزانه، دستاوردها و شمارنده دکمه (`claimable_count`)."""
+    snap = await get_economy_snapshot()
+    missions_enabled = bool(snap.get("missions_enabled", 1))
     tg_id = int(telegram_id)
     now_dt = _normalize_utc(now_utc)
     day_key = tehran_day_key(now_dt)
@@ -382,7 +410,7 @@ async def get_user_missions_snapshot(
 
         uid = int(user.id)
         tier_order = await _resolve_tier_order_in_tx(s, user.tier_slug)
-        eco = get_tier_economy(tier_order)
+        eco = tier_economy_from_snapshot(snap, tier_order)
         tier_title_raw = await s.scalar(
             select(LoyaltyTier.title_fa).where(LoyaltyTier.slug == str(user.tier_slug or "").strip()).limit(1)
         )
@@ -417,7 +445,9 @@ async def get_user_missions_snapshot(
     daily_items: list[dict] = []
     for spec in DAILY_MISSION_SPECS:
         row = by_key.get((spec.key, day_key))
-        coin_r, boost_r = get_daily_mission_reward(tier_order, spec.key)
+        coin_r, boost_r = split_daily_mission_reward(
+            eco.mission_direct_daily, eco.mission_boost_cap, spec.key
+        )
         claimed = row is not None and row.claimed_at_utc is not None
         if spec.key == "daily_checkin":
             progress = 1 if claimed else 0
@@ -465,11 +495,15 @@ async def get_user_missions_snapshot(
             }
         )
 
-    claimable_count = sum(1 for item in daily_items if item["claimable"]) + sum(
-        1 for item in milestone_items if item["claimable"]
+    claimable_count = (
+        sum(1 for item in daily_items if item["claimable"])
+        + sum(1 for item in milestone_items if item["claimable"])
+        if missions_enabled
+        else 0
     )
     return {
         "ok": True,
+        "missions_enabled": missions_enabled,
         "tier_order": tier_order,
         "tier_title_fa": tier_title_fa,
         "day_key": day_key,

@@ -33,6 +33,11 @@ from core.economy_config import (
     tehran_day_key,
     tier_order_from_slug,
 )
+from core.economy_settings import (
+    effective_int,
+    get_economy_state,
+    tier_economy_from_snapshot,
+)
 from core.feature_registry import get_feature, is_core_feature
 from database import db
 
@@ -392,6 +397,14 @@ async def render_missions_view(telegram_id: int) -> tuple[str, InlineKeyboardMar
         ])
         return err_txt, kb_err
 
+    if not snap.get("missions_enabled", True):
+        text = (
+            "🎯 <b>ماموریت‌ها و دستاوردها</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "⛔ بخش ماموریت‌ها موقتاً توسط مدیریت غیرفعال شده است."
+        )
+        return text, InlineKeyboardMarkup([[styled_button("🔙 بازگشت", callback_data="up:home")]])
+
     tier_order = int(snap.get("tier_order") or 1)
     safe_tier = html.escape(str(snap.get("tier_title_fa") or f"سطح {tier_order}"))
     points_earned = int(snap.get("points_earned") or 0)
@@ -464,6 +477,9 @@ async def render_missions_view(telegram_id: int) -> tuple[str, InlineKeyboardMar
 
 
 async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    snap, overrides = await get_economy_state()
+    token_price = effective_int(overrides, "ai_token_coin_price", AI_TOKEN_COIN_PRICE)
+
     u_fresh = await db.get_user_by_id(db_user_id) or {}
     lp = int(u_fresh.get("loyalty_points") or 0)
     ai_tokens = int(u_fresh.get("ai_tokens") or 0)
@@ -474,7 +490,7 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
         if isinstance(tier_row, dict) and tier_row.get("sort_order") is not None
         else tier_order_from_slug(tier_slug)
     )
-    eco = get_tier_economy(tier_order)
+    eco = tier_economy_from_snapshot(snap, tier_order)
     tok_cap = int(eco.ai_token_daily_buy_cap)
     day_key = tehran_day_key()
     used_today = (
@@ -513,10 +529,10 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
     lines.extend([
         "",
         "🤖 <b>تبدیل سکه به توکن هوش مصنوعی</b>",
-        f"💳 موجودی توکن فعلی: <b>{ai_tokens:,}</b>  |  💰 قیمت: <b>{AI_TOKEN_COIN_PRICE:,} سکه / توکن</b>",
+        f"💳 موجودی توکن فعلی: <b>{ai_tokens:,}</b>  |  💰 قیمت: <b>{token_price:,} سکه / توکن</b>",
     ])
     if tok_cap <= 0:
-        lines.append("🔒 خرید توکن هوش مصنوعی از سطح ۲ فعال میشه")
+        lines.append("🔒 خرید توکن هوش مصنوعی در سطح فعلی فعال نیست.")
     else:
         lines.append(f"📊 سهمیه باقی‌مانده امروز: <b>{tok_remaining}/{tok_cap}</b> توکن")
         if tok_remaining == 0:
@@ -524,15 +540,15 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
         else:
             rows.append([
                 styled_button(
-                    f"🪙 خرید ۱ توکن هوش مصنوعی ({AI_TOKEN_COIN_PRICE:,} سکه)",
+                    f"🪙 خرید ۱ توکن هوش مصنوعی ({token_price:,} سکه)",
                     callback_data="up:buy_tok:1",
-                    style="primary" if lp >= AI_TOKEN_COIN_PRICE else None,
+                    style="primary" if lp >= token_price else None,
                 )
             ])
-            if tok_remaining >= 3 and lp >= (AI_TOKEN_COIN_PRICE * 3):
+            if tok_remaining >= 3 and lp >= (token_price * 3):
                 rows.append([
                     styled_button(
-                        f"🪙 خرید ۳ توکن هوش مصنوعی ({AI_TOKEN_COIN_PRICE * 3:,} سکه)",
+                        f"🪙 خرید ۳ توکن هوش مصنوعی ({token_price * 3:,} سکه)",
                         callback_data="up:buy_tok:3",
                         style="success",
                     )
@@ -684,6 +700,8 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
                 await query.answer(toast[:200], show_alert=False)
             elif res.get("error") == "already_claimed":
                 await query.answer("حضور روزانه امروزت قبلاً ثبت شده است.", show_alert=False)
+            elif res.get("error") == "missions_disabled":
+                await query.answer("⛔ بخش ماموریت‌ها موقتاً توسط مدیریت غیرفعال شده است.", show_alert=True)
             else:
                 await query.answer("⛔ امکان ثبت حضور روزانه وجود ندارد.", show_alert=True)
                 return
@@ -716,6 +734,8 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
                 await query.answer("جایزه این ماموریت قبلاً دریافت شده است.", show_alert=False)
             elif res.get("error") == "not_completed":
                 await query.answer("⏳ این ماموریت هنوز تکمیل نشده است.", show_alert=True)
+            elif res.get("error") == "missions_disabled":
+                await query.answer("⛔ بخش ماموریت‌ها موقتاً توسط مدیریت غیرفعال شده است.", show_alert=True)
             else:
                 await query.answer("⛔ امکان دریافت جایزه وجود ندارد.", show_alert=True)
                 return
@@ -900,7 +920,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         else:
             err = res.get("error")
             if err == "tier_locked":
-                await query.answer("🔒 خرید توکن هوش مصنوعی از سطح ۲ فعال میشه.", show_alert=True)
+                await query.answer("🔒 خرید توکن هوش مصنوعی در سطح فعلی فعال نیست.", show_alert=True)
             elif err == "daily_token_cap_reached":
                 await query.answer("⏳ سهمیه خرید امروزت تکمیل شده — ریست در ۰۰:۰۰ تهران.", show_alert=True)
             elif err == "insufficient_balance":
@@ -916,16 +936,33 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
 
     # ── دعوت دوستان ──
     if action == "ref":
+        snap, overrides = await get_economy_state()
+        if not bool(snap.get("referral_enabled", 1)):
+            text = (
+                "🤝 <b>دعوت دوستان و کسب سکه</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "⛔ سیستم دعوت دوستان موقتاً توسط مدیریت غیرفعال شده است."
+            )
+            kb = InlineKeyboardMarkup([
+                [styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")],
+            ])
+            await query.answer()
+            await _safe_edit(query, text, kb)
+            return
+
         u_fresh = await db.get_user_by_id(db_user_id) or user
         month_key = datetime.now(timezone.utc).strftime("%Y-%m")
         stats = await db.get_referral_stats(db_user_id, month_key)
         rules = await loyalty.get_loyalty_rules()
-        ref_pts = int(rules.get("referral_points") or 0)
+        ref_pts = effective_int(overrides, "referral_points", int(rules.get("referral_points") or 0))
+        ref_bonus = effective_int(overrides, "referral_profile_referrer_bonus", loyalty.REFERRAL_PROFILE_REFERRER_BONUS)
+        inv_bonus = effective_int(overrides, "referral_profile_invitee_bonus", loyalty.REFERRAL_PROFILE_INVITEE_BONUS)
+        prof_bonus = effective_int(overrides, "profile_completion_bonus", loyalty.PROFILE_COMPLETION_BONUS)
+        cap_m = effective_int(overrides, "referral_profile_monthly_cap", loyalty.REFERRAL_PROFILE_MONTHLY_CAP)
         pub_id = str(u_fresh.get("public_id") or "").strip()
         ref_token = pub_id if pub_id else str(db_user_id)
         bot_username = await _resolve_bot_username(context)
 
-        cap_m = int(loyalty.REFERRAL_PROFILE_MONTHLY_CAP)
         quota_note = (
             f"(سهمیه این ماه: <b>{stats['monthly_profile_used']}/{cap_m}</b>)"
             if cap_m > 0
@@ -933,8 +970,8 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         )
         summary_card = (
             "<blockquote>"
-            f"🎁 تکمیل پروفایل دوستت: <b>+{loyalty.REFERRAL_PROFILE_REFERRER_BONUS} سکه</b> برای تو و "
-            f"<b>+{loyalty.REFERRAL_PROFILE_INVITEE_BONUS} سکه</b> برای دوستت "
+            f"🎁 تکمیل پروفایل دوستت: <b>+{ref_bonus:,} سکه</b> برای تو و "
+            f"<b>+{inv_bonus:,} سکه</b> برای دوستت "
             f"{quota_note}\n"
             f"💎 اولین خرید اشتراک دوستت: <b>+{ref_pts:,} سکه</b> (نامحدود)\n"
             f"👥 دعوت‌شده: <b>{stats['total_invited']:,}</b> | "
@@ -958,10 +995,15 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
             return
 
         invite_link = f"https://t.me/{bot_username}?start=ref_{ref_token}"
-        share_msg = (
-            f"با لینک زیر وارد ربات شو، پروفایلت رو تکمیل کن و "
-            f"{loyalty.REFERRAL_PROFILE_INVITEE_BONUS} سکه هدیه دعوت (+۱۰۰ سکه تکمیل پروفایل) و ۷ روز تست رایگان بگیر!"
-        )
+        if inv_bonus > 0 and prof_bonus > 0:
+            bonus_hint = f"{inv_bonus:,} سکه هدیه دعوت (+{prof_bonus:,} سکه تکمیل پروفایل) و "
+        elif inv_bonus > 0:
+            bonus_hint = f"{inv_bonus:,} سکه هدیه دعوت و "
+        elif prof_bonus > 0:
+            bonus_hint = f"{prof_bonus:,} سکه تکمیل پروفایل و "
+        else:
+            bonus_hint = ""
+        share_msg = f"با لینک زیر وارد ربات شو، پروفایلت رو تکمیل کن و {bonus_hint}۷ روز تست رایگان بگیر!"
         share_url = f"https://t.me/share/url?url={quote(invite_link, safe='')}&text={quote(share_msg, safe='')}"
         text = (
             "🤝 <b>دعوت دوستان و کسب سکه</b>\n"

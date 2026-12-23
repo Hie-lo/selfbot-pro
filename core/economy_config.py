@@ -275,11 +275,14 @@ MISSION_EVENT_TARGETS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
-def get_daily_mission_reward(tier_order: int, mission_key: str) -> tuple[int, int]:
-    """تقسیم دقیق پاداش روزانه و افزایش سقف بازی بین ۳ ماموریت بدون خطای گرد کردن."""
-    eco = get_tier_economy(tier_order)
-    direct = int(eco.mission_direct_daily)
-    boost = int(eco.mission_boost_cap)
+def split_daily_mission_reward(
+    direct_total: int,
+    boost_total: int,
+    mission_key: str,
+) -> tuple[int, int]:
+    """تقسیم دقیق جمع سکه و بوست روزانه بین ۳ ماموریت روزانه بدون خطای گرد کردن."""
+    direct = max(0, int(direct_total))
+    boost = max(0, int(boost_total))
 
     m1_c = (direct * 20) // 100
     m2_c = (direct * 35) // 100
@@ -297,6 +300,26 @@ def get_daily_mission_reward(tier_order: int, mission_key: str) -> tuple[int, in
     if mission_key not in mapping:
         raise ValueError(f"Unknown daily mission key: {mission_key!r}")
     return mapping[mission_key]
+
+
+def calc_pvp_rake_and_payout(total_pot: int, rake_percent: int) -> tuple[int, int]:
+    """محاسبه‌ی قطعی کارمزد میز PvP و جایزه‌ی خالص برنده (تضمین rake + payout == pot)."""
+    pot = max(0, int(total_pot))
+    pct = max(0, min(50, int(rake_percent)))
+    if pot <= 0 or pct <= 0:
+        return (0, pot)
+    rake = min(pot - 1, max(1, (pot * pct) // 100)) if pot > 1 else 0
+    return (rake, pot - rake)
+
+
+def get_daily_mission_reward(tier_order: int, mission_key: str) -> tuple[int, int]:
+    """تقسیم دقیق پاداش روزانه و افزایش سقف بازی بین ۳ ماموریت بدون خطای گرد کردن."""
+    eco = get_tier_economy(tier_order)
+    return split_daily_mission_reward(
+        eco.mission_direct_daily,
+        eco.mission_boost_cap,
+        mission_key,
+    )
 
 
 def get_mission_reward(tier_order: int, mission_key: str) -> tuple[int, int]:

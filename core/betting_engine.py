@@ -153,6 +153,7 @@ def build_stake_picker_card(
     daily_net_profit: int = 0,
     nonce: str | None = None,
     bot_username: str | None = "selfer_pro_bot",
+    pvp_rake_percent: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """ساخت کارت کاملاً stateless انتخاب مبلغ شرط (بدون هیچ نوشتن در دیتابیس)."""
     if game_type not in GAME_CODE_MAP:
@@ -224,7 +225,11 @@ def build_stake_picker_card(
         "مبلغ شرط خود را انتخاب کنید:",
     ]
     if game_type in ("penalty", "roulette"):
-        lines.append(f"💸 کارمزد میز: <b>{PVP_RAKE_PERCENT}٪</b> ({100 - PVP_RAKE_PERCENT}٪ کل میز برای برنده)")
+        rake_pct = PVP_RAKE_PERCENT if pvp_rake_percent is None else max(0, min(50, int(pvp_rake_percent)))
+        if rake_pct <= 0:
+            lines.append("💸 کارمزد میز: <b>۰٪</b> (کل میز برای برنده)")
+        else:
+            lines.append(f"💸 کارمزد میز: <b>{rake_pct}٪</b> ({100 - rake_pct}٪ کل میز برای برنده)")
     if policy.level == 1:
         eco1 = get_tier_economy(1)
         eco2 = get_tier_economy(2)

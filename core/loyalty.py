@@ -32,6 +32,12 @@ from core.economy_config import (
     tehran_day_key,
     tier_order_from_slug,
 )
+from core.economy_settings import (
+    effective_int,
+    get_economy_state,
+    get_setting_bool,
+    tier_economy_from_snapshot,
+)
 from core.feature_registry import get_feature, is_core_feature
 from database import db
 from database.models import (
@@ -974,6 +980,8 @@ async def purchase_locked_feature(
 
 async def award_referral_loyalty(invitee_user_id: int) -> dict | None:
     """Atomically pay one-time referral reward to referrer on invitee's first paid subscription."""
+    if not await get_setting_bool("referral_enabled"):
+        return None
     uid = int(invitee_user_id)
     rules = await get_loyalty_rules()
     pts = max(0, int(rules["referral_points"]))
@@ -1350,6 +1358,7 @@ async def get_user_game_stats(user_id: int) -> list[dict]:
 async def get_user_profile_summary(user_id: int) -> dict:
     """Build complete loyalty, token balance, progress & game statistics summary for `users.id`."""
     uid = int(user_id)
+    snap, overrides = await get_economy_state()
     factory = db.get_session_factory()
     async with factory() as s:
         user = await s.get(User, uid)
@@ -1399,7 +1408,8 @@ async def get_user_profile_summary(user_id: int) -> dict:
         )
 
     lp = int(user.loyalty_points or 0)
-    tier_eco = get_tier_economy(int(current_tier.sort_order or 1))
+    tier_eco = tier_economy_from_snapshot(snap, int(current_tier.sort_order or 1))
+    token_price = effective_int(overrides, "ai_token_coin_price", AI_TOKEN_COIN_PRICE)
     daily_game_earned = int(daily_game_row.points_earned or 0) if daily_game_row is not None else 0
     daily_game_bonus_cap = int(daily_game_row.bonus_cap or 0) if daily_game_row is not None else 0
     daily_game_cap = int(tier_eco.base_game_daily_cap) + daily_game_bonus_cap
@@ -1455,6 +1465,8 @@ async def get_user_profile_summary(user_id: int) -> dict:
         "base_game_daily_cap": int(tier_eco.base_game_daily_cap),
         "daily_game_bonus_cap": daily_game_bonus_cap,
         "bonus_cap": daily_game_bonus_cap,
+        "ai_token_coin_price": token_price,
+        "ai_token_daily_buy_cap": int(tier_eco.ai_token_daily_buy_cap),
     }
 
 
@@ -1519,6 +1531,8 @@ async def grant_game_reward(
     fire_win = False
     result_payload: dict
 
+    snap, overrides = await get_economy_state()
+
     async with _get_user_lock(db_uid):
         async with _tx() as s:
             u_row = await s.get(User, db_uid)
@@ -1547,7 +1561,9 @@ async def grant_game_reward(
                 )
 
             tier_order = await _resolve_user_tier_order_in_tx(s, u_row.tier_slug)
-            eco = get_tier_economy(tier_order)
+            eco = tier_economy_from_snapshot(snap, tier_order)
+            max_host = effective_int(overrides, "max_daily_host_bonuses", MAX_DAILY_HOST_BONUSES)
+            max_pair = effective_int(overrides, "max_pairwise_daily_rewards", MAX_PAIRWISE_DAILY_REWARDS)
 
             daily_row = await s.scalar(
                 select(UserDailyGameStat).where(
@@ -1572,7 +1588,7 @@ async def grant_game_reward(
 
             if opp_norm:
                 _prune_pairwise_tracker(today)
-                if _PAIRWISE_GAME_REWARDS.get((db_uid, opp_norm, today), 0) >= MAX_PAIRWISE_DAILY_REWARDS:
+                if _PAIRWISE_GAME_REWARDS.get((db_uid, opp_norm, today), 0) >= max_pair:
                     return {
                         "awarded": 0,
                         "reason": "pairwise_cap",
@@ -1593,7 +1609,7 @@ async def grant_game_reward(
             effective_raw = req_pts
             host_bonus_counted = False
             if is_host and host_part > 0:
-                if cur_host_cnt >= MAX_DAILY_HOST_BONUSES:
+                if cur_host_cnt >= max_host:
                     effective_raw = max(0, req_pts - host_part)
                     if effective_raw == 0:
                         result_payload = {
@@ -1885,9 +1901,12 @@ async def purchase_ai_tokens_with_coins(
     if q_int not in (1, 3):
         return {"ok": False, "error": "invalid_quantity"}
 
+    snap, overrides = await get_economy_state()
+    token_price = effective_int(overrides, "ai_token_coin_price", AI_TOKEN_COIN_PRICE)
+
     tg_uid = int(telegram_id)
     day_key = tehran_day_key(now_utc)
-    total_cost = q_int * AI_TOKEN_COIN_PRICE
+    total_cost = q_int * token_price
 
     async with db._begin_immediate_session() as s:
         user = (
@@ -1899,10 +1918,10 @@ async def purchase_ai_tokens_with_coins(
             return {"ok": False, "error": "user_banned"}
 
         tier_order = await _resolve_user_tier_order_in_tx(s, user.tier_slug)
-        eco = get_tier_economy(tier_order)
+        eco = tier_economy_from_snapshot(snap, tier_order)
         cap = int(eco.ai_token_daily_buy_cap)
         if cap <= 0:
-            return {"ok": False, "error": "tier_locked", "min_tier": 2}
+            return {"ok": False, "error": "tier_locked"}
 
         used_today = (
             int(user.ai_token_shop_count or 0)
@@ -1950,6 +1969,7 @@ async def purchase_ai_tokens_with_coins(
             "ok": True,
             "qty": q_int,
             "cost": total_cost,
+            "price_per_token": token_price,
             "new_balance": int(row[0]),
             "ai_tokens": int(row[1]),
             "used_today": int(row[2]),
@@ -2072,8 +2092,23 @@ async def claim_profile_completion_bonus(
     *,
     now_utc: datetime | None = None,
 ) -> dict:
-    """اعطای اتمیک ۱۰۰ سکه تکمیل پروفایل + ۵۰ سکه دعوت دوطرفه (سقف ۵/ماه برای معرف بدون بن‌بست قفل)."""
+    """اعطای اتمیک سکه تکمیل پروفایل و پاداش دعوت دوطرفه بر اساس تنظیمات زنده اقتصاد."""
     uid = int(db_user_id)
+    snap, overrides = await get_economy_state()
+    profile_bonus = effective_int(overrides, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
+    ref_enabled = bool(snap.get("referral_enabled", 1))
+    inv_bonus_cfg = (
+        effective_int(overrides, "referral_profile_invitee_bonus", REFERRAL_PROFILE_INVITEE_BONUS)
+        if ref_enabled
+        else 0
+    )
+    ref_bonus_cfg = (
+        effective_int(overrides, "referral_profile_referrer_bonus", REFERRAL_PROFILE_REFERRER_BONUS)
+        if ref_enabled
+        else 0
+    )
+    monthly_cap_cfg = effective_int(overrides, "referral_profile_monthly_cap", REFERRAL_PROFILE_MONTHLY_CAP)
+
     new_balance = 0
     invitee_referral_bonus = 0
     referrer_id: int | None = None
@@ -2092,28 +2127,30 @@ async def claim_profile_completion_bonus(
                 return {"awarded": 0, "reason": "incomplete", "missing": missing}
 
             eligible_ref_flip = (
-                user.referred_by_user_id is not None
+                ref_enabled
+                and user.referred_by_user_id is not None
                 and not bool(user.referral_profile_rewarded)
             )
             res = await s.execute(
                 sa_text(
                     "UPDATE users SET profile_bonus_claimed = 1, "
                     "loyalty_points = COALESCE(loyalty_points, 0) + CASE "
-                    "WHEN referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
+                    "WHEN :ref_en = 1 AND referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
                     "THEN :total_ref ELSE :base END, "
                     "activity_points_total = COALESCE(activity_points_total, 0) + CASE "
-                    "WHEN referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
+                    "WHEN :ref_en = 1 AND referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
                     "THEN :total_ref ELSE :base END, "
                     "referral_profile_rewarded = CASE "
-                    "WHEN referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
+                    "WHEN :ref_en = 1 AND referred_by_user_id IS NOT NULL AND COALESCE(referral_profile_rewarded, 0) = 0 "
                     "THEN 1 ELSE COALESCE(referral_profile_rewarded, 0) END "
                     "WHERE id = :uid AND COALESCE(profile_bonus_claimed, 0) = 0 "
                     "RETURNING loyalty_points, referred_by_user_id, referral_profile_rewarded"
                 ),
                 {
                     "uid": uid,
-                    "base": PROFILE_COMPLETION_BONUS,
-                    "total_ref": PROFILE_COMPLETION_BONUS + REFERRAL_PROFILE_INVITEE_BONUS,
+                    "ref_en": 1 if ref_enabled else 0,
+                    "base": profile_bonus,
+                    "total_ref": profile_bonus + inv_bonus_cfg,
                 },
             )
             row = res.first()
@@ -2126,17 +2163,19 @@ async def claim_profile_completion_bonus(
             if eligible_ref_flip and raw_ref_id is not None and ref_rewarded_now:
                 ref_cand = int(raw_ref_id)
                 if ref_cand > 0 and ref_cand != uid:
-                    invitee_referral_bonus = REFERRAL_PROFILE_INVITEE_BONUS
+                    invitee_referral_bonus = inv_bonus_cfg
                     referrer_id = ref_cand
 
-    # گام ۲: پس از آزادسازی کامل قفل دعوت‌شونده، قفل معرف را برای پرداخت +۵۰ با سقف ۵/ماه می‌گیریم
+    # گام ۲: پس از آزادسازی کامل قفل دعوت‌شونده، قفل معرف را برای پرداخت پاداش معرف می‌گیریم
     referrer_awarded = 0
-    referrer_reason = "none"
+    referrer_reason = "referral_disabled" if not ref_enabled else "none"
     referrer_telegram_id: int | None = None
     referrer_month_used = 0
     referrer_new_balance: int | None = None
 
-    if referrer_id is not None:
+    if ref_enabled and referrer_id is not None and ref_bonus_cfg <= 0:
+        referrer_reason = "zero_bonus"
+    elif ref_enabled and referrer_id is not None:
         dt_now = datetime.now(timezone.utc) if now_utc is None else now_utc
         if dt_now.tzinfo is None:
             dt_now = dt_now.replace(tzinfo=timezone.utc)
@@ -2155,7 +2194,7 @@ async def claim_profile_completion_bonus(
                         if ref_u.referral_profile_month == month_key
                         else 0
                     )
-                    cap = int(REFERRAL_PROFILE_MONTHLY_CAP)
+                    cap = int(monthly_cap_cfg)
                     if cap > 0 and used >= cap:
                         referrer_reason = "monthly_cap_reached"
                         referrer_month_used = used
@@ -2172,7 +2211,7 @@ async def claim_profile_completion_bonus(
                                 "RETURNING loyalty_points, telegram_id"
                             ),
                             {
-                                "bonus": REFERRAL_PROFILE_REFERRER_BONUS,
+                                "bonus": ref_bonus_cfg,
                                 "ym": month_key,
                                 "cnt": new_cnt,
                                 "rid": referrer_id,
@@ -2182,7 +2221,7 @@ async def claim_profile_completion_bonus(
                         if rrow is None:
                             referrer_reason = "banned_or_missing"
                         else:
-                            referrer_awarded = REFERRAL_PROFILE_REFERRER_BONUS
+                            referrer_awarded = ref_bonus_cfg
                             referrer_reason = "awarded"
                             referrer_new_balance = int(rrow[0])
                             referrer_telegram_id = int(rrow[1])
@@ -2190,24 +2229,25 @@ async def claim_profile_completion_bonus(
 
     admin_spike_alert = False
     referrer_day_count = 0
-    if referrer_id is not None and referrer_awarded > 0:
+    if ref_enabled and referrer_id is not None and referrer_awarded > 0:
         await _fire_mission_event(referrer_id, "referral_completed")
         day_k = tehran_day_key(now_utc)
         referrer_day_count, admin_spike_alert = _record_referral_spike(referrer_id, day_k)
 
-    awarded_total = PROFILE_COMPLETION_BONUS + invitee_referral_bonus
+    awarded_total = profile_bonus + invitee_referral_bonus
     return {
         "awarded": awarded_total,
-        "profile_bonus": PROFILE_COMPLETION_BONUS,
+        "profile_bonus": profile_bonus,
         "invitee_referral_bonus": invitee_referral_bonus,
         "new_balance": new_balance,
         "reason": "claimed",
+        "referral_disabled": not ref_enabled,
         "referrer_awarded": referrer_awarded,
         "referrer_reason": referrer_reason,
         "referrer_telegram_id": referrer_telegram_id,
         "referrer_new_balance": referrer_new_balance,
         "referrer_month_used": referrer_month_used,
-        "referrer_month_cap": REFERRAL_PROFILE_MONTHLY_CAP,
+        "referrer_month_cap": monthly_cap_cfg,
         "admin_spike_alert": admin_spike_alert,
         "referrer_day_count": referrer_day_count,
     }
