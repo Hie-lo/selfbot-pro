@@ -315,7 +315,7 @@ async def test_plugin_safety_debounce_offline_and_flood():
     uid = usr["id"]
     await db.set_user_plan(72001, "premium", calc_plan_expiry(30, None))
 
-    # 1) Disallowed on starter -> silent no-op on all .ساعت commands
+    # 1) Disallowed on starter -> emits lock:name_clock warning (debounced within 5s) and ZERO profile writes!
     sb = _FakeTelethonClient(self_id=72001, first_name="Ali", last_name="Rezaei")
     plug = NameClockPlugin(sb, uid)
     plug.JITTER_ENABLED = False
@@ -330,7 +330,9 @@ async def test_plugin_safety_debounce_offline_and_flood():
         for txt in (".ساعت", ".ساعت روشن", ".ساعت فونت 2"):
             ev = _FakeCmdEvent(txt)
             await cmd_fn(ev)
-            assert ev.edits == [] and ev.deleted is False and sb.inline_queries == [] and sb.profile_calls == []
+            assert sb.profile_calls == []
+        assert len(sb.inline_queries) == 1 and sb.inline_queries[0][1] == "lock:name_clock"
+        sb.inline_queries.clear()
 
         # 2) Promote to Tier 2 ('active'), enable via .ساعت روشن -> backs up 'Rezaei' ONCE & writes clock
         await loyalty.set_user_tier_manual(uid, "active")

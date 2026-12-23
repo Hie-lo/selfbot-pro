@@ -84,7 +84,7 @@ class TypingPlugin(BasePlugin):
         async def type_cmd(event):
             if not event.out:
                 return
-            if not await self._is_entitled("typing_animation"):
+            if not await self._require_entitlement(event, "typing_animation"):
                 return
 
             text = (event.pattern_match.group(1) or "").strip()

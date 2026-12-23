@@ -12,7 +12,7 @@ from telethon import events
 
 from core import entitlements, runtime
 from database import db
-from plugins.base import BasePlugin
+from plugins.base import BasePlugin, require_entitlement_for_client
 
 _CMD_TO_QUERY: dict[str, str] = {
     "بازی": "بازی",
@@ -48,7 +48,13 @@ async def execute_inline_game_command(
     """ارسال کارت بازی از طریق inline mode ربات کنترلی با کنترل دسترسی fail-closed."""
     if not getattr(event, "out", False):
         return
-    if not await entitlements.is_feature_allowed(user_id, "inline_games"):
+    if not await require_entitlement_for_client(
+        client,
+        user_id,
+        event,
+        "inline_games",
+        bot_peer_cache=bot_peer_cache,
+    ):
         return
     ft = await db.get_feature_entry(user_id, "inline_games")
     if ft is not None and not bool(ft.get("is_enabled", True)):
@@ -118,8 +124,6 @@ class InlineGamesPlugin(BasePlugin):
 
         async def _on_game_cmd(event):
             if not getattr(event, "out", False):
-                return
-            if not await self._is_entitled("inline_games"):
                 return
             await execute_inline_game_command(
                 self.client,

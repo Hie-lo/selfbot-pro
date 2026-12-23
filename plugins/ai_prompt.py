@@ -310,8 +310,8 @@ class AIPromptPlugin(BasePlugin):
             if is_ai_prefix and first_word in _AI_REPLY_SUBCOMMANDS:
                 return
 
-            # (a) بررسی دسترسی پرامپت — خروج بی‌صدا در صورت عدم دسترسی
-            if not await self._is_entitled("ai_prompt"):
+            # (a) بررسی دسترسی پرامپت — نمایش کارت قفل در صورت عدم دسترسی
+            if not await self._require_entitlement(event, "ai_prompt"):
                 return
 
             if is_ai_prefix and not ai_prompt_text and not getattr(event, "is_reply", False):

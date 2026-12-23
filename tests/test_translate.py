@@ -127,6 +127,10 @@ class _FakeInlineQuery:
 async def main():
     from core import entitlements
     entitlements.is_feature_allowed = lambda uid, feat: asyncio.sleep(0, result=(feat == "translate"))
+    entitlements.get_feature_resolution_detail = lambda uid, feat: asyncio.sleep(
+        0,
+        result={"allowed": feat == "translate", "source": "tier", "override_mode": None, "unlock_point_cost": 0},
+    )
     runtime.bot_username = "helper_test_bot"
     sb = _FakeSBClient()
     plugin = TranslatePlugin(sb, 1)

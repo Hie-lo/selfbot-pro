@@ -230,12 +230,12 @@ async def test_user_profile_upgrade_shop_and_referral():
         await user_profile.cb_user_profile_actions(_cb_upd(q_miss), _Ctx())
         assert q_miss.answers[-1] == ("ابتدا ربات را با /start راه‌اندازی کنید.", True)
 
-    # Starter user with 0 pts -> profile_kb hides up:upg, always keeps up:shop (AI token sink) & up:ref
+    # Starter user with 0 pts -> profile_kb hides up:upg & up:shop (shop moved to main menu), keeps pf:open & up:ref
     txt0, kb0 = await user_profile.render_user_profile_for_user(
         SimpleNamespace(id=777001, first_name="پروفایل <A>"), usr
     )
     _validate_markup(kb0, max_up_bytes)
-    assert "up:upg" not in str(kb0) and "up:shop" in str(kb0) and "up:ref" in str(kb0)
+    assert "up:upg" not in str(kb0) and "up:shop" not in str(kb0) and "pf:open" in str(kb0) and "up:ref" in str(kb0)
     assert "تاس" not in txt0  # clean baseline
 
     # Point-lock ONLY 1 Tier-1 feature ('translate', 40 pts) + 1 Tier-2 feature ('save_from_link', 30 pts)
@@ -252,7 +252,7 @@ async def test_user_profile_upgrade_shop_and_referral():
     _validate_markup(kb1, max_up_bytes)
     kb1_btns = {b.callback_data: b for row in kb1.inline_keyboard for b in row}
     assert "up:upg" in kb1_btns and kb1_btns["up:upg"].to_dict().get("style") == "success"
-    assert "up:shop" in kb1_btns and "(1)" in kb1_btns["up:shop"].text  # ONLY translate, NOT save_from_link!
+    assert "pf:open" in kb1_btns and "up:shop" not in kb1_btns
 
     # Point Shop (up:shop): shows translate ONLY, NEVER higher-tier save_from_link or emoji_id!
     q_shop = _FakeQuery("up:shop", 777001)

@@ -287,23 +287,23 @@ def test_dual_profile_bonus_races_banned_and_monthly_cap():
 
         assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 250  # 5 * 50
 
-        # دعوت‌شونده ۶ در همان ماه -> خودش ۱۵۰ می‌گیرد اما معرف ۰ (سقف ماهانه تکمیل)
+        # دعوت‌شونده ۶ در همان ماه -> سقف ماهانه برداشته شده (نامحدود): هم دعوت‌شونده +۱۵۰ و هم معرف +۵۰ می‌گیرند
         inv6 = await db.create_user(3206, username="i6", first_name="دوست ۶")
         assert await db.bind_user_referrer(inv6["id"], ref["id"]) is True
         await _fill_required_profile(inv6["id"], nickname="دوست ۶")
         r6 = await loyalty.claim_profile_completion_bonus(inv6["id"], now_utc=jan)
         assert r6["awarded"] == 150 and r6["invitee_referral_bonus"] == 50
-        assert r6["referrer_awarded"] == 0 and r6["referrer_reason"] == "monthly_cap_reached"
+        assert r6["referrer_awarded"] == 50 and r6["referrer_reason"] == "awarded"
         assert (await db.get_user_by_id(inv6["id"]))["loyalty_points"] == 150
-        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 250
+        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 300
 
-        # ماه جدید (فوریه) -> سهمیه معرف ریست می‌شود و دوباره +۵۰ می‌گیرد
+        # ماه جدید (فوریه) -> شمارنده ماهانه ریست می‌شود و دوباره +۵۰ می‌گیرد
         inv7 = await db.create_user(3207, username="i7", first_name="دوست ۷")
         assert await db.bind_user_referrer(inv7["id"], ref["id"]) is True
         await _fill_required_profile(inv7["id"], nickname="دوست ۷")
         r7 = await loyalty.claim_profile_completion_bonus(inv7["id"], now_utc=feb)
         assert r7["awarded"] == 150 and r7["referrer_awarded"] == 50 and r7["referrer_month_used"] == 1
-        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 300
+        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 350
 
         # اگر referral_profile_rewarded از قبل 1 باشد -> فقط 100 و معرف 0
         inv8 = await db.create_user(3208, username="i8", first_name="دوست ۸")
@@ -312,7 +312,7 @@ def test_dual_profile_bonus_races_banned_and_monthly_cap():
         await _fill_required_profile(inv8["id"], nickname="دوست ۸")
         r8 = await loyalty.claim_profile_completion_bonus(inv8["id"], now_utc=feb)
         assert r8["awarded"] == 100 and r8["invitee_referral_bonus"] == 0 and r8["referrer_awarded"] == 0
-        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 300
+        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 350
 
         # معرف پس از ارجاع بن شده -> دعوت‌شونده سالم ۱۵۰ می‌گیرد، معرف ۰ (بدون خطا)
         inv9 = await db.create_user(3209, username="i9", first_name="دوست ۹")
@@ -321,7 +321,7 @@ def test_dual_profile_bonus_races_banned_and_monthly_cap():
         await _fill_required_profile(inv9["id"], nickname="دوست ۹")
         r9 = await loyalty.claim_profile_completion_bonus(inv9["id"], now_utc=feb)
         assert r9["awarded"] == 150 and r9["referrer_awarded"] == 0 and r9["referrer_reason"] == "banned_or_missing"
-        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 300
+        assert (await db.get_user_by_id(ref["id"]))["loyalty_points"] == 350
 
     asyncio.run(run())
 
@@ -420,7 +420,7 @@ def test_main_menu_up_ref_stats_and_privacy_safe_dm():
         )
         ref_txt, ref_kb, _ = q_ref.edits[-1]
         assert f"https://t.me/SelfBotProHelperBot?start=ref_{ref['public_id']}" in ref_txt
-        assert "2/5" in ref_txt
+        assert "نامحدود" in ref_txt and "<b>2</b>" in ref_txt and "/0" not in ref_txt
         assert "دعوت‌شده: <b>3</b>" in ref_txt
         assert "پروفایل کامل: <b>2</b>" in ref_txt
         assert "خریدار: <b>1</b>" in ref_txt

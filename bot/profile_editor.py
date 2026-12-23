@@ -18,6 +18,7 @@ from telegram import InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
+from config import ADMIN_TELEGRAM_ID
 from bot.ui_theme import styled_button
 from core import loyalty
 from core.loyalty import (
@@ -236,7 +237,7 @@ def render_profile_editor_view(
     claimed = bool(user.get("profile_bonus_claimed", False))
     coins = int(user.get("loyalty_points") or 0)
 
-    lines = ["👤 <b>پروفایل کاربری</b>"]
+    lines = ["🪪 <b>اطلاعات کاربری و پروفایل چت</b>"]
     if bonus_banner:
         lines.append(bonus_banner)
 
@@ -281,8 +282,8 @@ def render_profile_editor_view(
     if has_photo:
         rows.append([styled_button("👁 مشاهده عکس", callback_data="pf:preview", style="success")])
     rows.append([
-        styled_button("🏅 پروفایل وفاداری", callback_data="user_profile"),
-        styled_button("🔙 منوی اصلی", callback_data="back_main"),
+        styled_button("🔙 بازگشت به پروفایل", callback_data="up:home"),
+        styled_button("🏠 منوی اصلی", callback_data="back_main"),
     ])
     return "\n\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -360,7 +361,13 @@ def _photo_menu_view(user: dict) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(rows)
 
 
-async def _safe_edit(query, text: str, reply_markup: InlineKeyboardMarkup | None) -> None:
+async def _safe_edit(
+    query,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None,
+    *,
+    context: ContextTypes.DEFAULT_TYPE | None = None,
+) -> None:
     try:
         await query.edit_message_text(
             text,
@@ -369,8 +376,35 @@ async def _safe_edit(query, text: str, reply_markup: InlineKeyboardMarkup | None
             disable_web_page_preview=True,
         )
     except BadRequest as exc:
-        if "not modified" not in str(exc).lower():
-            raise
+        low = str(exc).lower()
+        if "not modified" in low:
+            return
+        if "no text in the message" in low or "there is no text" in low or "message can't be edited" in low:
+            msg = getattr(query, "message", None)
+            chat_id = getattr(getattr(msg, "chat", None), "id", None) or getattr(getattr(query, "from_user", None), "id", None)
+            if msg is not None:
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+            bot = getattr(context, "bot", None) if context else None
+            if bot is not None and chat_id is not None:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+            elif msg is not None:
+                await msg.reply_text(
+                    text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+            return
+        raise
 
 
 async def _maybe_claim_bonus_banner(db_uid: int, *, bot=None) -> tuple[str | None, dict]:
@@ -399,7 +433,13 @@ async def _maybe_claim_bonus_banner(db_uid: int, *, bot=None) -> tuple[str | Non
             raw_nick = str((u_fresh or {}).get("nickname") or "").strip()
             safe_nick = html.escape(raw_nick) if raw_nick else "یک کاربر جدید"
             used_m = int(res.get("referrer_month_used") or 0)
-            cap_m = int(res.get("referrer_month_cap") or loyalty.REFERRAL_PROFILE_MONTHLY_CAP)
+            raw_cap = res.get("referrer_month_cap")
+            cap_m = int(loyalty.REFERRAL_PROFILE_MONTHLY_CAP if raw_cap is None else raw_cap)
+            quota_line = (
+                f"📊 سهمیه این ماه شما: <b>{used_m}/{cap_m}</b>"
+                if cap_m > 0
+                else f"📊 دعوت‌های موفق این ماه شما: <b>{used_m:,}</b> (نامحدود)"
+            )
             bal_seg = (
                 f"\n🪙 موجودی فعلی سکه شما: <b>{int(res['referrer_new_balance']):,}</b>"
                 if res.get("referrer_new_balance") is not None
@@ -412,12 +452,27 @@ async def _maybe_claim_bonus_banner(db_uid: int, *, bot=None) -> tuple[str | Non
                         "🤝 <b>پاداش تکمیل پروفایل دعوت!</b>\n\n"
                         f"کاربر «<b>{safe_nick}</b>» که با لینک دعوت شما عضو شده بود، پروفایلش را کامل کرد و "
                         f"<b>+{int(res['referrer_awarded']):,} سکه</b> دریافت کردید.\n"
-                        f"📊 سهمیه این ماه شما: <b>{used_m}/{cap_m}</b>{bal_seg}"
+                        f"{quota_line}{bal_seg}"
                     ),
                     parse_mode="HTML",
                 )
             except Exception as exc:
                 logger.warning(f"Referrer profile bonus DM failed: {exc}")
+
+            if res.get("admin_spike_alert") and ADMIN_TELEGRAM_ID:
+                ref_day_cnt = int(res.get("referrer_day_count") or 0)
+                ref_tg = int(res["referrer_telegram_id"])
+                try:
+                    await bot.send_message(
+                        chat_id=int(ADMIN_TELEGRAM_ID),
+                        text=(
+                            "⚠️ <b>هشدار رشد ناگهانی دعوت پروفایل</b>\n\n"
+                            f"کاربر <code>{ref_tg}</code> امروز <b>{ref_day_cnt:,}</b> دعوت تکمیل‌شده داشته است."
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception as exc:
+                    logger.warning(f"Referral spike admin alert failed: {exc}")
 
         return banner, u_fresh or {}
     return None, u_fresh or {}
@@ -468,7 +523,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = render_profile_editor_view(u_fresh or user, bonus_banner=banner)
         await query.answer()
-        await _safe_edit(query, txt, kb)
+        await _safe_edit(query, txt, kb, context=context)
         return
 
     # ── انتخاب جنسیت سریع پس از /start (`pf:sg:m|f|skip`) ──
@@ -482,11 +537,11 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 await query.answer(str(exc), show_alert=True)
                 return
             if res.get("status") in ("cooldown", "confirm_required", "insufficient_coins"):
-                await query.answer("برای تغییر جنسیت از بخش «👤 پروفایل کاربری» اقدام کنید.", show_alert=True)
+                await query.answer("برای تغییر جنسیت از «پروفایل من ← اطلاعات کاربری» اقدام کنید.", show_alert=True)
                 return
             await query.answer("✅ جنسیت ثبت شد!")
         elif choice == "skip":
-            await query.answer("بعداً از «👤 پروفایل کاربری» انتخاب کنید.")
+            await query.answer("بعداً از «پروفایل من ← اطلاعات کاربری» انتخاب کنید.")
         else:
             await query.answer("❌ گزینه نامعتبر", show_alert=True)
             return
@@ -500,7 +555,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if not bool(u_cur.get("profile_bonus_claimed", False)):
                 txt = (
                     f"{txt}\n\n"
-                    f"🎁 با تکمیل پروفایل در «👤 پروفایل کاربری» +{PROFILE_COMPLETION_BONUS} 🪙 سکه هدیه بگیرید!"
+                    f"🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{PROFILE_COMPLETION_BONUS} 🪙 سکه هدیه بگیرید!"
                 )
         await _safe_edit(query, txt, kb)
         return

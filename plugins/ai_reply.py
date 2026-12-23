@@ -1100,12 +1100,38 @@ class AiReplyPlugin(BasePlugin):
 
     # ═══════════ کامندها ═══════════
 
+    @staticmethod
+    def _is_explicit_ai_reply_command(raw_text: str) -> bool:
+        """تشخیص دستور صریح مدیریت پاسخ هوشمند (.تنظیم یا زیرفرمان‌های .ai) بدون تداخل با .ai <پرامپت>."""
+        text = (raw_text or "").strip()
+        if re.match(r"^\.تنظیم\s+(?:مود|سطح|ایموجی)", text):
+            return True
+        m = re.match(r"^\.ai(?:\s+([\s\S]+))?$", text, re.IGNORECASE)
+        if not m:
+            return False
+        parts = (m.group(1) or "").strip().split(maxsplit=1)
+        sub = parts[0].lower() if parts else ""
+        return sub in {
+            "روشن", "on", "خاموش", "off", "بس", "ساکت", "وضعیت", "status",
+            "شخص", "جایگاه", "رابطه", "خودکار", "auto", "دستی", "manual",
+            "مود", "mode", "سطح", "level", "ایموجی", "اموجی", "emoji",
+            "نام", "اسم", "name", "چرا", "why", "سکوت", "ساعات", "quiet",
+            "سقف", "limit", "limits", "مکث", "فاصله", "idle",
+            "منطقه", "تایم‌زون", "timezone", "همه", "همه‌ی", "allprivate",
+            "سرچ", "search", "حافظه", "memory", "سبک‌سازی", "سبک", "compact",
+            "فراموش", "فراموشی", "forget", "کلید", "provider", "سرویس",
+        }
+
     async def _on_command(self, event):
         try:
             if not getattr(event, "out", True):
                 return
-            if not await self._is_entitled("ai_reply"):
-                return
+            if self._is_explicit_ai_reply_command(getattr(event, "raw_text", "") or ""):
+                if not await self._require_entitlement(event, "ai_reply"):
+                    return
+            else:
+                if not await self._is_entitled("ai_reply"):
+                    return
             await self._load_config()      # هم‌گام‌سازی با تغییرات پنل پیوی ربات
             self._cmd_notice_sent = False
             await self._handle_command(event)

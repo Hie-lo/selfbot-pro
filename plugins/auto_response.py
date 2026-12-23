@@ -134,7 +134,7 @@ class AutoResponsePlugin(BasePlugin):
         async def cmd_handler(event):
             if not event.out:
                 return
-            if not await self._is_entitled("auto_response"):
+            if not await self._require_entitlement(event, "auto_response"):
                 return
 
             text = event.message.text.strip()
@@ -161,7 +161,7 @@ class AutoResponsePlugin(BasePlugin):
         async def spam_cmd(event):
             if not event.out:
                 return
-            if not await self._is_entitled("auto_response"):
+            if not await self._require_entitlement(event, "auto_response"):
                 return
             if not event.is_reply:
                 await event.delete()
@@ -214,7 +214,7 @@ class AutoResponsePlugin(BasePlugin):
         async def stop_spam(event):
             if not event.out:
                 return
-            if not await self._is_entitled("auto_response"):
+            if not await self._require_entitlement(event, "auto_response"):
                 return
 
             chat_id = event.chat_id

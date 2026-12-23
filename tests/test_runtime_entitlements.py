@@ -42,12 +42,14 @@ from plugins.ai_reply import AiReplyPlugin  # noqa: E402
 from plugins.anti_delete import AntiDeletePlugin  # noqa: E402
 from plugins.anti_edit import AntiEditPlugin  # noqa: E402
 from plugins.banner import BannerPlugin  # noqa: E402
+from plugins.base import _reset_entitlement_warning_state  # noqa: E402
 from plugins.spam import SpamPlugin  # noqa: E402
 from plugins.translate import TranslatePlugin  # noqa: E402
 import plugins.spam as spam_mod  # noqa: E402
 
 
 async def _reset_fresh_db():
+    _reset_entitlement_warning_state()
     await db.close_db()
     if os.path.exists(_DB_FILE):
         os.remove(_DB_FILE)
@@ -156,7 +158,14 @@ def test_all_19_features_guarded_in_plugins():
     for feat in controllable:
         assert feat.key in plugin_key_to_file, f"No plugin file found for {feat.key}"
         fpath, src = plugin_key_to_file[feat.key]
-        assert f'_is_entitled("{feat.key}")' in src or f"'{feat.key}'" in src and "is_feature_allowed" in src, (
+        has_guard = (
+            f'_is_entitled("{feat.key}")' in src
+            or f'_require_entitlement(event, "{feat.key}")' in src
+            or f'_require_entitlement(event, \'{feat.key}\')' in src
+            or (f'"{feat.key}"' in src and "require_entitlement_for_client" in src)
+            or (f"'{feat.key}'" in src and "is_feature_allowed" in src)
+        )
+        assert has_guard, (
             f"Missing entitlement guard for {feat.key} in {fpath}"
         )
     print("  ✓ test_all_19_features_guarded_in_plugins (all 20 controllable keys verified)")
@@ -213,7 +222,7 @@ async def test_silent_fail_closed_and_instant_activation():
     await ae_edit(ev_ed)
     assert len(sb_ae.sent) == 1 and "before" in sb_ae.sent[0][1]
 
-    # 3) translate: tier 1 (starter) -> allowed when not point-locked; deny override -> silent; allow -> works
+    # 3) translate: tier 1 (starter) -> allowed when not point-locked; deny override -> inline lock warning (Phase 19A); allow -> works
     await db.set_global_feature_point_lock("translate", False)
     await db.update_user(6001, tier_slug="starter")
     runtime.bot_username = "helper_bot"
@@ -224,13 +233,15 @@ async def test_silent_fail_closed_and_instant_activation():
     ev_tr = _FakeCmdEvent(".ترجمه hello", pattern=r"^\.(?:ترجمه|tr)(?:\s+([\s\S]+))?$")
     await db.set_user_feature_override(uid, "translate", "deny")
     await tr_cmd(ev_tr)
-    assert ev_tr.edits == [] and ev_tr.deleted is False and sb_tr.inline_queries == []
+    assert len(sb_tr.inline_queries) == 1 and sb_tr.inline_queries[0][1] == "lock:translate" and ev_tr.deleted is True
 
+    sb_tr.inline_queries.clear()
+    ev_tr_ok = _FakeCmdEvent(".ترجمه hello", pattern=r"^\.(?:ترجمه|tr)(?:\s+([\s\S]+))?$")
     await db.set_user_feature_override(uid, "translate", "inherit")
-    await tr_cmd(ev_tr)
-    assert len(sb_tr.inline_queries) == 1 and ev_tr.deleted is True
+    await tr_cmd(ev_tr_ok)
+    assert len(sb_tr.inline_queries) == 1 and str(sb_tr.inline_queries[0][1]).startswith("tr ") and ev_tr_ok.deleted is True
 
-    # 4) spam: disallowed on starter -> silent; allow -> sends; admin bypasses global kill
+    # 4) spam: disallowed on starter -> inline lock warning & NO spam sent; allow -> sends; admin bypasses global kill
     orig_int = spam_mod.SEND_INTERVAL_SECONDS
     spam_mod.SEND_INTERVAL_SECONDS = 0
     try:
@@ -240,11 +251,12 @@ async def test_silent_fail_closed_and_instant_activation():
         sp_cmd = sb_sp.handlers[0][0]
         ev_sp = _FakeCmdEvent(".اسپم 2 hi", pattern=r"^\.(?:اسپم|spam)\s+(\d+)\s+([\s\S]+)$")
         await sp_cmd(ev_sp)
-        assert ev_sp.deleted is False and sb_sp.sent == []
+        assert sb_sp.sent == [] and len(sb_sp.inline_queries) == 1 and sb_sp.inline_queries[0][1] == "lock:spam"
 
         await db.set_user_feature_override(uid, "spam", "allow")
-        await sp_cmd(ev_sp)
-        assert ev_sp.deleted is True and len(sb_sp.sent) == 2
+        ev_sp_ok = _FakeCmdEvent(".اسپم 2 hi", pattern=r"^\.(?:اسپم|spam)\s+(\d+)\s+([\s\S]+)$")
+        await sp_cmd(ev_sp_ok)
+        assert ev_sp_ok.deleted is True and len(sb_sp.sent) == 2
 
         await db.set_global_feature_flag("spam", False)
         sb_adm = _FakeClient()
@@ -256,7 +268,7 @@ async def test_silent_fail_closed_and_instant_activation():
     finally:
         spam_mod.SEND_INTERVAL_SECONDS = orig_int
 
-    # 5) banner: commands exit silently when disallowed; _loop skips silently when killed globally & resumes
+    # 5) banner: explicit commands show lock warning once per cooldown; _loop skips SILENTLY when killed globally & resumes
     sb_bn = _FakeClient()
     sb_bn.banner_msg = type("BM", (), {"media": None, "text": "promo"})()
     bn = BannerPlugin(sb_bn, uid)
@@ -268,7 +280,8 @@ async def test_silent_fail_closed_and_instant_activation():
     ev_bn_clr = _FakeCmdEvent(".پاکسازی بنر", pattern=r"^\.پاکسازی بنر$")
     for h_fn, ev in ((set_b, ev_bn_set), (list_b, ev_bn_list), (clr_b, ev_bn_clr)):
         await h_fn(ev)
-        assert ev.deleted is False and sb_bn.sent == []
+        assert sb_bn.sent == []
+    assert len(sb_bn.inline_queries) == 1 and sb_bn.inline_queries[0][1] == "lock:banner"
 
     # Test _loop dynamic kill-switch & resume
     await db.set_user_feature_override(uid, "banner", "allow")
@@ -343,24 +356,28 @@ async def test_ai_cross_isolation_and_zero_tokens_for_reply():
         assert len(chat_calls) == 1  # ai_reply answered via LLM cleanly
         assert (await db.get_user_by_id(uid))["ai_tokens"] == 0
 
-        # .ai سلام while ai_prompt=OFF -> silent on ap, 0 AI calls
+        # .ai سلام while ai_prompt=OFF -> lock warning on ap (fallback edit since bot_username=None), 0 AI calls
         await loyalty.adjust_user_tokens(uid, 5)
         chat_calls.clear()
+        runtime.bot_username = None
         ev_p = _FakeCmdEvent(".ai سلام", pattern=_PROMPT_RE)
         await ap_cmd(ev_p)
-        assert chat_calls == [] and ev_p.edits == []
+        assert chat_calls == [] and len(ev_p.edits) == 1 and "محدود" in ev_p.edits[-1]
         assert (await db.get_user_by_id(uid))["ai_tokens"] == 5
 
-        # Case B: ai_reply=OFF, ai_prompt=ON -> .ai روشن & .ai وضعیت exit silently on BOTH; .ai سلام works!
+        # Case B: ai_reply=OFF, ai_prompt=ON -> .ai روشن shows lock warning once per cooldown, NEVER .ai وضعیت x4; .ai سلام works!
         await db.set_user_feature_override(uid, "ai_reply", "deny")
         await db.set_user_feature_override(uid, "ai_prompt", "allow")
         await db.upsert_ai_profile(uid, 888, enabled=False)
 
+        sub_edits = []
         for sub_txt in (".ai روشن", ".ai خاموش", ".ai وضعیت", ".ai سرچ تست"):
             ev_sub = _FakeCmdEvent(sub_txt, pattern=_PROMPT_RE, chat_id=888)
             await ar_cmd(ev_sub)
             await ap_cmd(ev_sub)
-            assert ev_sub.edits == [] and chat_calls == []
+            sub_edits.extend(ev_sub.edits)
+            assert chat_calls == []
+        assert len(sub_edits) == 1 and "محدود" in sub_edits[0]
         assert (await db.get_user_by_id(uid))["ai_tokens"] == 5
 
         # .ai سلام works now and costs 1 token
@@ -416,11 +433,12 @@ async def test_ai_prompt_token_economy_and_refunds():
     ai_providers.chat = _behaving_chat
 
     try:
-        # 1) Unauthorized user with 10 tokens -> silent exit, 0 deducted
+        # 1) Unauthorized user with 10 tokens -> lock warning, 0 deducted
+        runtime.bot_username = None
         await loyalty.adjust_user_tokens(uid, 10)
         ev_no = _FakeCmdEvent(".ai سلام", pattern=_PROMPT_RE)
         await cmd(ev_no)
-        assert ev_no.edits == [] and (await db.get_user_by_id(uid))["ai_tokens"] == 10
+        assert len(ev_no.edits) == 1 and "🔒" in ev_no.edits[-1] and (await db.get_user_by_id(uid))["ai_tokens"] == 10
 
         # Authorize user, reset tokens to 0
         await db.set_user_feature_override(uid, "ai_prompt", "allow")

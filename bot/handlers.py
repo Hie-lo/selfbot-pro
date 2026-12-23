@@ -122,7 +122,14 @@ from bot.inline_games import (
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar, inline_reminder
 from bot.translate_panel import cb_translate_pick, inline_translate
-from bot.user_profile import cb_user_profile, cb_user_profile_actions
+from bot.user_profile import (
+    INLINE_LOCK_PATTERN,
+    build_start_shop_view,
+    cb_user_profile,
+    cb_user_profile_actions,
+    inline_locked_feature,
+    render_user_profile_for_user,
+)
 from bot.profile_editor import (
     cb_profile_editor,
     ensure_seeded_nickname,
@@ -281,6 +288,25 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = await ensure_seeded_nickname(tg_user, user)
     except Exception as exc:
         logger.debug(f"nickname seed skipped: {exc}")
+
+    raw_start_arg = str(args[0] or "").strip() if args else ""
+    if raw_start_arg in ("shop", "profile") or raw_start_arg.startswith("shop_"):
+        if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
+            return
+        if raw_start_arg == "shop":
+            dl_text, dl_kb = await build_start_shop_view(int(user["id"]))
+        elif raw_start_arg.startswith("shop_"):
+            dl_text, dl_kb = await build_start_shop_view(int(user["id"]), fkey=raw_start_arg[5:])
+        else:
+            dl_text, dl_kb = await render_user_profile_for_user(tg_user, user)
+        await update.message.reply_text(
+            dl_text,
+            parse_mode="HTML",
+            reply_markup=dl_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
     show_ob, mark_seen = await should_auto_onboard(
         user, tg_user.id, args=args
     )
@@ -306,7 +332,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         not is_admin_id(tg_user.id)
         and not bool(user.get("profile_bonus_claimed", False))
     ):
-        text = f"{text}\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
+        text = f"{text}\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
     await update.message.reply_text(
         text,
         parse_mode="HTML",
@@ -1094,7 +1120,7 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
             ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
         u_fresh_login = await db.get_user_by_id(user["id"]) or user
         if not bool(u_fresh_login.get("profile_bonus_claimed", False)):
-            ok_text += "\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
+            ok_text += "\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
         await query.edit_message_text(
             ok_text,
             reply_markup=await main_kb_for_user(
@@ -1247,7 +1273,7 @@ async def handle_2fa_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ok_text += "\n\n🎁 ۷ روز تست رایگان برای شما فعال شد!"
         u_fresh_login = await db.get_user_by_id(user["id"]) or user
         if not bool(u_fresh_login.get("profile_bonus_claimed", False)):
-            ok_text += "\n\n🎁 با تکمیل «👤 پروفایل کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
+            ok_text += "\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +۱۰۰ 🪙 سکه هدیه بگیرید!"
         await safe_send(
             update.effective_chat,
             ok_text,
@@ -2066,6 +2092,9 @@ def register_handlers(app: Application):
     # ترجمه هوشمند inline (پشتوانه‌ی `.ترجمه` و `.tr`)
     app.add_handler(CallbackQueryHandler(cb_translate_pick, pattern=r"^tr:"))
     app.add_handler(InlineQueryHandler(inline_translate, pattern=r"^tr(?:\s|$)"))
+
+    # هشدار قفل قابلیت از طریق inline (باید پیش از پاپ‌آپ پیش‌فرض باشد)
+    app.add_handler(InlineQueryHandler(inline_locked_feature, pattern=INLINE_LOCK_PATTERN))
 
     # بازی‌های inline + پاپ‌آپ پیش‌فرض `@bot_username` بالای چت
     app.add_handler(InlineQueryHandler(inline_game_query, pattern=INLINE_GAME_FILTER_PATTERN))

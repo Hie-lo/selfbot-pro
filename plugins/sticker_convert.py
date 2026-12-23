@@ -49,7 +49,7 @@ class StickerConvertPlugin(BasePlugin):
         async def convert_cmd(event):
             if not event.out:
                 return
-            if not await self._is_entitled("sticker_convert"):
+            if not await self._require_entitlement(event, "sticker_convert"):
                 return
             if not event.is_reply:
                 await event.delete()

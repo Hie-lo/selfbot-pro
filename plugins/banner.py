@@ -29,7 +29,7 @@ class BannerPlugin(BasePlugin):
         async def set_banner(event):
             if not event.out:
                 return
-            if not await self._is_entitled("banner"):
+            if not await self._require_entitlement(event, "banner"):
                 return
             interval = int(event.pattern_match.group(1))
             if interval < 10:
@@ -70,7 +70,7 @@ class BannerPlugin(BasePlugin):
         async def list_banners(event):
             if not event.out:
                 return
-            if not await self._is_entitled("banner"):
+            if not await self._require_entitlement(event, "banner"):
                 return
             banners = await db.get_banners_for_chat(self.user_id, event.chat_id)
             if not banners:
@@ -91,7 +91,7 @@ class BannerPlugin(BasePlugin):
         async def clear_banners(event):
             if not event.out:
                 return
-            if not await self._is_entitled("banner"):
+            if not await self._require_entitlement(event, "banner"):
                 return
             chat_id = event.chat_id
             to_cancel = [k for k in self._tasks if k.startswith(f"{chat_id}_")]

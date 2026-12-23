@@ -168,7 +168,7 @@ async def main():
         try:
             ev_blocked = _FakeEvent(".ai سلام")
             await cmd_denied(ev_blocked)
-            assert chat_calls == [] and ev_blocked.edits == [] and client.sent == []
+            assert chat_calls == [] and client.sent == [] and len(ev_blocked.edits) == 1 and "🔒" in ev_blocked.edits[-1]
 
             # 3) کاربر مجاز: زیرفرمان .ai روشن نباید پردازش شود
             plugin_ok = AIPromptPlugin(client, adm["id"])

@@ -31,7 +31,7 @@ class ChannelMonitorPlugin(BasePlugin):
         async def cmd_handler(event):
             if not event.out:
                 return
-            if not await self._is_entitled("channel_monitor"):
+            if not await self._require_entitlement(event, "channel_monitor"):
                 return
             text = event.message.text.strip()
 

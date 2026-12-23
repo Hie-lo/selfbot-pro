@@ -44,7 +44,7 @@ class ForwardChannelPlugin(BasePlugin):
         async def forward_cmd(event):
             if not event.out:
                 return
-            if not await self._is_entitled("forward_channel"):
+            if not await self._require_entitlement(event, "forward_channel"):
                 return
 
             attributed = bool(event.pattern_match.group(1))
@@ -216,7 +216,7 @@ class ForwardChannelPlugin(BasePlugin):
             """🔓 بستن فوروارد گیرکرده (رفع پیام «شما فوروارد فعال دارید»)"""
             if not getattr(event, "out", True):
                 return
-            if not await self._is_entitled("forward_channel"):
+            if not await self._require_entitlement(event, "forward_channel"):
                 return
             try:
                 closed = await db.release_unfinished_jobs(
@@ -264,7 +264,7 @@ class ForwardChannelPlugin(BasePlugin):
             """🗑 حذف کامل فوروارد — برای همیشه"""
             if not getattr(event, "out", True):
                 return
-            if not await self._is_entitled("forward_channel"):
+            if not await self._require_entitlement(event, "forward_channel"):
                 return
             # اول هر جابِ فعال را متوقف کن
             try:

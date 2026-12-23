@@ -6,17 +6,25 @@ from __future__ import annotations
 
 import html
 import logging
+import re
 from datetime import datetime, timezone
 from typing import AbstractSet, Callable
 from urllib.parse import quote
 
-from telegram import InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    LinkPreviewOptions,
+    Update,
+)
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
+from bot.inline_panel_kit import resolve_inline_actor
 from bot.subscription import check_subscription
 from bot.ui_theme import styled_button
-from core import entitlements, loyalty, missions
+from core import entitlements, loyalty, missions, runtime
 from core.betting_engine import get_session_lock
 from core.economy_config import (
     AI_TOKEN_COIN_PRICE,
@@ -310,19 +318,7 @@ def profile_kb(
             style="success" if claimable_missions_count > 0 else "primary",
         )
     ])
-    shop_lbl = (
-        f"🛒 فروشگاه سکه ({int(purchasable_count):,})"
-        if purchasable_count > 0
-        else "🛒 فروشگاه سکه و توکن"
-    )
-    rows.append([
-        styled_button(
-            shop_lbl,
-            callback_data="up:shop",
-            style="primary",
-        )
-    ])
-    rows.append([styled_button("👤 پروفایل کاربری / ویرایش", callback_data="pf:open", style="primary")])
+    rows.append([styled_button("🪪 اطلاعات کاربری", callback_data="pf:open", style="primary")])
     rows.append([styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary")])
     rows.append([
         styled_button("🔄 بروزرسانی", callback_data="user_profile"),
@@ -544,8 +540,63 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
     if not ai_prompt_ok:
         lines.append("💡 مصرف توکن پس از فعال بودن قابلیت پرامپت هوش مصنوعی انجام میشه")
 
-    rows.append([styled_button("🔙 بازگشت به پروفایل", callback_data="user_profile")])
+    rows.append([
+        styled_button("👤 پروفایل من", callback_data="up:home"),
+        styled_button("🏠 منوی اصلی", callback_data="back_main"),
+    ])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def build_start_shop_view(
+    db_user_id: int,
+    fkey: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """نمای دیپ‌لینک `/start shop` و `/start shop_<key>` با اعتبارسنجی دقیق `point_locked`."""
+    clean_key = str(fkey or "").strip().lower()
+    if clean_key:
+        meta = get_feature(clean_key)
+        if meta and not is_core_feature(clean_key) and clean_key not in _ADMIN_ONLY_FEATURES:
+            detail = await entitlements.get_feature_resolution_detail(db_user_id, clean_key)
+            if detail.get("source") == "point_locked":
+                u_fresh = await db.get_user_by_id(db_user_id) or {}
+                lp = int(u_fresh.get("loyalty_points") or 0)
+                cost = int(detail.get("unlock_point_cost") or 0)
+                if cost > 0 and lp >= cost:
+                    text = (
+                        "🛒 <b>تایید خرید قابلیت با سکه</b>\n"
+                        "━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🔓 قابلیت: <b>{html.escape(meta.title_fa)}</b>\n"
+                        f"🪙 هزینه: <b>{cost:,} سکه</b>\n"
+                        f"💳 موجودی شما: <b>{lp:,} سکه</b>\n\n"
+                        "پس از خرید، این قابلیت برای همیشه در سطح فعلی و بالاتر فعال می‌شود."
+                    )
+                    kb = InlineKeyboardMarkup([
+                        [styled_button("✅ تایید خرید", callback_data=f"up:buyc:{clean_key}", style="success")],
+                        [
+                            styled_button("🛒 فروشگاه Xp", callback_data="up:shop"),
+                            styled_button("🏠 منوی اصلی", callback_data="back_main"),
+                        ],
+                    ])
+                    return text, kb
+                shortfall = max(0, cost - lp)
+                text = (
+                    "🛒 <b>باز کردن قابلیت از فروشگاه Xp</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🔒 قابلیت: <b>{html.escape(meta.title_fa)}</b>\n"
+                    f"🪙 هزینه: <b>{cost:,} سکه</b>\n"
+                    f"💳 موجودی فعلی شما: <b>{lp:,} سکه</b>\n"
+                    f"⚠️ کمبود سکه: <b>{shortfall:,} سکه</b>\n\n"
+                    "💡 از ماموریت‌ها، بازی‌های گروهی یا دعوت دوستان سکه جمع کنید."
+                )
+                kb = InlineKeyboardMarkup([
+                    [styled_button("🎯 ماموریت‌ها", callback_data="up:missions", style="primary")],
+                    [
+                        styled_button("🛒 فروشگاه Xp", callback_data="up:shop"),
+                        styled_button("🏠 منوی اصلی", callback_data="back_main"),
+                    ],
+                ])
+                return text, kb
+    return await _build_point_shop_view(db_user_id)
 
 
 async def _resolve_bot_username(context: ContextTypes.DEFAULT_TYPE | None) -> str | None:
@@ -874,11 +925,17 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         ref_token = pub_id if pub_id else str(db_user_id)
         bot_username = await _resolve_bot_username(context)
 
+        cap_m = int(loyalty.REFERRAL_PROFILE_MONTHLY_CAP)
+        quota_note = (
+            f"(سهمیه این ماه: <b>{stats['monthly_profile_used']}/{cap_m}</b>)"
+            if cap_m > 0
+            else f"(دعوت‌های موفق این ماه: <b>{stats['monthly_profile_used']:,}</b> • سقف ماهانه: <b>نامحدود</b>)"
+        )
         summary_card = (
             "<blockquote>"
             f"🎁 تکمیل پروفایل دوستت: <b>+{loyalty.REFERRAL_PROFILE_REFERRER_BONUS} سکه</b> برای تو و "
             f"<b>+{loyalty.REFERRAL_PROFILE_INVITEE_BONUS} سکه</b> برای دوستت "
-            f"(سهمیه این ماه: <b>{stats['monthly_profile_used']}/{loyalty.REFERRAL_PROFILE_MONTHLY_CAP}</b>)\n"
+            f"{quota_note}\n"
             f"💎 اولین خرید اشتراک دوستت: <b>+{ref_pts:,} سکه</b> (نامحدود)\n"
             f"👥 دعوت‌شده: <b>{stats['total_invited']:,}</b> | "
             f"✅ پروفایل کامل: <b>{stats['profile_completed_count']:,}</b> | "
@@ -921,3 +978,129 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         return
 
     await query.answer("❌ دستور نامعتبر", show_alert=True)
+
+
+INLINE_LOCK_PATTERN = r"^lock:"
+_LOCK_QUERY_RE = re.compile(r"^lock:([a-z0-9_]{1,32})$", re.IGNORECASE)
+
+
+async def inline_locked_feature(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """پاسخ Stateless به inline query قفل قابلیت (`lock:<feature_key>`) بدون نوشتن در DB یا افشای موجودی سکه."""
+    iq = update.inline_query
+    if not iq:
+        return
+    raw_q = (iq.query or "").strip()
+    m = _LOCK_QUERY_RE.match(raw_q)
+    fkey = m.group(1).lower() if m else ""
+
+    bot_uname = (
+        await _resolve_bot_username(context)
+        or str(getattr(runtime, "bot_username", "") or "").strip().lstrip("@")
+        or "selfer_pro_bot"
+    )
+
+    meta = get_feature(fkey) if fkey else None
+    is_valid_feat = bool(
+        meta is not None and not is_core_feature(fkey) and fkey not in _ADMIN_ONLY_FEATURES
+    )
+    actor = await resolve_inline_actor(iq.from_user.id)
+
+    if not is_valid_feat or actor is None:
+        kb = InlineKeyboardMarkup([
+            [styled_button("🛒 فروشگاه Xp", url=f"https://t.me/{bot_uname}?start=shop", style="primary")],
+        ])
+        msg_html = (
+            "🔒 <b>دسترسی این قابلیت محدود است</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💡 برای مشاهده و فعال‌سازی قابلیت‌ها وارد فروشگاه Xp شوید."
+        )
+        article = InlineQueryResultArticle(
+            id=f"lock_{fkey or 'invalid'}_0",
+            title="🔒 دسترسی محدود — فروشگاه Xp",
+            description="باز کردن فروشگاه Xp برای فعال‌سازی قابلیت‌ها",
+            input_message_content=InputTextMessageContent(
+                msg_html,
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ),
+            reply_markup=kb,
+        )
+        await iq.answer([article], cache_time=0, is_personal=True)
+        return
+
+    db_uid = int(actor["id"])
+    detail = await entitlements.get_feature_resolution_detail(db_uid, fkey)
+    source = str(detail.get("source") or "")
+    safe_title = html.escape(meta.title_fa)
+
+    if source == "point_locked":
+        cost = int(detail.get("unlock_point_cost") or 0)
+        title_plain = f"🔒 «{meta.title_fa}» قفل است ({cost:,} سکه)"
+        desc_plain = "برای خرید دائمی با سکه وارد فروشگاه Xp شوید."
+        msg_html = (
+            f"🔒 <b>قابلیت «{safe_title}» قفل است</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🪙 هزینه فعال‌سازی دائمی: <b>{cost:,} سکه</b>\n"
+            "💡 برای باز کردن این قابلیت به فروشگاه Xp مراجعه کنید."
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("🛒 خرید از فروشگاه Xp", url=f"https://t.me/{bot_uname}?start=shop_{fkey}", style="primary")],
+        ])
+    elif source == "tier":
+        req_order = meta.min_default_tier_order
+        tier_label = (
+            get_tier_economy(int(req_order)).title_fa
+            if req_order is not None
+            else "سطوح بالاتر"
+        )
+        title_plain = f"🔒 «{meta.title_fa}» نیازمند ارتقای سطح"
+        desc_plain = f"در دسترس از سطح «{tier_label}»"
+        msg_html = (
+            f"🔒 <b>قابلیت «{safe_title}» قفل است</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🏅 این قابلیت از سطح «<b>{html.escape(tier_label)}</b>» در دسترس است.\n"
+            "💡 برای مشاهده وضعیت ارتقا به پروفایل Xp بروید."
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("👤 مشاهده در Xp", url=f"https://t.me/{bot_uname}?start=profile", style="primary")],
+        ])
+    elif source == "global_disabled":
+        title_plain = f"⛔ «{meta.title_fa}» موقتاً غیرفعال است"
+        desc_plain = "توسط مدیریت موقتاً غیرفعال شده است."
+        msg_html = (
+            f"⛔ <b>قابلیت «{safe_title}» موقتاً غیرفعال است</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🛠 این قابلیت در حال حاضر از سمت مدیریت غیرفعال شده است."
+        )
+        kb = None
+    elif source == "override_deny":
+        title_plain = f"⛔ دسترسی «{meta.title_fa}» محدود است"
+        desc_plain = "دسترسی این قابلیت محدود شده است."
+        msg_html = (
+            f"⛔ <b>دسترسی به «{safe_title}» محدود شده است</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💬 در صورت نیاز با پشتیبانی ربات هماهنگ کنید."
+        )
+        kb = None
+    else:
+        title_plain = f"✅ قابلیت «{meta.title_fa}» فعال است"
+        desc_plain = "این قابلیت هم‌اکنون برای شما باز است."
+        msg_html = (
+            f"✅ <b>قابلیت «{safe_title}» برای شما فعال است!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💡 دستور خود را دوباره ارسال کنید."
+        )
+        kb = None
+
+    article = InlineQueryResultArticle(
+        id=f"lock_{fkey}_{source}",
+        title=title_plain,
+        description=desc_plain,
+        input_message_content=InputTextMessageContent(
+            msg_html,
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        ),
+        reply_markup=kb,
+    )
+    await iq.answer([article], cache_time=0, is_personal=True)

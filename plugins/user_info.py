@@ -352,7 +352,7 @@ class UserInfoPlugin(BasePlugin):
         self._ensure_state()
         if not getattr(event, "out", True):
             return
-        if not await self._is_entitled("user_info"):
+        if not await self._require_entitlement(event, "user_info"):
             return
         raw = to_ascii((event.raw_text or "").strip())
         parts = raw.split(maxsplit=1)

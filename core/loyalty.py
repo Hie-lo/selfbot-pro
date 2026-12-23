@@ -1966,7 +1966,39 @@ async def purchase_ai_tokens_with_coins(
 PROFILE_COMPLETION_BONUS = 100
 REFERRAL_PROFILE_INVITEE_BONUS = 50
 REFERRAL_PROFILE_REFERRER_BONUS = 50
-REFERRAL_PROFILE_MONTHLY_CAP = 5
+REFERRAL_PROFILE_MONTHLY_CAP = 0
+REFERRAL_SPIKE_ALERT_THRESHOLD = 10
+
+# Bounded in-memory Tehran-day spike tracker for admin alert deduplication.
+_REFERRAL_SPIKE_COUNTS: dict[tuple[int, str], int] = {}
+_REFERRAL_SPIKE_ALERTED: set[tuple[int, str]] = set()
+_MAX_SPIKE_TRACKER_ENTRIES = 5000
+
+
+def _reset_referral_spike_tracker() -> None:
+    """Clear in-memory referral spike state (used in unit tests)."""
+    _REFERRAL_SPIKE_COUNTS.clear()
+    _REFERRAL_SPIKE_ALERTED.clear()
+
+
+def _record_referral_spike(referrer_id: int, day_key: str) -> tuple[int, bool]:
+    """Increment Tehran-day referral completion count and emit at most 1 spike alert (>10/day)."""
+    if len(_REFERRAL_SPIKE_COUNTS) > _MAX_SPIKE_TRACKER_ENTRIES:
+        stale = [k for k in _REFERRAL_SPIKE_COUNTS if k[1] != day_key]
+        for k in stale:
+            _REFERRAL_SPIKE_COUNTS.pop(k, None)
+            _REFERRAL_SPIKE_ALERTED.discard(k)
+        while len(_REFERRAL_SPIKE_COUNTS) > _MAX_SPIKE_TRACKER_ENTRIES:
+            oldest = next(iter(_REFERRAL_SPIKE_COUNTS))
+            _REFERRAL_SPIKE_COUNTS.pop(oldest, None)
+            _REFERRAL_SPIKE_ALERTED.discard(oldest)
+    key = (int(referrer_id), str(day_key))
+    count = _REFERRAL_SPIKE_COUNTS.get(key, 0) + 1
+    _REFERRAL_SPIKE_COUNTS[key] = count
+    should_alert = count > REFERRAL_SPIKE_ALERT_THRESHOLD and key not in _REFERRAL_SPIKE_ALERTED
+    if should_alert:
+        _REFERRAL_SPIKE_ALERTED.add(key)
+    return count, should_alert
 GENDER_CHANGE_COST = 200
 GENDER_CHANGE_COOLDOWN_DAYS = 30
 
@@ -2123,7 +2155,8 @@ async def claim_profile_completion_bonus(
                         if ref_u.referral_profile_month == month_key
                         else 0
                     )
-                    if used >= REFERRAL_PROFILE_MONTHLY_CAP:
+                    cap = int(REFERRAL_PROFILE_MONTHLY_CAP)
+                    if cap > 0 and used >= cap:
                         referrer_reason = "monthly_cap_reached"
                         referrer_month_used = used
                     else:
@@ -2155,8 +2188,12 @@ async def claim_profile_completion_bonus(
                             referrer_telegram_id = int(rrow[1])
                             referrer_month_used = new_cnt
 
+    admin_spike_alert = False
+    referrer_day_count = 0
     if referrer_id is not None and referrer_awarded > 0:
         await _fire_mission_event(referrer_id, "referral_completed")
+        day_k = tehran_day_key(now_utc)
+        referrer_day_count, admin_spike_alert = _record_referral_spike(referrer_id, day_k)
 
     awarded_total = PROFILE_COMPLETION_BONUS + invitee_referral_bonus
     return {
@@ -2171,6 +2208,8 @@ async def claim_profile_completion_bonus(
         "referrer_new_balance": referrer_new_balance,
         "referrer_month_used": referrer_month_used,
         "referrer_month_cap": REFERRAL_PROFILE_MONTHLY_CAP,
+        "admin_spike_alert": admin_spike_alert,
+        "referrer_day_count": referrer_day_count,
     }
 
 

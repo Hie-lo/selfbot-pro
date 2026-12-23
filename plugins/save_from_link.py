@@ -29,7 +29,7 @@ class SaveFromLinkPlugin(BasePlugin):
         async def save_cmd(event):
             if not event.out:
                 return
-            if not await self._is_entitled("save_from_link"):
+            if not await self._require_entitlement(event, "save_from_link"):
                 return
 
             url = event.pattern_match.group(1).strip()

@@ -28,7 +28,7 @@ from core.name_clock_fonts import (
     tehran_now,
 )
 from database import db
-from plugins.base import BasePlugin
+from plugins.base import BasePlugin, require_entitlement_for_client
 
 
 def _default_cfg() -> dict:
@@ -107,8 +107,14 @@ async def execute_clock_command(
     plugin: "NameClockPlugin | None" = None,
     bot_peer_cache: list | None = None,
 ) -> None:
-    """اجرای یکپارچه‌ی `.ساعت` برای حالت روشن و خاموش پلاگین با بررسی دسترسی fail-closed."""
-    if not await entitlements.is_feature_allowed(user_id, "name_clock"):
+    """اجرای یکپارچه‌ی `.ساعت` برای حالت روشن و خاموش پلاگین با بررسی دسترسی و کارت قفل."""
+    if not await require_entitlement_for_client(
+        client,
+        user_id,
+        event,
+        "name_clock",
+        bot_peer_cache=bot_peer_cache,
+    ):
         return
 
     arg = ""
