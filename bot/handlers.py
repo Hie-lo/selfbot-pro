@@ -355,6 +355,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if getattr(context, "user_data", None):
+        context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
+        context.user_data.pop("cp_input", None)
+        context.user_data.pop("profile_input", None)
     await query.answer()
     user = await get_or_create_user(update)
     text, markup = await render_main_menu_for_user(update.effective_user, user)

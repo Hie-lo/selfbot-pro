@@ -416,6 +416,7 @@ def admin_menu_kb(
             callback_data="admin_toggle_trans_engine",
             style="primary",
         )],
+        [styled_button("♻️ ریست تنظیمات اکونومی", callback_data="ae:rst:all:adm", style="danger")],
         [styled_button("📊 آمار", callback_data="admin_stats")],
         [styled_button("🔙 بازگشت", callback_data="back_main")],
     ])

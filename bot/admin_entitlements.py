@@ -17,7 +17,9 @@ from bot.subscription import is_admin
 from bot.texts import t
 from bot.ui_theme import styled_button
 from config import ADMIN_TELEGRAM_ID
-from core import entitlements, loyalty
+from core import economy_settings, entitlements, loyalty
+from core.economy_config import TIER_ECONOMY
+from core.economy_settings import ECONOMY_SPECS_BY_KEY, ECONOMY_SETTING_SPECS, EconomySettingSpec
 from core.feature_registry import get_feature, list_controllable_features
 from database import db
 
@@ -48,6 +50,51 @@ _RULE_LABELS: tuple[tuple[str, str], ...] = (
     ("prompt_cost_video", "🎬 هزینه پرامپت ویدیو"),
 )
 _RULE_LABEL_MAP: dict[str, str] = dict(_RULE_LABELS)
+_FA_ORDINAL_DIGITS = {1: "۱", 2: "۲", 3: "۳", 4: "۴", 5: "۵", 6: "۶"}
+
+_ECON_SCOPE_META: dict[str, dict[str, str]] = {
+    "games": {
+        "title": "🎮 بازی‌ها و ضدفارم",
+        "reset_btn": "♻️ بازگردانی پیش‌فرض بازی‌ها",
+    },
+    "referrals": {
+        "title": "🤝 رفرال و پروفایل",
+        "reset_btn": "♻️ بازگردانی پیش‌فرض رفرال",
+    },
+    "ai_tokens": {
+        "title": "🪙 فروشگاه و توکن هوش مصنوعی",
+        "reset_btn": "♻️ بازگردانی پیش‌فرض توکن",
+    },
+    "missions": {
+        "title": "🎯 ماموریت‌ها و دستاوردها",
+        "reset_btn": "♻️ بازگردانی پیش‌فرض ماموریت‌ها",
+    },
+    "betting": {
+        "title": "🎲 شرط‌بندی گروهی",
+        "reset_btn": "♻️ بازگردانی پیش‌فرض شرط‌بندی",
+    },
+    "loyalty_core": {
+        "title": "⚙️ وفاداری و هزینه پرامپت",
+        "reset_btn": "♻️ بازگردانی پیش‌فرض وفاداری",
+    },
+}
+
+
+def format_mult_pct(pct: int) -> str:
+    """نمایش تمیز ضریب امتیازی (مثلاً 100 -> 1x و 125 -> 1.25x)."""
+    return f"{int(pct) / 100:.2f}".rstrip("0").rstrip(".") + "x"
+
+
+def _format_setting_value_display(spec: EconomySettingSpec, val: int) -> str:
+    if spec.value_type == "bool":
+        return "🟢 روشن" if int(val) else "🔴 خاموش"
+    if spec.value_type == "mult_pct":
+        return format_mult_pct(int(val))
+    if spec.key == "referral_profile_monthly_cap" and int(val) == 0:
+        return "نامحدود (۰)"
+    if spec.key == "pvp_rake_percent":
+        return f"{int(val)}٪"
+    return f"{int(val):,}"
 
 
 def _is_admin_update(update: Update) -> bool:
@@ -376,16 +423,17 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
     enabled_cnt = sum(1 for f in controllable if feats.get(f.key))
     appr = bool(tier.get("requires_admin_approval", True))
     appr_txt = "بله (نیازمند تایید ادمین)" if appr else "خیر (ارتقای خودکار)"
+    t_ord = int(tier["sort_order"])
 
-    text = (
-        f"🏅 <b>سطح «{html.escape(str(tier['title_fa']))}»</b> (<code>{html.escape(slug)}</code>)\n\n"
-        f"🔢 ترتیب: <b>{tier['sort_order']}</b>\n"
-        f"🪙 حداقل سکه: <b>{int(tier['min_points']):,}</b>\n"
-        f"🎟 جایزه‌ی ارتقا: <b>{int(tier['token_reward']):,} توکن</b>\n"
-        f"🛡 تایید ادمین: <b>{appr_txt}</b>\n"
-        f"🎛 قابلیت‌های فعال: <b>{enabled_cnt} از {len(controllable)}</b>"
-    )
-    kb = InlineKeyboardMarkup([
+    lines = [
+        f"🏅 <b>سطح «{html.escape(str(tier['title_fa']))}»</b> (<code>{html.escape(slug)}</code>)\n",
+        f"🔢 ترتیب: <b>{t_ord}</b>",
+        f"🪙 حداقل سکه: <b>{int(tier['min_points']):,}</b>",
+        f"🎟 جایزه‌ی ارتقا: <b>{int(tier['token_reward']):,} توکن</b>",
+        f"🛡 تایید ادمین: <b>{appr_txt}</b>",
+        f"🎛 قابلیت‌های فعال: <b>{enabled_cnt} از {len(controllable)}</b>",
+    ]
+    rows: list[list] = [
         [styled_button("🎛 قابلیت‌های این سطح", callback_data=f"ae:tf:{slug}:0", style="primary")],
         [
             styled_button("🪙 ویرایش حداقل سکه", callback_data=f"ae:te:{slug}:minp"),
@@ -398,9 +446,27 @@ async def build_tier_detail_view(slug: str) -> tuple[str, InlineKeyboardMarkup] 
                 style="success" if appr else None,
             ),
         ],
-        [styled_button("🔙 بازگشت به سطوح", callback_data="ae:tiers")],
-    ])
-    return text, kb
+    ]
+    if 1 <= t_ord <= 6:
+        snap, _ = await economy_settings.get_economy_state()
+        eco = economy_settings.tier_economy_from_snapshot(snap, t_ord)
+        mult_pct = int(round(eco.game_reward_mult * 100))
+        lines.extend([
+            "",
+            "📊 <b>تنظیمات اکونومی این سطح:</b>",
+            f"• 🎮 سقف روزانه بازی: <b>{eco.base_game_daily_cap:,}</b> (ضریب: <b>{format_mult_pct(mult_pct)}</b>)",
+            f"• 🪙 سقف خرید توکن روزانه: <b>{eco.ai_token_daily_buy_cap:,}</b>",
+            f"• 🎯 ماموریت روزانه: <b>{eco.mission_direct_daily:,}</b> سکه + <b>{eco.mission_boost_cap:,}</b> بوست",
+        ])
+        rows.append([
+            styled_button(
+                "♻️ بازگردانی تنظیمات اکونومی این سطح",
+                callback_data=f"ae:rst:tier:{t_ord}",
+                style="danger",
+            )
+        ])
+    rows.append([styled_button("🔙 بازگشت به سطوح", callback_data="ae:tiers")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
 async def build_tier_features_view(slug: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup] | None:
@@ -439,20 +505,281 @@ async def build_tier_features_view(slug: str, page: int = 0) -> tuple[str, Inlin
     return text, InlineKeyboardMarkup(rows)
 
 
+def _is_customized(spec: EconomySettingSpec, val: int) -> bool:
+    return int(val) != int(spec.default_value)
+
+
+def _line_for_spec(spec: EconomySettingSpec, val: int) -> str:
+    tag = " • <i>(سفارشی)</i>" if _is_customized(spec, val) else ""
+    return f"• {html.escape(spec.title_fa)}: <b>{html.escape(_format_setting_value_display(spec, val))}</b>{tag}"
+
+
 async def build_econ_view() -> tuple[str, InlineKeyboardMarkup]:
-    rules = await loyalty.get_loyalty_rules()
-    lines = ["⚙️ <b>قوانین سکه وفاداری و تعرفه توکن</b>\n"]
+    snap, _ = await economy_settings.get_economy_state()
+    customized_cnt = sum(1 for spec in ECONOMY_SETTING_SPECS if _is_customized(spec, snap[spec.key]))
+    ref_state = "🟢 روشن" if snap["referral_enabled"] else "🔴 خاموش"
+    mis_state = "🟢 روشن" if snap["missions_enabled"] else "🔴 خاموش"
+    lines = [
+        "⚙️ <b>تنظیمات و قوانین سکه و اقتصاد Xp</b>\n",
+        f"🤝 سیستم دعوت: <b>{ref_state}</b>  |  🎯 ماموریت‌ها: <b>{mis_state}</b>",
+        f"🪙 قیمت توکن هوش مصنوعی: <b>{snap['ai_token_coin_price']:,}</b> سکه  |  🎲 کارمزد شرط‌بندی: <b>{snap['pvp_rake_percent']}٪</b>",
+        f"🎛 تنظیمات سفارشی فعال: <b>{customized_cnt:,} مورد</b> از {len(ECONOMY_SETTING_SPECS):,}\n",
+        "بخش مورد نظر را برای مشاهده یا ویرایش انتخاب کنید:",
+    ]
+    kb = InlineKeyboardMarkup([
+        [
+            styled_button("🎮 بازی‌ها و ضدفارم", callback_data="ae:es:games", style="primary"),
+            styled_button("🤝 رفرال و پروفایل", callback_data="ae:es:referrals", style="primary"),
+        ],
+        [
+            styled_button("🪙 فروشگاه و توکن", callback_data="ae:es:ai_tokens", style="primary"),
+            styled_button("🎯 ماموریت‌ها", callback_data="ae:es:missions", style="primary"),
+        ],
+        [
+            styled_button("🎲 شرط‌بندی گروهی", callback_data="ae:es:betting", style="primary"),
+            styled_button("⚙️ وفاداری و پرامپت", callback_data="ae:es:loyalty_core", style="primary"),
+        ],
+        [styled_button("♻️ ریست کل تنظیمات اکونومی", callback_data="ae:rst:all:ec", style="danger")],
+        [styled_button("🔙 بازگشت", callback_data="ae:home")],
+    ])
+    return "\n".join(lines), kb
+
+
+async def build_econ_scope_view(scope: str) -> tuple[str, InlineKeyboardMarkup] | None:
+    sc = str(scope or "").strip().lower()
+    meta = _ECON_SCOPE_META.get(sc)
+    if meta is None:
+        return None
+    snap, _ = await economy_settings.get_economy_state()
+    lines = [f"<b>{html.escape(meta['title'])}</b>\n"]
     rows: list[list] = []
-    for idx, (key, label) in enumerate(_RULE_LABELS):
-        if idx == 6:
-            lines.append("\n<b>— هزینه هر پرامپت (.ai / .پرامپت) —</b>")
-        val = int(rules.get(key, 0))
-        lines.append(f"• {label}: <b>{val:,}</b>")
+
+    if sc == "games":
+        for k in ("max_daily_host_bonuses", "max_pairwise_daily_rewards"):
+            lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY[k], snap[k]))
         rows.append([
-            styled_button(f"{label}: {val:,}", callback_data=f"ae:ec:{key}"),
+            styled_button(f"🏠 سقف میزبانی: {snap['max_daily_host_bonuses']:,}", callback_data="ae:ec:max_daily_host_bonuses"),
+            styled_button(f"🛡 ضدفارم حریف: {snap['max_pairwise_daily_rewards']:,}", callback_data="ae:ec:max_pairwise_daily_rewards"),
         ])
-    rows.append([styled_button("🔙 بازگشت", callback_data="ae:home")])
+        lines.append("\n<b>— سقف و ضریب سکه بازی سطوح —</b>")
+        for n in range(1, 7):
+            k_cap = f"tier_l{n}_game_daily_cap"
+            k_mult = f"tier_l{n}_game_reward_mult_pct"
+            fn = _FA_ORDINAL_DIGITS[n]
+            t_title = TIER_ECONOMY[n].title_fa
+            cap_v = snap[k_cap]
+            mult_v = snap[k_mult]
+            lines.append(
+                f"• سطح {fn} ({html.escape(t_title)}): سقف <b>{cap_v:,}</b> · ضریب <b>{format_mult_pct(mult_v)}</b>"
+                + (" • <i>(سفارشی)</i>" if _is_customized(ECONOMY_SPECS_BY_KEY[k_cap], cap_v) or _is_customized(ECONOMY_SPECS_BY_KEY[k_mult], mult_v) else "")
+            )
+            rows.append([
+                styled_button(f"🎮 سقف سطح {fn}: {cap_v:,}", callback_data=f"ae:ec:{k_cap}"),
+                styled_button(f"📈 ضریب سطح {fn}: {format_mult_pct(mult_v)}", callback_data=f"ae:ec:{k_mult}"),
+            ])
+
+    elif sc == "referrals":
+        ref_on = bool(snap["referral_enabled"])
+        for k in (
+            "referral_enabled",
+            "referral_profile_monthly_cap",
+            "profile_completion_bonus",
+            "referral_profile_referrer_bonus",
+            "referral_profile_invitee_bonus",
+            "referral_points",
+        ):
+            lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY[k], snap[k]))
+        cap_lbl = "نامحدود" if snap["referral_profile_monthly_cap"] == 0 else f"{snap['referral_profile_monthly_cap']:,}"
+        rows.append([
+            styled_button(
+                f"{'✅ سیستم دعوت: روشن' if ref_on else '🔴 سیستم دعوت: خاموش'}",
+                callback_data="ae:etog:referral_enabled",
+                style="success" if ref_on else "danger",
+            )
+        ])
+        rows.append([
+            styled_button(f"📊 سقف ماهانه: {cap_lbl}", callback_data="ae:ec:referral_profile_monthly_cap"),
+            styled_button(f"🪪 تکمیل پروفایل: {snap['profile_completion_bonus']:,}", callback_data="ae:ec:profile_completion_bonus"),
+        ])
+        rows.append([
+            styled_button(f"🎁 پاداش معرف: {snap['referral_profile_referrer_bonus']:,}", callback_data="ae:ec:referral_profile_referrer_bonus"),
+            styled_button(f"🎁 پاداش مهمان: {snap['referral_profile_invitee_bonus']:,}", callback_data="ae:ec:referral_profile_invitee_bonus"),
+        ])
+        rows.append([
+            styled_button(f"💎 پاداش خرید اشتراک: {snap['referral_points']:,}", callback_data="ae:ec:referral_points"),
+        ])
+
+    elif sc == "ai_tokens":
+        lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY["ai_token_coin_price"], snap["ai_token_coin_price"]))
+        rows.append([
+            styled_button(f"🪙 قیمت هر توکن: {snap['ai_token_coin_price']:,} سکه", callback_data="ae:ec:ai_token_coin_price", style="primary"),
+        ])
+        lines.append("\n<b>— سقف خرید روزانه توکن به تفکیک سطح —</b>")
+        pair: list = []
+        for n in range(1, 7):
+            k = f"tier_l{n}_ai_token_daily_cap"
+            fn = _FA_ORDINAL_DIGITS[n]
+            lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY[k], snap[k]))
+            pair.append(styled_button(f"📦 سقف سطح {fn}: {snap[k]:,}", callback_data=f"ae:ec:{k}"))
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+
+    elif sc == "missions":
+        mis_on = bool(snap["missions_enabled"])
+        lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY["missions_enabled"], snap["missions_enabled"]))
+        rows.append([
+            styled_button(
+                f"{'✅ ماموریت‌ها: روشن' if mis_on else '🔴 ماموریت‌ها: خاموش'}",
+                callback_data="ae:etog:missions_enabled",
+                style="success" if mis_on else "danger",
+            )
+        ])
+        lines.append("\n<b>— پاداش و بوست روزانه ماموریت سطوح —</b>")
+        for n in range(1, 7):
+            k_dir = f"tier_l{n}_mission_direct_daily"
+            k_bst = f"tier_l{n}_mission_boost_cap"
+            fn = _FA_ORDINAL_DIGITS[n]
+            t_title = TIER_ECONOMY[n].title_fa
+            d_v = snap[k_dir]
+            b_v = snap[k_bst]
+            lines.append(
+                f"• سطح {fn} ({html.escape(t_title)}): سکه <b>{d_v:,}</b> · بوست سقف <b>{b_v:,}</b>"
+                + (" • <i>(سفارشی)</i>" if _is_customized(ECONOMY_SPECS_BY_KEY[k_dir], d_v) or _is_customized(ECONOMY_SPECS_BY_KEY[k_bst], b_v) else "")
+            )
+            rows.append([
+                styled_button(f"🪙 سکه سطح {fn}: {d_v:,}", callback_data=f"ae:ec:{k_dir}"),
+                styled_button(f"🚀 بوست سطح {fn}: {b_v:,}", callback_data=f"ae:ec:{k_bst}"),
+            ])
+
+    elif sc == "betting":
+        k = "pvp_rake_percent"
+        lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY[k], snap[k]))
+        lines.append(f"• سهم برنده از مجموع میز: <b>{100 - snap[k]}٪</b>")
+        rows.append([
+            styled_button(f"🔥 کارمزد سوزانده‌شده میز: {snap[k]}٪", callback_data=f"ae:ec:{k}", style="primary"),
+        ])
+
+    elif sc == "loyalty_core":
+        loy_btns = [
+            ("points_per_month", "📅 ماهانه اشتراک"),
+            ("streak_bonus_points", "🔥 پاداش استریک"),
+            ("streak_grace_days", "⏳ مهلت استریک"),
+            ("daily_activity_points_cap", "🛡 سکه فعالیت"),
+            ("daily_activity_tokens_cap", "🎟 توکن فعالیت"),
+            ("prompt_cost_text", "💬 پرامپت متن"),
+            ("prompt_cost_image", "🖼 پرامپت عکس"),
+            ("prompt_cost_voice", "🎙 پرامپت ویس"),
+            ("prompt_cost_video", "🎬 پرامپت ویدیو"),
+        ]
+        row: list = []
+        for idx, (k, short_lbl) in enumerate(loy_btns):
+            if idx == 5:
+                lines.append("\n<b>— هزینه توکن پرامپت هوشمند —</b>")
+            lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY[k], snap[k]))
+            row.append(styled_button(f"{short_lbl}: {snap[k]:,}", callback_data=f"ae:ec:{k}"))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+
+    rows.append([styled_button(meta["reset_btn"], callback_data=f"ae:rst:{sc}", style="danger")])
+    rows.append([styled_button("🔙 بازگشت", callback_data="ae:econ")])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def _resolve_reset_target(target: str) -> tuple[str, str, str, int, str] | None:
+    """بازگشت `(scope, back_cb, title_fa, key_count, safety_note)` برای اهداف مجاز ریست."""
+    t_str = str(target or "").strip().lower()
+    if t_str in _ECON_SCOPE_META:
+        cnt = sum(1 for s in ECONOMY_SETTING_SPECS if s.scope == t_str)
+        return (
+            t_str,
+            f"ae:es:{t_str}",
+            _ECON_SCOPE_META[t_str]["title"],
+            cnt,
+            "فقط تنظیمات همین بخش به مقدار پیش‌فرض کارخانه برمی‌گردد.",
+        )
+    if t_str.startswith("tier:"):
+        part_n = t_str.split(":", 1)[1]
+        if not part_n.isdigit():
+            return None
+        n = int(part_n)
+        if not (1 <= n <= 6):
+            return None
+        tiers = await db.list_tiers()
+        slug = next((str(tr["slug"]) for tr in tiers if int(tr["sort_order"]) == n), TIER_ECONOMY[n].slug)
+        t_title = next((str(tr["title_fa"]) for tr in tiers if int(tr["sort_order"]) == n), TIER_ECONOMY[n].title_fa)
+        back_cb = f"ae:t:{slug}" if any(str(tr["slug"]) == slug for tr in tiers) else "ae:tiers"
+        return (
+            f"tier:{n}",
+            back_cb,
+            f"تنظیمات اکونومی سطح «{t_title}»",
+            5,
+            "فقط ۵ تنظیم اکونومی این سطح بازگردانی می‌شوند؛ حداقل امتیاز سطح، جایزه توکن و دسترسی قابلیت‌ها تغییری نمی‌کند.",
+        )
+    if t_str in ("all:adm", "all:ec"):
+        back_cb = "admin" if t_str == "all:adm" else "ae:econ"
+        return (
+            "all",
+            back_cb,
+            "کل تنظیمات اکونومی ربات",
+            len(ECONOMY_SETTING_SPECS),
+            "شامل بخش‌های بازی‌ها، رفرال، توکن هوشمند، ماموریت‌ها، شرط‌بندی و وفاداری/پرامپت است.\n"
+            "🛡 دارایی سکه، اشتراک‌ها، حداقل امتیاز سطوح، قفل قابلیت‌ها و وضعیت مسدودی کاربران تغییری نمی‌کند.",
+        )
+    return None
+
+
+async def build_econ_reset_confirm_view(
+    target: str,
+) -> tuple[str, InlineKeyboardMarkup, str, str] | None:
+    resolved = await _resolve_reset_target(target)
+    if resolved is None:
+        return None
+    scope, back_cb, title_fa, key_cnt, safety_note = resolved
+    text = (
+        "⚠️ <b>تایید بازگردانی به پیش‌فرض</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"📂 محدوده: <b>{html.escape(title_fa)}</b>\n"
+        f"🔢 تعداد تنظیمات متاثر: <b>{key_cnt:,} مورد</b>\n\n"
+        f"{html.escape(safety_note)}\n\n"
+        "آیا از بازگردانی مطمئن هستید؟"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            styled_button("✅ بله، بازگردانی کن", callback_data=f"ae:rstc:{target}", style="danger"),
+            styled_button("❌ انصراف", callback_data=back_cb),
+        ]
+    ])
+    return text, kb, scope, back_cb
+
+
+def _build_econ_edit_prompt(spec: EconomySettingSpec, cur_val: int) -> tuple[str, InlineKeyboardMarkup]:
+    cur_disp = _format_setting_value_display(spec, cur_val)
+    def_disp = _format_setting_value_display(spec, spec.default_value)
+    if spec.value_type == "mult_pct":
+        hint = "ضریب را به‌صورت اعشاری (مثلاً <code>1.25</code>) یا درصد (<code>125%</code>) بفرستید — بازه 0.1 تا 10 برابر"
+    elif spec.key == "referral_profile_monthly_cap":
+        hint = f"عدد صحیح بین {spec.min_val:,} تا {spec.max_val:,} (عدد ۰ یعنی نامحدود)"
+    elif spec.value_type == "bool":
+        hint = "یکی از مقادیر «روشن / ۱» یا «خاموش / ۰» را بفرستید"
+    else:
+        hint = f"عدد صحیح بین {spec.min_val:,} تا {spec.max_val:,}"
+    text = (
+        f"⚙️ مقدار جدید برای «<b>{html.escape(spec.title_fa)}</b>» را بفرستید:\n"
+        f"• مقدار فعلی: <b>{html.escape(cur_disp)}</b>\n"
+        f"• پیش‌فرض کارخانه: <b>{html.escape(def_disp)}</b>\n"
+        f"• راهنمای ورودی: {hint}\n\n"
+        "برای انصراف «<code>لغو</code>» بفرستید یا دکمه‌ی زیر را بزنید."
+    )
+    kb = InlineKeyboardMarkup([
+        [styled_button("❌ انصراف", callback_data=f"ae:es:{spec.scope}", style="danger")]
+    ])
+    return text, kb
 
 
 async def build_upgrades_list_view(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
@@ -627,6 +954,10 @@ async def _render_return_cb(return_cb: str) -> tuple[str, InlineKeyboardMarkup]:
         return await build_global_flags_view(0)
     if len(parts) >= 3 and parts[1] == "t":
         res = await build_tier_detail_view(parts[2])
+        if res:
+            return res
+    elif len(parts) >= 3 and parts[1] == "es":
+        res = await build_econ_scope_view(parts[2])
         if res:
             return res
     elif len(parts) >= 2 and parts[1] == "econ":
@@ -863,33 +1194,106 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    # ── قوانین اقتصاد و تعرفه توکن ──
+    # ── قوانین اقتصاد، تنظیمات پویا، کلیدها و بازگردانی دو مرحله‌ای ──
     if action == "econ":
         await query.answer()
         text, kb = await build_econ_view()
         await _safe_edit(query, text, kb)
         return
 
+    if action == "es" and len(parts) == 3:
+        res = await build_econ_scope_view(parts[2])
+        if not res:
+            await query.answer("❌ بخش نامعتبر است.", show_alert=True)
+            return
+        await query.answer()
+        await _safe_edit(query, res[0], res[1])
+        return
+
+    if action == "etog" and len(parts) == 3:
+        key = parts[2]
+        spec = ECONOMY_SPECS_BY_KEY.get(key)
+        if spec is None or spec.value_type != "bool":
+            await query.answer("❌ تنظیم نامعتبر است.", show_alert=True)
+            return
+        t_res = await economy_settings.toggle_economy_setting(key)
+        if not t_res.get("ok"):
+            await query.answer(str(t_res.get("error") or "❌ خطا")[:200], show_alert=True)
+            return
+        toast = f"{'🟢 روشن شد' if t_res.get('enabled') else '🔴 خاموش شد'}: {spec.title_fa}"
+        await query.answer(toast[:200])
+        view = await build_econ_scope_view(spec.scope)
+        if view:
+            await _safe_edit(query, view[0], view[1])
+        return
+
     if action == "ec" and len(parts) >= 3:
         rule_key = parts[2]
-        if rule_key not in loyalty.ALLOWED_LOYALTY_RULE_KEYS:
+        spec = ECONOMY_SPECS_BY_KEY.get(rule_key)
+        if spec is None:
             await query.answer("❌ قانون یافت نشد", show_alert=True)
             return
-        rules = await loyalty.get_loyalty_rules()
-        cur_val = rules.get(rule_key, 0)
-        label = _RULE_LABEL_MAP.get(rule_key, rule_key)
-        await query.answer()
-        await _start_text_prompt(
-            query,
-            context,
-            kind="econ_rule",
-            target=rule_key,
-            return_cb="ae:econ",
-            prompt_text=(
-                f"⚙️ مقدار جدید برای <b>{html.escape(label)}</b> را بفرستید:\n"
-                f"مقدار فعلی: <b>{cur_val:,}</b> (عدد صحیح غیرمنفی)"
+        snap, _ = await economy_settings.get_economy_state()
+        cur_val = int(snap.get(rule_key, spec.default_value))
+        msg = getattr(query, "message", None)
+        return_cb = f"ae:es:{spec.scope}"
+        context.user_data["ae_input"] = {
+            "kind": "econ_rule",
+            "key": rule_key,
+            "target": rule_key,
+            "return_cb": return_cb,
+            "chat_id": (
+                getattr(msg, "chat_id", None)
+                or getattr(getattr(msg, "chat", None), "id", None)
+                or query.from_user.id
             ),
-        )
+            "message_id": getattr(msg, "message_id", None),
+        }
+        prompt_text, cancel_kb = _build_econ_edit_prompt(spec, cur_val)
+        await query.answer()
+        await _safe_edit(query, prompt_text, cancel_kb)
+        return
+
+    if data.startswith("ae:rst:"):
+        target = data.removeprefix("ae:rst:")
+        conf = await build_econ_reset_confirm_view(target)
+        if conf is None:
+            await query.answer("❌ محدوده بازگردانی نامعتبر است.", show_alert=True)
+            return
+        await query.answer()
+        await _safe_edit(query, conf[0], conf[1])
+        return
+
+    if data.startswith("ae:rstc:"):
+        target = data.removeprefix("ae:rstc:")
+        conf = await build_econ_reset_confirm_view(target)
+        if conf is None:
+            await query.answer("❌ محدوده بازگردانی نامعتبر است.", show_alert=True)
+            return
+        scope, back_cb = conf[2], conf[3]
+        r_res = await economy_settings.reset_economy_scope(scope)
+        if not r_res.get("ok"):
+            await query.answer("❌ بازگردانی ناموفق بود.", show_alert=True)
+            return
+        await query.answer("♻️ تنظیمات به مقدار پیش‌فرض کارخانه بازگردانی شد."[:200])
+        if back_cb == "admin":
+            from bot.admin import render_admin_panel_view
+
+            adm_txt, adm_kb = await render_admin_panel_view(query.from_user.id)
+            await _safe_edit(query, adm_txt, adm_kb)
+            return
+        if back_cb.startswith("ae:t:"):
+            t_res = await build_tier_detail_view(back_cb.split(":", 2)[2])
+            if t_res:
+                await _safe_edit(query, t_res[0], t_res[1])
+                return
+        if back_cb.startswith("ae:es:"):
+            es_res = await build_econ_scope_view(back_cb.split(":", 2)[2])
+            if es_res:
+                await _safe_edit(query, es_res[0], es_res[1])
+                return
+        ec_txt, ec_kb = await _render_return_cb(back_cb)
+        await _safe_edit(query, ec_txt, ec_kb)
         return
 
     # ── لیست درخواست‌های ارتقا و تایید/رد ──
@@ -1178,6 +1582,52 @@ async def handle_ae_text_input(
         [styled_button("❌ انصراف", callback_data="ae:cancel", style="danger")]
     ])
 
+    if kind == "econ_rule":
+        key = str(state.get("key") or state.get("target") or "")
+        spec = ECONOMY_SPECS_BY_KEY.get(key)
+        resolved_return_cb = state.get("return_cb") or (
+            f"ae:es:{spec.scope}" if spec is not None else "ae:econ"
+        )
+        raw_in = str(getattr(msg, "text", "") or "").strip()
+        if raw_in.lower() in ("لغو", "/cancel"):
+            context.user_data.pop("ae_input", None)
+            m_txt, m_kb = await _render_return_cb(resolved_return_cb)
+            await msg.reply_text(
+                f"❌ ویرایش لغو شد.\n\n{m_txt}",
+                parse_mode="HTML",
+                reply_markup=m_kb,
+            )
+            return True
+
+        res = await economy_settings.set_economy_setting(key, raw_in)
+        if not res.get("ok"):
+            err_msg = str(res.get("error") or "مقدار نامعتبر است.")
+            econ_cancel_kb = InlineKeyboardMarkup([
+                [styled_button("❌ انصراف", callback_data=resolved_return_cb, style="danger")]
+            ])
+            await msg.reply_text(
+                f"❌ <b>خطا:</b> {html.escape(err_msg)}\n\nلطفاً دوباره ارسال کنید یا «انصراف» را بزنید:",
+                parse_mode="HTML",
+                reply_markup=econ_cancel_kb,
+            )
+            return True
+
+        context.user_data.pop("ae_input", None)
+        saved_val = int(res["value"])
+        title_fa = spec.title_fa if spec is not None else key
+        val_disp = (
+            _format_setting_value_display(spec, saved_val)
+            if spec is not None
+            else f"{saved_val:,}"
+        )
+        m_txt, m_kb = await _render_return_cb(resolved_return_cb)
+        await msg.reply_text(
+            f"✅ <b>ذخیره شد:</b> {html.escape(title_fa)} ← <b>{html.escape(val_disp)}</b>\n\n{m_txt}",
+            parse_mode="HTML",
+            reply_markup=m_kb,
+        )
+        return True
+
     try:
         if kind == "point_lock_cost":
             val = parse_admin_int_input(
@@ -1196,11 +1646,6 @@ async def handle_ae_text_input(
                 msg.text, allow_signed=False, max_abs=MAX_RULE_OR_DELTA
             )
             await db.update_tier_config(str(target), token_reward=val)
-        elif kind == "econ_rule":
-            val = parse_admin_int_input(
-                msg.text, allow_signed=False, max_abs=MAX_RULE_OR_DELTA
-            )
-            await loyalty.set_loyalty_rule(str(target), val)
         elif kind == "user_points":
             delta = parse_admin_int_input(
                 msg.text, allow_signed=True, max_abs=MAX_RULE_OR_DELTA, reject_zero=True

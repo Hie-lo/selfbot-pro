@@ -6,7 +6,8 @@ import html
 import logging
 from datetime import datetime, timezone
 
-from telegram import Update
+from telegram import InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from config import PLANS, ADMIN_TELEGRAM_ID
@@ -53,18 +54,34 @@ def _display_name(user: dict) -> str:
 # ═══════════════════════════════════
 
 
-async def _render_admin_menu(query) -> None:
+async def render_admin_panel_view(
+    admin_tg_id: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """ساخت متن و کیبورد زنده پنل ادمین (قابل استفاده در cb_admin و بازگشت از ریست کل اکونومی)."""
+    del admin_tg_id
     pending = await db.count_pending_requests()
     engine = await db.get_translation_engine()
     try:
         pending_upgrades = len(await loyalty.list_pending_upgrade_requests())
     except Exception:
         pending_upgrades = 0
-    await query.edit_message_text(
+    return (
         t("admin_panel", pending=pending),
-        reply_markup=admin_menu_kb(pending, engine, pending_upgrades=pending_upgrades),
-        parse_mode="HTML",
+        admin_menu_kb(pending, engine, pending_upgrades=pending_upgrades),
     )
+
+
+async def _render_admin_menu(query) -> None:
+    text, kb = await render_admin_panel_view()
+    try:
+        await query.edit_message_text(
+            text,
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
 
 
 async def cb_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -115,6 +132,7 @@ async def cb_admin_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
     await query.answer()
 
     requests = await db.get_pending_requests()
@@ -327,6 +345,7 @@ async def cb_admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _guard(update):
         await query.answer(t("admin_only"), show_alert=True)
         return
+    _clear_ae_input(context)
     try:
         page = int((query.data or "").replace("admin_users_", "", 1))
     except ValueError:
