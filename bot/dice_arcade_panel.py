@@ -996,11 +996,12 @@ async def try_handle_dice_stake_reply(
     """
     msg = update.effective_message
     from_user = update.effective_user
-    if msg is None or from_user is None or msg.reply_to_message is None or not msg.text:
+    reply_msg = getattr(msg, "reply_to_message", None) if msg is not None else None
+    if msg is None or from_user is None or reply_msg is None or not getattr(msg, "text", None):
         return False
 
     chat_id = int(msg.chat_id)
-    reply_id = int(msg.reply_to_message.message_id)
+    reply_id = int(reply_msg.message_id)
     prompt = get_stake_prompt(chat_id, reply_id)
     if prompt is None:
         return False

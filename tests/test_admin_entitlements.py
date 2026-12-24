@@ -394,10 +394,13 @@ async def test_upgrades_list_push_and_subscription_hook():
     assert len(pending) == 6
     req5_id = pending[5]["id"]
 
-    # Approve page 1's ONLY item -> list refreshes clamped to page 0 (not stuck on empty page 1!),
-    # and user has blocked bot -> Forbidden doesn't crash or rollback!
+    # Approve page 1's ONLY item -> 1st click shows confirm, 2nd click approves & refreshes clamped to page 0!
     bot_blocked = _FakeBot(block_tg_ids={u5["telegram_id"]})
-    q_l = _FakeQuery(f"ae:upga:{req5_id}:l:1", 42)
+    q_l_pre = _FakeQuery(f"ae:upga:{req5_id}:l:1", 42)
+    await ae.cb_admin_entitlements(_cb_upd(q_l_pre), _ctx(bot=bot_blocked))
+    assert (await db.get_user_by_id(u5["id"]))["tier_slug"] == "active"
+    assert f"ae:upgac:{req5_id}:l:1" in str(q_l_pre.edits[-1]["reply_markup"])
+    q_l = _FakeQuery(f"ae:upgac:{req5_id}:l:1", 42)
     await ae.cb_admin_entitlements(_cb_upd(q_l), _ctx(bot=bot_blocked))
     assert (await db.get_user_by_id(u5["id"]))["tier_slug"] == "loyal"
     assert "ناموفق" in q_l.answers[-1][0]
@@ -409,7 +412,7 @@ async def test_upgrades_list_push_and_subscription_hook():
     await db.set_user_feature_override(u0["id"], "anti_edit", "deny")
     req0_id = pending[0]["id"]
     bot_ok = _FakeBot()
-    q_n = _FakeQuery(f"ae:upga:{req0_id}:n", 42)
+    q_n = _FakeQuery(f"ae:upgac:{req0_id}:n", 42)
     await ae.cb_admin_entitlements(_cb_upd(q_n), _ctx(bot=bot_ok))
     assert (await db.get_user_by_id(u0["id"]))["tier_slug"] == "loyal"
     dm0 = next(m["text"] for m in bot_ok.sent if m["chat_id"] == u0["telegram_id"])
@@ -417,14 +420,17 @@ async def test_upgrades_list_push_and_subscription_hook():
     assert "ضد ویرایش" not in dm0 and "ذخیره تایم‌دار" not in dm0
 
     # Double-click same :n alert -> removes dead approve/reject buttons cleanly
-    q_n2 = _FakeQuery(f"ae:upga:{req0_id}:n", 42)
+    q_n2 = _FakeQuery(f"ae:upgac:{req0_id}:n", 42)
     await ae.cb_admin_entitlements(_cb_upd(q_n2), _ctx(bot=bot_ok))
     assert "قبلاً بررسی شده است" in q_n2.edits[-1]["text"]
     assert all("upga" not in b.callback_data for r in q_n2.edits[-1]["reply_markup"].inline_keyboard for b in r)
 
-    # Reject via :n
+    # Reject via :n (2-step confirm)
     req1_id = pending[1]["id"]
-    q_rej = _FakeQuery(f"ae:upgr:{req1_id}:n", 42)
+    q_rej_pre = _FakeQuery(f"ae:upgr:{req1_id}:n", 42)
+    await ae.cb_admin_entitlements(_cb_upd(q_rej_pre), _ctx(bot=bot_ok))
+    assert f"ae:upgrc:{req1_id}:n" in str(q_rej_pre.edits[-1]["reply_markup"])
+    q_rej = _FakeQuery(f"ae:upgrc:{req1_id}:n", 42)
     await ae.cb_admin_entitlements(_cb_upd(q_rej), _ctx(bot=bot_ok))
     assert "رد شد" in q_rej.edits[-1]["text"]
 
@@ -433,16 +439,22 @@ async def test_upgrades_list_push_and_subscription_hook():
     req_sub = await db.create_subscription_request(
         sub_u["id"], "3m", "۳ ماهه", 400000, 90, 8999, 1001, "fid"
     )
-    q_app = _FakeQuery(f"adm_ok_{req_sub['id']}", 42)
+    q_app_pre = _FakeQuery(f"adm_ok_{req_sub['id']}", 42)
     bot_sub = _FakeBot()
+    await admin_mod.cb_admin_approve(_cb_upd(q_app_pre), _ctx(bot=bot_sub))
+    assert f"adm_okc_{req_sub['id']}" in str(q_app_pre.edits[-1]["reply_markup"])
+    q_app = _FakeQuery(f"adm_okc_{req_sub['id']}", 42)
     await admin_mod.cb_admin_approve(_cb_upd(q_app), _ctx(bot=bot_sub))
     # 3m (90d -> 3 months) = 450 pts + instant zero-cost Tier-2 jump to 'active'!
     assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 450
     assert (await db.get_user_by_id(sub_u["id"]))["tier_slug"] == "active"
     assert any(m["chat_id"] == 8999 and "تبریک" in m["text"] for m in bot_sub.sent)
 
-    # Manual grant (admsub_8999_1m) captures prev_expiry BEFORE _grant_subscription -> streak bonus!
-    q_grant = _FakeQuery("admsub_8999_1m", 42)
+    # Manual grant (admsub_8999_1m -> admsubc_8999_1m) captures prev_expiry BEFORE _grant_subscription -> streak bonus!
+    q_grant_pre = _FakeQuery("admsub_8999_1m", 42)
+    await admin_mod.cb_admin_grant(_cb_upd(q_grant_pre), _ctx(bot=bot_sub))
+    assert "admsubc_8999_1m" in str(q_grant_pre.edits[-1]["reply_markup"])
+    q_grant = _FakeQuery("admsubc_8999_1m", 42)
     await admin_mod.cb_admin_grant(_cb_upd(q_grant), _ctx(bot=bot_sub))
     # Within grace window -> streak=2 (+75 bonus) + 150 = 225 -> total 675
     assert (await db.get_user_by_id(sub_u["id"]))["loyalty_points"] == 675

@@ -745,7 +745,7 @@ async def main():
     await asyncio.sleep(0.6)
     why_txt = "\n".join(t for _, t in PV[pv_before:])
     check("«.ai چرا» وضعیت کامل می‌دهد", "وضعیت پاسخ‌دهی" in why_txt, why_txt[:100])
-    check("«.ai چرا» نسخه‌ی کد را نشان می‌دهد", "نسخه‌ی کد" in why_txt)
+    check("«.ai چرا» نسخه‌ی کد را برای کاربر عادی مخفی می‌کند", "نسخه‌ی کد" not in why_txt)
     check("«.ai چرا» ساعت محلی را نشان می‌دهد", "ساعت من" in why_txt)
 
     pv_before = len(PV)

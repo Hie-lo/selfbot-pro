@@ -79,6 +79,7 @@ from bot.admin import (
     cb_admin_requests,
     cb_admin_approve,
     cb_admin_reject,
+    cb_admin_review_restore,
     cb_admin_users,
     cb_admin_user,
     cb_admin_grant,
@@ -297,13 +298,36 @@ register_main_menu_renderer(render_main_menu_for_user)
 
 _REF_START_RE = re.compile(r"^ref_([Uu]\d{6}|[1-9]\d{0,9})$")
 
+_TRANSIENT_FSM_KEYS: tuple[str, ...] = (
+    "ae_input",
+    "bc_draft",
+    "profile_input",
+    "ef_input",
+    "cp_input",
+    "entered_code",
+    "phone_code_hash",
+    "login_phone",
+    "login_phone_hash",
+    "mon_source_ref",
+    "receipt_plan_title",
+    "user_msg_target",
+    "user_msg_text",
+)
+
+
+def _clear_user_fsm_state(context: ContextTypes.DEFAULT_TYPE | None) -> None:
+    """پاکسازی کامل stateهای موقت مکالمه‌ای کاربر/ادمین هنگام تغییر مسیر."""
+    ud = getattr(context, "user_data", None)
+    if not isinstance(ud, dict):
+        return
+    for k in _TRANSIENT_FSM_KEYS:
+        ud.pop(k, None)
+    for k in [key for key in list(ud.keys()) if isinstance(key, str) and key.startswith("awaiting_")]:
+        ud.pop(k, None)
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if getattr(context, "user_data", None):
-        context.user_data.pop("ae_input", None)
-        context.user_data.pop("bc_draft", None)
-        context.user_data.pop("profile_input", None)
-        context.user_data.pop("ef_input", None)
+    _clear_user_fsm_state(context)
     tg_user = update.effective_user
     clear_stake_prompts_for_user(
         getattr(getattr(update, "effective_chat", None), "id", None),
@@ -416,12 +440,7 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
             getattr(getattr(query, "message", None), "chat_id", None),
             update.effective_user.id,
         )
-    if getattr(context, "user_data", None):
-        context.user_data.pop("ae_input", None)
-        context.user_data.pop("bc_draft", None)
-        context.user_data.pop("cp_input", None)
-        context.user_data.pop("profile_input", None)
-        context.user_data.pop("ef_input", None)
+    _clear_user_fsm_state(context)
     await query.answer()
     user = await get_or_create_user(update)
     text, markup = await render_main_menu_for_user(update.effective_user, user)
@@ -593,7 +612,7 @@ async def cb_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     allowed = await entitlements.get_effective_features(user["id"])
     await query.edit_message_text(
-        "📂 <b>مسیر ذخیره‌سازی</b>\n\nبرای هر قابلیت مقصد را مشخص کنید:",
+        "📂 <b>مسیر ذخیره</b>\n\nبرای هر قابلیت مقصد را مشخص کنید:",
         reply_markup=storage_menu_kb(allowed_features=allowed),
         parse_mode="HTML",
     )
@@ -603,7 +622,7 @@ async def _deny_storage_stale(query, update, user: dict) -> None:
     await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
     allowed = await entitlements.get_effective_features(user["id"])
     await query.edit_message_text(
-        "📂 <b>مسیر ذخیره‌سازی</b>\n\nبرای هر قابلیت مقصد را مشخص کنید:",
+        "📂 <b>مسیر ذخیره</b>\n\nبرای هر قابلیت مقصد را مشخص کنید:",
         reply_markup=storage_menu_kb(allowed_features=allowed),
         parse_mode="HTML",
     )
@@ -838,7 +857,7 @@ async def cb_storage_owned_pick(update: Update, context: ContextTypes.DEFAULT_TY
         return
     await query.answer("✅ ذخیره شد")
     await query.edit_message_text(
-        f"✅ مسیر ذخیره‌سازی «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
+        f"✅ مسیر ذخیره «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
         f"📂 نام مقصد: <b>{safe_title}</b>\n"
         f"🔖 آیدی عددی: <code>{target_id}</code>\n"
         f"👑 مالک: شما",
@@ -960,7 +979,7 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
     context.user_data.pop("awaiting_storage_target", None)
 
     await update.message.reply_text(
-        f"✅ مسیر ذخیره‌سازی «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
+        f"✅ مسیر ذخیره «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
         f"📂 نام مقصد: <b>{safe_title}</b>\n"
         f"🔖 آیدی عددی: <code>{target_id}</code>",
         reply_markup=await main_kb_for_user(
@@ -1550,6 +1569,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"ban_gate notice skipped: {e}")
 
     # پاکسازی همه stateها
+    _clear_user_fsm_state(context)
     context.user_data.clear()
     clear_stake_prompts_for_user(
         getattr(getattr(update, "effective_chat", None), "id", None),
@@ -1577,7 +1597,7 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args
     if not args or len(args) < 2:
-        await update.message.reply_text("Usage: /activate <telegram_id> <days>")
+        await update.message.reply_text("فرمت صحیح: /activate ‹آیدی عددی› ‹تعداد روز›")
         return
     try:
         target_id = int(args[0])
@@ -1585,7 +1605,7 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not 1 <= days <= 3650:
             raise ValueError
     except ValueError:
-        await update.message.reply_text("Invalid args")
+        await update.message.reply_text("❌ مقادیر واردشده معتبر نیست.")
         return
     from core.security import calc_plan_expiry
     user = await db.get_user(target_id)
@@ -2011,25 +2031,23 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     کاربر مسدود هیچ هندلری را اجرا نمی‌کند (قبلاً مسدودی فقط یک فلگ در
     DB بود و کاربر همچنان منوها، خرید و فوروارد را داشت).
     """
-    # پاکسازی stateهای ادمین (ae_input و bc_draft) روی دستورهای اسلش یا callback های غیرمرتبط
+    # پاکسازی stateهای موقت روی دستورهای اسلش یا callback های غیرمرتبط
     if context and getattr(context, "user_data", None):
         cb = update.callback_query
         msg = update.message
         is_slash = bool(msg and (msg.text or "").lstrip().startswith("/"))
-        if context.user_data.get("ae_input"):
-            if (cb and not (cb.data or "").startswith("ae:")) or is_slash:
+        if is_slash:
+            _clear_user_fsm_state(context)
+        else:
+            if context.user_data.get("ae_input") and (cb and not (cb.data or "").startswith("ae:")):
                 context.user_data.pop("ae_input", None)
-        if context.user_data.get("bc_draft"):
-            if (cb and not (cb.data or "").startswith("bc:")) or is_slash:
+            if context.user_data.get("bc_draft") and (cb and not (cb.data or "").startswith("bc:")):
                 context.user_data.pop("bc_draft", None)
-        if context.user_data.get("ef_input"):
-            if (cb and not (cb.data or "").startswith("gm:ef:")) or is_slash:
+            if context.user_data.get("ef_input") and (cb and not (cb.data or "").startswith("gm:ef:")):
                 context.user_data.pop("ef_input", None)
-        if context.user_data.get("profile_input"):
-            if (cb and not (cb.data or "").startswith("pf:")) or is_slash:
+            if context.user_data.get("profile_input") and (cb and not (cb.data or "").startswith("pf:")):
                 context.user_data.pop("profile_input", None)
-        if context.user_data.get("cp_input"):
-            if (cb and not (cb.data or "").startswith("cp:")) or is_slash:
+            if context.user_data.get("cp_input") and (cb and not (cb.data or "").startswith("cp:")):
                 context.user_data.pop("cp_input", None)
 
     tg_user = update.effective_user
@@ -2042,6 +2060,7 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not banned:
         return
+    _clear_user_fsm_state(context)
 
     try:
         if update.callback_query:
@@ -2267,11 +2286,12 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_requests, pattern="^admin_requests$"))
     app.add_handler(CallbackQueryHandler(cb_admin_users, pattern=r"^admin_users_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_user, pattern=r"^admin_user_\d+$"))
-    app.add_handler(CallbackQueryHandler(cb_admin_approve, pattern=r"^adm_ok_\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_approve, pattern=r"^adm_okc?_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_reject, pattern=r"^adm_no_\d+$"))
-    app.add_handler(CallbackQueryHandler(cb_admin_grant, pattern=r"^admsub_"))
-    app.add_handler(CallbackQueryHandler(cb_admin_cancel_sub, pattern=r"^admcancel_"))
-    app.add_handler(CallbackQueryHandler(cb_admin_ban, pattern=r"^admban_"))
+    app.add_handler(CallbackQueryHandler(cb_admin_review_restore, pattern=r"^adm_rev_\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_grant, pattern=r"^admsubc?_"))
+    app.add_handler(CallbackQueryHandler(cb_admin_cancel_sub, pattern=r"^admcancelc?_"))
+    app.add_handler(CallbackQueryHandler(cb_admin_ban, pattern=r"^admbanc?_"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_access, pattern=r"^admai_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_entitlements, pattern=r"^ae:"))

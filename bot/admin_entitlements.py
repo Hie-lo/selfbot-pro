@@ -21,6 +21,7 @@ from core import economy_settings, entitlements, loyalty
 from core.betting_engine import bet_policy_from_snapshot
 from core.economy_config import TIER_ECONOMY
 from core.economy_settings import ECONOMY_SPECS_BY_KEY, ECONOMY_SETTING_SPECS, EconomySettingSpec
+from core.error_messages import safe_user_error_text
 from core.feature_registry import get_feature, list_controllable_features
 from database import db
 
@@ -1176,7 +1177,7 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
                 feat_key, not cur_locked, unlock_point_cost=None
             )
         except ValueError as e:
-            await query.answer(f"❌ {e}", show_alert=True)
+            await query.answer(f"❌ {safe_user_error_text(e)}", show_alert=True)
             return
         cost_val = int(updated.get("unlock_point_cost") or 0)
         msg_toast = (
@@ -1441,7 +1442,60 @@ async def cb_admin_entitlements(update: Update, context: ContextTypes.DEFAULT_TY
         if list_page is None:
             list_page = 0
 
-        if action == "upga":
+        pending_reqs = await loyalty.list_pending_upgrade_requests()
+        req_row = next((r for r in pending_reqs if int(r.get("id") or 0) == req_id), None)
+        if not req_row:
+            await query.answer("📌 این درخواست قبلاً بررسی شده است.", show_alert=True)
+            if mode == "n":
+                await _safe_edit(
+                    query,
+                    "📌 این درخواست قبلاً بررسی شده است.",
+                    InlineKeyboardMarkup([
+                        [styled_button("📩 لیست درخواست‌ها", callback_data="ae:upg:0")]
+                    ]),
+                )
+            else:
+                text, kb = await build_upgrades_list_view(list_page)
+                await _safe_edit(query, text, kb)
+            return
+
+        confirm_action = "upgac" if action == "upga" else "upgrc"
+        confirm_cb = f"ae:{confirm_action}:{req_id}:{mode}" + (f":{list_page}" if mode == "l" else "")
+        cancel_cb = f"ae:upg:{list_page}"
+        u_req = await db.get_user_by_id(int(req_row["user_id"]))
+        to_tier_row = await db.get_tier(str(req_row["to_tier"]))
+        to_title = str(to_tier_row["title_fa"]) if to_tier_row else str(req_row["to_tier"])
+        u_disp = html.escape(str((u_req or {}).get("first_name") or f"کاربر #{req_row['user_id']}"))
+        act_title = "تایید ارتقای سطح" if action == "upga" else "رد درخواست ارتقا"
+        btn_lbl = "✅ تایید و اعطای ارتقا" if action == "upga" else "❌ تایید رد درخواست"
+        btn_style = "success" if action == "upga" else "danger"
+        await query.answer()
+        await _safe_edit(
+            query,
+            f"⚠️ <b>تایید {act_title}</b>\n\n"
+            f"👤 کاربر: <b>{u_disp}</b> (<code>{(u_req or {}).get('telegram_id') or req_row['user_id']}</code>)\n"
+            f"🏅 سطح مقصد: <b>{html.escape(to_title)}</b>\n\n"
+            "آیا از انجام این عملیات مطمئن هستید؟",
+            InlineKeyboardMarkup([
+                [
+                    styled_button(btn_lbl, callback_data=confirm_cb, style=btn_style),
+                    styled_button("❌ انصراف", callback_data=cancel_cb, style="primary"),
+                ]
+            ]),
+        )
+        return
+
+    if action in ("upgac", "upgrc") and len(parts) >= 4:
+        req_id = _parse_int(parts[2])
+        mode = parts[3]
+        if req_id is None or mode not in ("l", "n"):
+            await query.answer("❌ درخواست نامعتبر", show_alert=True)
+            return
+        list_page = _parse_int(parts[4]) if (mode == "l" and len(parts) >= 5) else 0
+        if list_page is None:
+            list_page = 0
+
+        if action == "upgac":
             try:
                 res = await loyalty.approve_upgrade_request(req_id)
             except ValueError:
@@ -1805,7 +1859,7 @@ async def handle_ae_text_input(
             return False
     except ValueError as e:
         await msg.reply_text(
-            f"❌ <b>خطا:</b> {html.escape(str(e))}\n\nلطفاً دوباره ارسال کنید یا «انصراف» را بزنید:",
+            f"❌ <b>خطا:</b> {html.escape(safe_user_error_text(e))}\n\nلطفاً دوباره ارسال کنید یا «انصراف» را بزنید:",
             parse_mode="HTML",
             reply_markup=cancel_kb,
         )

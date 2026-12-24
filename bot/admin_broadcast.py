@@ -21,6 +21,7 @@ from telegram.ext import ApplicationHandlerStop, ContextTypes
 from bot.subscription import is_admin
 from bot.texts import t
 from bot.ui_theme import styled_button
+from core.error_messages import safe_user_error_text
 from database import db
 
 logger = logging.getLogger("bot.admin_broadcast")
@@ -621,8 +622,9 @@ async def handle_bc_message_input(update: Update, context: ContextTypes.DEFAULT_
             )
         except BadRequest as exc:
             draft["stage"] = "awaiting_content"
+            err_msg = html.escape(safe_user_error_text(exc, fallback="ساخت پیش‌نمایش پیام"))
             await msg.reply_text(
-                f"❌ ساخت پیش‌نمایش ناموفق بود: <code>{html.escape(str(exc)[:180])}</code>",
+                f"❌ ساخت پیش‌نمایش ناموفق بود: {err_msg}",
                 parse_mode="HTML",
             )
             raise ApplicationHandlerStop

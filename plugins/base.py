@@ -289,7 +289,10 @@ def _reset_entitlement_warning_state() -> None:
     _LOCK_WARN_COOLDOWN.clear()
     for t in list(_AUTO_DELETE_TASKS):
         if not t.done():
-            t.cancel()
+            try:
+                t.cancel()
+            except RuntimeError:
+                pass
     _AUTO_DELETE_TASKS.clear()
 
 

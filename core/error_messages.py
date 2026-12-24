@@ -283,3 +283,28 @@ def humanize_toast(
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: limit - 1].rstrip() + "…"
+
+
+_SAFE_VAL_LEAK_RE = re.compile(
+    r"(?:traceback|error|exception|sqlite|sqlalchemy|telethon|"
+    r"select\s|invalid literal|\.py\b|https?://|0x|\n)",
+    re.IGNORECASE,
+)
+
+
+def safe_user_error_text(
+    exc: Exception,
+    fallback: str = "خطای موقتی رخ داد؛ دوباره تلاش کن.",
+) -> str:
+    """نمایش امن خطا به کاربر: فقط ValueError فارسی کوتاه بدون نشت فنی، وگرنه humanize_error."""
+    if isinstance(exc, ValueError):
+        raw = _strip_unsafe_chars(str(exc or "").strip())
+        if (
+            raw
+            and len(raw) <= 180
+            and _HAS_PERSIAN_RE.search(raw)
+            and not _SAFE_VAL_LEAK_RE.search(raw)
+        ):
+            return raw
+    return humanize_error(exc, action=fallback)
+

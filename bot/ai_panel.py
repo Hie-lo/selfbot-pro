@@ -30,7 +30,7 @@ def _esc(text) -> str:
 def ai_menu_kb(enabled: bool = True, draft_only: bool = True,
                emoji_level: int = 1, all_private: bool = False,
                quiet: str = "", fallback: bool = False,
-               idle: int = 90) -> InlineKeyboardMarkup:
+               idle: int = 90, is_admin: bool = False) -> InlineKeyboardMarkup:
     send_label = ("📤 حالت ارسال: پیشنهاد به من" if draft_only
                   else "📤 حالت ارسال: خودکار ⚡")
     quiet_label = ("😴 ساعت سکوت: خاموش" if not quiet
@@ -38,6 +38,13 @@ def ai_menu_kb(enabled: bool = True, draft_only: bool = True,
     fb_label = ("🚨 پاسخ جانشین: روشن" if fallback
                 else "🚨 پاسخ جانشین: خاموش")
     idle_len = "خاموش" if not idle else f"{idle} ثانیه"
+    contacts_row = [styled_button("👥 مخاطبین و حافظه", callback_data="ai:contacts")]
+    if is_admin:
+        contacts_row.append(styled_button("🔑 سرویس‌ها", callback_data="ai:providers"))
+    bottom_row = [styled_button("🧪 تست پاسخ", callback_data="ai:test")]
+    if is_admin:
+        bottom_row.append(styled_button("🔍 عیب‌یابی", callback_data="ai:diag"))
+    bottom_row.append(styled_button("🔄 بازخوانی", callback_data="ai:menu", style="primary"))
     return InlineKeyboardMarkup([
         [styled_button("✍️ شخصیت من (پرسونا)", callback_data="ai:persona", style="primary")],
         [styled_button("🎭 مود", callback_data="ai:modes"),
@@ -51,11 +58,8 @@ def ai_menu_kb(enabled: bool = True, draft_only: bool = True,
          styled_button(quiet_label, callback_data="ai:quiet", style="success" if quiet else None)],
         [styled_button(fb_label, callback_data="ai:fallback", style="success" if fallback else None),
          styled_button(f"✋ مکث پیش‌فرض: {idle_len}", callback_data="ai:idle_global")],
-        [styled_button("👥 مخاطبین و حافظه", callback_data="ai:contacts"),
-         styled_button("🔑 سرویس‌ها", callback_data="ai:providers")],
-        [styled_button("🧪 تست پاسخ", callback_data="ai:test"),
-         styled_button("🔍 عیب‌یابی", callback_data="ai:diag"),
-         styled_button("🔄 بازخوانی", callback_data="ai:menu", style="primary")],
+        contacts_row,
+        bottom_row,
         [styled_button("⬅️ بازگشت به منوی ربات", callback_data="back_main")],
     ])
 
@@ -265,6 +269,10 @@ async def show_ai_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
     draft_only = bool(cfg.get("draft_only", True))
     draft = "پیشنهاد به من (اول تأیید می‌کنی)" if draft_only else "خودکار ⚡ (خودم می‌فرستم)"
 
+    from bot.subscription import is_admin as is_admin_id
+    _eff_u = getattr(update, "effective_user", None) or getattr(getattr(update, "callback_query", None), "from_user", None)
+    adm = is_admin_id(getattr(_eff_u, "id", 0))
+    ver_line = f"\n\n📦 نسخه‌ی کد: <code>{_esc(code_version())}</code>" if adm else ""
     text = (
         "🧠 <b>پاسخ هوشمند (AI)</b>\n\n"
         "اینجا لحن و شخصیت من را می‌نویسی تا وقتی جواب می‌دهم، شبیه خودم باشم.\n\n"
@@ -284,14 +292,14 @@ async def show_ai_menu(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"👥 <b>مخاطبین:</b> {len(chats)}\n\n"
         "💡 برای فعال کردن در یک چت، از خود سلف‌بات <code>.ai روشن</code> را بفرست"
         " یا «🌍 همه‌ی پیوی‌ها» را روشن کن.\n"
-        f"💡 سؤال «چرا جواب نمی‌دهد؟» → <code>.ai چرا</code>\n\n"
-        f"📦 نسخه‌ی کد: <code>{_esc(code_version())}</code>"
+        f"💡 سؤال «چرا جواب نمی‌دهد؟» → <code>.ai چرا</code>{ver_line}"
     )
     kb = ai_menu_kb(draft_only=draft_only, emoji_level=emoji_lvl,
                     all_private=bool(cfg.get("all_private")),
                     quiet=str(cfg.get("quiet_hours") or ""),
                     fallback=bool(cfg.get("fallback_replies")),
-                    idle=int(cfg.get("owner_idle_seconds", 90) or 0))
+                    idle=int(cfg.get("owner_idle_seconds", 90) or 0),
+                    is_admin=adm)
     if edit and update.callback_query:
         await update.callback_query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
     else:
@@ -459,10 +467,12 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if action == "contacts":
         chats = await db.list_ai_chats(user_id)
         if not chats:
+            from bot.subscription import is_admin as is_admin_id
+            adm = is_admin_id(getattr(getattr(q, "from_user", None), "id", 0))
             await q.edit_message_text(
                 "👥 هنوز هیچ مخاطبی حافظه ندارد.\n\n"
                 "از خود سلف‌بات در چت طرف <code>.ai روشن</code> بفرست.",
-                reply_markup=ai_menu_kb(), parse_mode="HTML")
+                reply_markup=ai_menu_kb(is_admin=adm), parse_mode="HTML")
         else:
             await q.edit_message_text("👥 <b>مخاطبین</b> — یکی را انتخاب کن:",
                                       reply_markup=contacts_kb(chats), parse_mode="HTML")
@@ -591,6 +601,23 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     if action == "wipe":
         target = int(arg)
+        await q.answer()
+        await q.edit_message_text(
+            "⚠️ <b>تایید پاکسازی حافظه مخاطب</b>\n\n"
+            "تمام پیام‌ها، خلاصه‌ها و فکت‌های این مخاطب به‌صورت دائمی پاک می‌شوند (پروفایل و جایگاه باقی می‌ماند).\n\n"
+            "آیا مطمئنی؟",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    styled_button("✅ تایید و پاکسازی", callback_data=f"ai:wipec:{target}", style="danger"),
+                    styled_button("❌ انصراف", callback_data=f"ai:chat:{target}", style="primary"),
+                ]
+            ]),
+            parse_mode="HTML",
+        )
+        return True
+
+    if action == "wipec":
+        target = int(arg)
         n = await db.delete_ai_memory(user_id, target)
         await q.answer(f"{n} رکورد پاک شد")
         await q.edit_message_text(
@@ -600,10 +627,12 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     # ── سرویس‌ها و تست ──
     if action == "providers":
+        from bot.subscription import is_admin as is_admin_id
+        if not is_admin_id(getattr(getattr(q, "from_user", None), "id", 0)):
+            await q.answer("⛔ این بخش فقط برای ادمین است.", show_alert=True)
+            return True
         from core import ai_providers
         providers = ai_providers.load_providers(cfg)
-        from core.plugin_manager import get_active_plugins
-        from core.client_manager import active_clients
         lines = ai_providers.status_lines(providers)
         await q.edit_message_text(
             "🔑 <b>سرویس‌های AI</b>\n\n" + "\n".join(lines) +
@@ -611,7 +640,7 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
             "نمونه:\n<code>AI_PROVIDERS=[{\"name\":\"openrouter\",\"kind\":\"openai\","
             "\"base_url\":\"https://openrouter.ai/api/v1\","
             "\"model\":\"meta-llama/llama-3.1-8b-instruct:free\",\"keys\":[\"sk-...\"]}]</code>",
-            reply_markup=ai_menu_kb(), parse_mode="HTML")
+            reply_markup=ai_menu_kb(is_admin=True), parse_mode="HTML")
         await q.answer()
         return True
 
@@ -716,16 +745,27 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return True
 
     if action == "diag":
+        from bot.subscription import is_admin as is_admin_id
+        if not is_admin_id(getattr(getattr(q, "from_user", None), "id", 0)):
+            await q.answer("⛔ این بخش فقط برای ادمین است.", show_alert=True)
+            return True
         await q.edit_message_text(build_diag_text(cfg)[:3900],
-                                  reply_markup=ai_menu_kb(), parse_mode="HTML")
+                                  reply_markup=ai_menu_kb(is_admin=True), parse_mode="HTML")
         await q.answer()
         return True
 
     if action == "test":
+        from bot.subscription import is_admin as is_admin_id
+        adm = is_admin_id(getattr(getattr(q, "from_user", None), "id", 0))
         from core import ai_providers
         providers = ai_providers.load_providers(cfg)
         if not providers:
-            await q.answer("اول سرویس AI را در .env تنظیم کن", show_alert=True)
+            await q.answer(
+                "اول سرویس AI را در .env تنظیم کن"
+                if adm
+                else "سرویس هوش مصنوعی موقتاً در دسترس نیست؛ لطفاً بعداً امتحان کن.",
+                show_alert=True,
+            )
             return True
         await q.edit_message_text("🧪 دارم تست می‌کنم…", parse_mode="HTML")
         msgs = [
@@ -738,24 +778,29 @@ async def cb_ai(update: Update, context: ContextTypes.DEFAULT_TYPE,
         ]
         reply, provider = await ai_providers.chat(msgs, config=cfg, max_tokens=120)
         if reply:
+            src_info = f" (از {_esc(provider)})" if adm else ""
             await q.edit_message_text(
-                f"🧪 <b>تست سرویس</b> (از {_esc(provider)})\n\n"
+                f"🧪 <b>تست سرویس</b>{src_info}\n\n"
                 f"👤 او: سلام، خوبی؟ چیکار می‌کنی؟\n"
                 f"🤖 من: {_esc(reply[:400])}",
-                reply_markup=ai_menu_kb(), parse_mode="HTML")
+                reply_markup=ai_menu_kb(is_admin=adm), parse_mode="HTML")
         else:
-            errs = ai_providers.last_errors()
-            lines = ["❌ <b>هیچ سرویسی جواب نداد.</b>\n"]
-            if errs:
-                lines.append("<b>خطای دقیق سرویس‌ها:</b>")
-                for name, err in list(errs.items())[:6]:
-                    lines.append(f"• <b>{_esc(name)}</b>: {_esc(err)}")
+            if adm:
+                errs = ai_providers.last_errors()
+                lines = ["❌ <b>هیچ سرویسی جواب نداد.</b>\n"]
+                if errs:
+                    lines.append("<b>خطای دقیق سرویس‌ها:</b>")
+                    for name, err in list(errs.items())[:6]:
+                        lines.append(f"• <b>{_esc(name)}</b>: {_esc(err)}")
+                else:
+                    lines.append("سرویسی پاسخ نداد ولی خطایی هم ثبت نشد "
+                                 "— با «🔍 عیب‌یابی» جزئیات را ببین.")
+                lines.append("\n🔍 برای جزئیات بیشتر: دکمه‌ی «🔍 عیب‌یابی»")
+                err_txt = "\n".join(lines)
             else:
-                lines.append("سرویسی پاسخ نداد ولی خطایی هم ثبت نشد "
-                             "— با «🔍 عیب‌یابی» جزئیات را ببین.")
-            lines.append("\n🔍 برای جزئیات بیشتر: دکمه‌ی «🔍 عیب‌یابی»")
+                err_txt = "❌ سرویس هوش مصنوعی موقتاً پاسخ نداد؛ لطفاً چند لحظه بعد دوباره امتحان کن."
             await q.edit_message_text(
-                "\n".join(lines), reply_markup=ai_menu_kb(), parse_mode="HTML")
+                err_txt, reply_markup=ai_menu_kb(is_admin=adm), parse_mode="HTML")
         await q.answer()
         return True
 

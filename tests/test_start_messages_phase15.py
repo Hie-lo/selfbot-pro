@@ -323,7 +323,7 @@ def test_handlers_cmd_start_back_main_and_zero_writes():
             await handlers_mod.cmd_start(upd_unreg, ctx_deep)
 
         assert len(replies) == 1
-        assert "به سلف‌بات پرو خوش آمدید" in replies[0][0]
+        assert "به Xp خوش آمدید" in replies[0][0]
         assert "⚡ دستیار <b>Xp</b> |" not in replies[0][0]
         assert "&lt;X&gt;" in replies[0][0]
 

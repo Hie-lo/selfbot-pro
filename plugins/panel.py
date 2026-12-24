@@ -297,7 +297,7 @@ class PanelPlugin(BasePlugin):
             from core.plugin_manager import enable_plugin
             loaded = await enable_plugin(self.user_id, feat_key, self.client)
             if not loaded:
-                await event.edit("❌ الان روشن نشد؛ وضعیت اتصال را با .وضعیت بررسی کن.")
+                await event.edit("❌ الان روشن نشد؛ چند لحظه بعد دوباره امتحان کن.")
                 return
 
             await db.set_feature(self.user_id, feat_key, True)

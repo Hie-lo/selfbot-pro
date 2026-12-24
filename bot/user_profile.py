@@ -38,7 +38,7 @@ from core.economy_settings import (
     get_economy_state,
     tier_economy_from_snapshot,
 )
-from core.error_messages import humanize_toast
+from core.error_messages import humanize_toast, safe_user_error_text
 from core.feature_registry import get_feature, is_core_feature
 from database import db
 
@@ -808,7 +808,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         try:
             res = await loyalty.request_tier_upgrade(db_user_id)
         except ValueError as exc:
-            await query.answer(str(exc), show_alert=True)
+            await query.answer(safe_user_error_text(exc), show_alert=True)
             u_fresh = await db.get_user_by_id(db_user_id) or user
             txt, mk = await render_user_profile_for_user(tg_user, u_fresh)
             await _safe_edit(query, txt, mk)
@@ -912,7 +912,7 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         try:
             res = await loyalty.purchase_locked_feature(db_user_id, fkey)
         except ValueError as exc:
-            await query.answer(str(exc), show_alert=True)
+            await query.answer(safe_user_error_text(exc), show_alert=True)
             text, kb = await _build_point_shop_view(db_user_id)
             await _safe_edit(query, text, kb)
             return
@@ -933,6 +933,61 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if action == "buy_tok" and len(parts) >= 3:
+        try:
+            qty = int(parts[2])
+        except ValueError:
+            await query.answer("❌ تعداد نامعتبر است.", show_alert=True)
+            return
+        if qty <= 0 or qty > 100:
+            await query.answer("❌ تعداد نامعتبر است.", show_alert=True)
+            return
+        snap_tok, overrides_tok = await get_economy_state()
+        tok_price = effective_int(overrides_tok, "ai_token_coin_price", AI_TOKEN_COIN_PRICE)
+        total_cost = tok_price * qty
+        u_cur = await db.get_user_by_id(db_user_id) or user
+        lp_cur = int(u_cur.get("loyalty_points") or 0)
+        tier_slug_cur = str(u_cur.get("tier_slug") or "starter")
+        tier_row_cur = await db.get_tier(tier_slug_cur)
+        tier_order_cur = (
+            int(tier_row_cur["sort_order"])
+            if isinstance(tier_row_cur, dict) and tier_row_cur.get("sort_order") is not None
+            else tier_order_from_slug(tier_slug_cur)
+        )
+        tok_cap_cur = int(tier_economy_from_snapshot(snap_tok, tier_order_cur).ai_token_daily_buy_cap)
+        if tok_cap_cur <= 0:
+            await query.answer("🔒 خرید توکن هوش مصنوعی در سطح فعلی فعال نیست.", show_alert=True)
+            return
+        day_k = tehran_day_key()
+        used_k = (
+            int(u_cur.get("ai_token_shop_count") or 0)
+            if str(u_cur.get("ai_token_shop_day") or "") == day_k
+            else 0
+        )
+        if used_k + qty > tok_cap_cur:
+            await query.answer("⏳ سهمیه خرید امروزت کافی نیست — ریست در ۰۰:۰۰ تهران.", show_alert=True)
+            return
+        if lp_cur < total_cost:
+            await query.answer(
+                f"❌ سکه کافی نداری! ({total_cost:,} سکه لازمه)",
+                show_alert=True,
+            )
+            return
+        text = (
+            "🤖 <b>تایید خرید توکن هوش مصنوعی</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"آیا مایل به خرید <b>{qty:,} توکن</b> به قیمت <b>🪙 {total_cost:,} سکه</b> هستید؟\n\n"
+            f"🪙 موجودی فعلی: <b>{lp_cur:,} سکه</b>\n"
+            f"💳 موجودی پس از خرید: <b>{lp_cur - total_cost:,} سکه</b>"
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button(f"✅ تایید خرید ({total_cost:,} سکه)", callback_data=f"up:buy_tokc:{qty}", style="success")],
+            [styled_button("❌ انصراف", callback_data="up:shop", style="danger")],
+        ])
+        await query.answer()
+        await _safe_edit(query, text, kb)
+        return
+
+    if action == "buy_tokc" and len(parts) >= 3:
         try:
             qty = int(parts[2])
         except ValueError:

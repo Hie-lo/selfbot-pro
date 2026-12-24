@@ -528,11 +528,15 @@ def test_ai_token_shop_atomic_caps_rollover_and_l6_ui():
 
         # L1 shop HTML/BiDi check & notice
         shop_txt1, shop_kb1 = await up_mod._build_point_shop_view(u1["id"])
-        assert "از سطح ۲ فعال میشه" in shop_txt1 and "up:buy_tok" not in str(shop_kb1)
+        assert "خرید توکن هوش مصنوعی در سطح فعلی فعال نیست." in shop_txt1 and "up:buy_tok" not in str(shop_kb1)
         _assert_html_and_rtl(shop_txt1, "up:shop L1")
 
-        # Callback dispatch for up:buy_tok:1
-        q_tok = _FakeQuery("up:buy_tok:1", 4006)
+        # 2-step callback dispatch for up:buy_tok:1 -> confirm card -> up:buy_tokc:1 executes
+        q_tok_pre = _FakeQuery("up:buy_tok:1", 4006)
+        await up_mod.cb_user_profile_actions(_cb_upd(q_tok_pre), _Ctx())
+        assert "up:buy_tokc:1" in str(q_tok_pre.edits[-1][1])
+        assert (await db.get_user_by_id(u6["id"]))["ai_tokens"] == 0
+        q_tok = _FakeQuery("up:buy_tokc:1", 4006)
         await up_mod.cb_user_profile_actions(_cb_upd(q_tok), _Ctx())
         assert q_tok.answers[-1][1] is False and "توکن" in q_tok.answers[-1][0]
         assert (await db.get_user_by_id(u6["id"]))["ai_tokens"] == 1

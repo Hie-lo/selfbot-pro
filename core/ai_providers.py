@@ -364,7 +364,7 @@ def _openai_headers(p: Provider, key: str) -> dict:
     # OpenRouter با این دو هدر خوش‌رفتارتر است
     if "openrouter" in (p.base_url or ""):
         headers["HTTP-Referer"] = "https://github.com/Hie-lo/selfbot-pro"
-        headers["X-Title"] = "SelfBot Pro"
+        headers["X-Title"] = "Xp"
     return headers
 
 

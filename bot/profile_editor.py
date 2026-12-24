@@ -22,6 +22,7 @@ from config import ADMIN_TELEGRAM_ID
 from bot.ui_theme import styled_button
 from core import loyalty
 from core.economy_settings import effective_int, get_economy_state
+from core.error_messages import safe_user_error_text
 from core.loyalty import (
     GENDER_CHANGE_COST,
     IRAN_PROVINCES,
@@ -561,7 +562,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             try:
                 res = await loyalty.change_user_gender(uid, target_g)
             except ValueError as exc:
-                await query.answer(str(exc), show_alert=True)
+                await query.answer(safe_user_error_text(exc), show_alert=True)
                 return
             if res.get("status") in ("cooldown", "confirm_required", "insufficient_coins"):
                 await query.answer("برای تغییر جنسیت از «پروفایل من ← اطلاعات کاربری» اقدام کنید.", show_alert=True)
@@ -597,7 +598,7 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         try:
             res = await loyalty.change_user_gender(uid, target_g, confirm_paid=confirm_paid)
         except ValueError as exc:
-            await query.answer(str(exc), show_alert=True)
+            await query.answer(safe_user_error_text(exc), show_alert=True)
             return
 
         st = res.get("status")
@@ -747,6 +748,24 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if act == "phdel" and len(parts) == 2:
+        if not validate_telegram_photo_file_id(user.get("photo_file_id")):
+            await query.answer("عکسی برای حذف ثبت نشده است.", show_alert=True)
+            return
+        await query.answer()
+        await _safe_edit(
+            query,
+            "⚠️ <b>تایید حذف عکس پروفایل</b>\n\n"
+            "آیا مطمئن هستید که می‌خواهید عکس پروفایل خود را حذف کنید؟",
+            InlineKeyboardMarkup([
+                [
+                    styled_button("✅ تایید حذف", callback_data="pf:phdelc", style="danger"),
+                    styled_button("❌ انصراف", callback_data="pf:open", style="primary"),
+                ]
+            ]),
+        )
+        return
+
+    if act == "phdelc" and len(parts) == 2:
         await db.update_user_profile(uid, photo_file_id=None)
         u_fresh = await db.get_user_by_id(uid) or user
         txt, kb = await _render_live_profile_editor(u_fresh)
@@ -788,6 +807,26 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     # ── پاک کردن بیوگرافی ──
     if act == "biodel" and len(parts) == 2:
+        if not (user.get("bio") or "").strip():
+            await query.answer("بیوگرافی‌ای برای حذف ثبت نشده است.", show_alert=True)
+            return
+        if context and getattr(context, "user_data", None) is not None:
+            context.user_data.pop("profile_input", None)
+        await query.answer()
+        await _safe_edit(
+            query,
+            "⚠️ <b>تایید حذف بیوگرافی</b>\n\n"
+            "آیا مطمئن هستید که می‌خواهید بیوگرافی خود را پاک کنید؟",
+            InlineKeyboardMarkup([
+                [
+                    styled_button("✅ تایید حذف", callback_data="pf:biodelc", style="danger"),
+                    styled_button("❌ انصراف", callback_data="pf:open", style="primary"),
+                ]
+            ]),
+        )
+        return
+
+    if act == "biodelc" and len(parts) == 2:
         await db.update_user_profile(uid, bio=None)
         u_fresh = await db.get_user_by_id(uid) or user
         txt, kb = await _render_live_profile_editor(u_fresh)

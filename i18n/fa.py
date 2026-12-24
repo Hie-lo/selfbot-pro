@@ -1,7 +1,7 @@
 TEXTS = {
     "welcome": (
         "👋 سلام {name}!\n\n"
-        "به سلف‌بات پرو خوش آمدید.\n\n"
+        "به Xp خوش آمدید.\n\n"
         "برای شروع، اکانت خود را متصل کنید (۷ روز تست رایگان) یا اشتراک تهیه کنید."
     ),
     "no_subscription": (
@@ -57,7 +57,7 @@ TEXTS = {
     "btn_confirm": "✅ تایید",
     "btn_cancel": "❌ انصراف",
     "btn_features": "🧩 قابلیت‌ها",
-    "btn_storage": "📂 ذخیره‌سازی",
+    "btn_storage": "📂 مسیر ذخیره",
     "btn_subscription": "💎 اشتراک",
     "fname_dice": "🎲 تاس",
     "fname_banner": "📢 بنر",

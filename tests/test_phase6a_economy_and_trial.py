@@ -173,7 +173,10 @@ async def test_unified_pricing_and_plan_labels():
     req_12m = await db.create_subscription_request(
         leg_12m_u["id"], "12m", "یک‌ساله قدیمی", 900_000, 365, 10102, 55, "f12m"
     )
-    q_ok_12m = _FakeQuery(f"adm_ok_{req_12m['id']}", 42)
+    q_ok_12m_pre = _FakeQuery(f"adm_ok_{req_12m['id']}", 42)
+    await admin_mod.cb_admin_approve(_cb_upd(q_ok_12m_pre, 42), _Ctx())
+    assert (await db.get_user(10102))["plan"] == "free"
+    q_ok_12m = _FakeQuery(f"adm_okc_{req_12m['id']}", 42)
     await admin_mod.cb_admin_approve(_cb_upd(q_ok_12m, 42), _Ctx())
     assert (await db.get_user(10102))["plan"] == "premium"
 
@@ -322,9 +325,9 @@ async def test_free_trial_lifecycle_and_anti_abuse():
             assert (await db.get_user(tg_g))["plan"] == "trial"
             if idx_g == 0:
                 reqg = await db.create_subscription_request(ug["id"], "1m", "۱ ماهه", 300_000, 30, tg_g, 1, "f")
-                await admin_mod.cb_admin_approve(_cb_upd(_FakeQuery(f"adm_ok_{reqg['id']}", 42), 42), _Ctx())
+                await admin_mod.cb_admin_approve(_cb_upd(_FakeQuery(f"adm_okc_{reqg['id']}", 42), 42), _Ctx())
             elif idx_g == 1:
-                await admin_mod.cb_admin_grant(_cb_upd(_FakeQuery(f"admsub_{tg_g}_1m", 42), 42), _Ctx())
+                await admin_mod.cb_admin_grant(_cb_upd(_FakeQuery(f"admsubc_{tg_g}_1m", 42), 42), _Ctx())
             else:
                 await handlers_mod.cmd_activate(
                     _msg_upd(_FakeMsg(42, f"/activate {tg_g} 30"), 42),

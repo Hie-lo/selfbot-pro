@@ -23,6 +23,7 @@ from telegram.ext import ContextTypes
 from bot.subscription import is_admin
 from bot.ui_theme import styled_button
 from core import ai_context, ai_providers, content_pool_scheduler as cps
+from core.error_messages import safe_user_error_text
 from core.reminder_parser import format_jalali_datetime
 from database import db
 
@@ -408,7 +409,12 @@ async def _run_manual_send_and_notify(bot, admin_chat_id: int, item_id: int) -> 
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        res = {"status": "failed", "sent_count": 0, "failed_count": 0, "error": str(exc)[:200]}
+        res = {
+            "status": "failed",
+            "sent_count": 0,
+            "failed_count": 0,
+            "error": safe_user_error_text(exc, fallback="ارسال فوری محتوا"),
+        }
 
     st = res.get("status")
     if st == "sent":
@@ -600,6 +606,26 @@ async def cb_admin_content_pool(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if act == "del":
+        item = await db.get_content_pool_item(item_id)
+        if not item or item.get("status") not in ("queued", "ai_draft"):
+            await query.answer("⚠️ قابل حذف نیست", show_alert=True)
+            return
+        await query.answer()
+        await _safe_edit(
+            query,
+            f"⚠️ <b>تایید حذف آیتم #{item_id}</b>\n\n"
+            f"• پیش‌نمایش: {safe_plain_preview(item.get('text_html'), 160)}\n\n"
+            "آیا از حذف دائمی این آیتم از صف مطمئن هستید؟",
+            InlineKeyboardMarkup([
+                [
+                    styled_button("✅ تایید حذف", callback_data=f"cp:delc:{item_id}", style="danger"),
+                    styled_button("❌ انصراف", callback_data=f"cp:view:{item_id}", style="primary"),
+                ]
+            ]),
+        )
+        return
+
+    if act == "delc":
         ok = await db.cancel_content_pool_item(item_id)
         await query.answer("🗑 حذف شد" if ok else "⚠️ قابل حذف نیست", show_alert=not ok)
         item = await db.get_content_pool_item(item_id)

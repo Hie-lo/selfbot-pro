@@ -1233,10 +1233,11 @@ class AiReplyPlugin(BasePlugin):
         else:
             if await self._is_entitled("ai_prompt"):
                 return
+            key_hint = "کلید، " if await self._is_owner_admin() else ""
             await self._reply_notify(
                 "❓ زیرفرمان‌ها: روشن، خاموش، وضعیت، چرا، شخص، نام، خودکار، دستی، "
                 "مود، سطح، ایموجی، سکوت، سقف، مکث، منطقه، همه، سرچ، حافظه، "
-                "سبک‌سازی، فراموش، کلید، بس")
+                f"سبک‌سازی، فراموش، {key_hint}بس")
 
     async def enable_chat(self, event, chat_id: int) -> None:
         """
@@ -1291,6 +1292,11 @@ class AiReplyPlugin(BasePlugin):
         rel = E.RELATIONSHIPS.get((profile or {}).get("relationship", "familiar"), {})
         providers = ai_providers.load_providers(self._cfg)
         idle_now, idle_src = self._idle_for(chat_id, profile)
+        srv_text = (
+            (', '.join(p.name for p in providers) or 'تنظیم نشده')
+            if await self._is_owner_admin()
+            else ('فعال ✅' if providers else 'موقتاً در دسترس نیست')
+        )
         await self._reply_notify(
             f"🧠 <b>وضعیت پاسخ هوشمند</b>\n"
             f"چت: <code>{chat_id}</code> — {'روشن ✅' if (profile or {}).get('enabled', False) else 'خاموش ❌'}\n"
@@ -1300,7 +1306,7 @@ class AiReplyPlugin(BasePlugin):
             f"ارسال: <b>{'خودکار' if (profile or {}).get('auto_mode') else 'پیشنهاد به من'}</b>\n"
             f"✋ مکث: <b>{idle_now} ثانیه</b> ({self._esc(idle_src)})\n"
             f"حافظه: {counts['msg']} پیام · {counts['note']} خلاصه · {counts['fact']} فکت\n"
-            f"سرویس: {', '.join(p.name for p in providers) or 'تنظیم نشده'}"
+            f"سرویس: {srv_text}"
         )
 
     async def _cmd_relationship(self, event, arg, profile, chat_id):
@@ -1413,27 +1419,30 @@ class AiReplyPlugin(BasePlugin):
         if self._queued.get(chat_id):
             lines.append(f"• 📥 {len(self._queued[chat_id])} پیام در صف — "
                          "بعد از این پاسخ، خودکار جوابشان را می‌دهم")
-        # سرویس‌ها
+        adm = await self._is_owner_admin()
         providers = ai_providers.load_providers(self._cfg)
-        lines.append(f"• 🔑 سرویس‌ها: {len(providers)}"
-                     + ("" if providers else " ❌ تنظیم نشده"))
+        if adm:
+            lines.append(f"• 🔑 سرویس‌ها: {len(providers)}"
+                         + ("" if providers else " ❌ تنظیم نشده"))
+        elif not providers:
+            lines.append("• 🤖 سرویس هوش مصنوعی موقتاً در دسترس نیست")
         if not providers:
-            blocked.append("هیچ سرویس AI تنظیم نشده")
+            blocked.append("سرویس AI در دسترس نیست")
 
         lines.append("")
         if blocked:
             lines.append("⛔ <b>جواب نداده‌ام چون:</b> " + " · ".join(dict.fromkeys(blocked)))
         else:
             lines.append("✅ الان هیچ مانعی نیست — پیام بعدی را جواب می‌دهم.")
-        lines.append(f"\n📦 نسخه‌ی کد: <code>{self._esc(code_version())}</code> "
-                     f"({self._esc(feature_summary())})")
-
-        # برای مقایسه: آخرین خطاهای سرویس
-        errs = {k: v for k, v in ai_providers.last_errors().items() if v}
-        if errs:
-            lines.append("\n⚠️ آخرین خطای سرویس‌ها:")
-            for name, err in list(errs.items())[:3]:
-                lines.append(f"  • {self._esc(name)}: {self._esc(err)}")
+        if adm:
+            lines.append(f"\n📦 نسخه‌ی کد: <code>{self._esc(code_version())}</code> "
+                         f"({self._esc(feature_summary())})")
+            # برای مقایسه: آخرین خطاهای سرویس
+            errs = {k: v for k, v in ai_providers.last_errors().items() if v}
+            if errs:
+                lines.append("\n⚠️ آخرین خطای سرویس‌ها:")
+                for name, err in list(errs.items())[:3]:
+                    lines.append(f"  • {self._esc(name)}: {self._esc(err)}")
         await self._reply_notify("\n".join(lines))
 
     async def _cmd_set_quiet(self, event, arg, profile, chat_id):
@@ -1734,7 +1743,21 @@ class AiReplyPlugin(BasePlugin):
         n = await db.delete_ai_memory(self.user_id, target)
         await self._reply_notify(f"🗑 حافظه‌ی این چت پاک شد ({n} رکورد).")
 
+    async def _is_owner_admin(self) -> bool:
+        from bot.subscription import is_admin as is_admin_id
+
+        tg = getattr(self, "_owner_tg", None)
+        if tg is None:
+            owner = await db.get_user_by_id(self.user_id)
+            if owner and owner.get("telegram_id"):
+                tg = int(owner["telegram_id"])
+                self._owner_tg = tg
+        return is_admin_id(int(tg or 0))
+
     async def _cmd_providers(self, event):
+        if not await self._is_owner_admin():
+            await self._reply_notify("🤖 سرویس هوش مصنوعی به‌صورت خودکار توسط Xp مدیریت می‌شود.")
+            return
         providers = ai_providers.load_providers(self._cfg)
         lines = ai_providers.status_lines(providers)
         await self._reply_notify("🔑 <b>سرویس‌های AI</b>\n" + "\n".join(lines) +

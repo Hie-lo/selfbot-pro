@@ -606,7 +606,7 @@ def render_rps_lobby_card(
     tw = target_wins if target_wins in (1, 2, 3, 4) else 2
     fmt_lbl = _RPS_FORMAT_LABELS[tw]
     reward_line = (
-        "بازی آزاد 🆓 (تک‌دست • بدون سکه)"
+        "بازی آزاد 🎮 (تک‌دست • بدون سکه)"
         if tw == 1
         else f"🏆 فرمت <b>{fmt_lbl}</b>: <code>+35</code> سکه • میزبانی: <code>+20</code> سکه"
     )
@@ -645,7 +645,7 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
             f"<blockquote>🔴 <b>{p1}</b>  {_pips(g.host_score, tw)} • {h_status}\n"
             f"🔵 <b>{p2}</b>  {_pips(g.opp_score, tw)} • {o_status}</blockquote>"
         )
-        mode_tag = "بازی آزاد 🆓 (بدون سکه)" if tw == 1 else f"🔥 دست {g.round_num} از {max_rounds}"
+        mode_tag = "بازی آزاد 🎮 (بدون سکه)" if tw == 1 else f"🔥 دست {g.round_num} از {max_rounds}"
         parts = [f"✂️ <b>دوئل سنگ‌کاغذقیچی</b> • {mode_tag}", board]
         if g.last_round_note:
             note_html = _format_rps_round_note(
@@ -695,7 +695,7 @@ def render_rps_card(g: RpsGame, reward_notes: list[str] | None = None) -> tuple[
         else:
             parts.append(f"🏳️ با انصراف <b>{sur_name}</b> به پایان رسید.")
     elif tw == 1:
-        parts.append("بازی آزاد تک‌دست 🆓 (بدون سکه).")
+        parts.append("بازی آزاد تک‌دست 🎮 (بدون سکه).")
     rew = _render_rewards_block(reward_notes)
     if rew:
         parts.append(rew)
@@ -727,7 +727,7 @@ def render_mines_config_card(
 
     bal_seg = f"  |  🪙 موجودی: <code>{int(balance):,}</code>" if balance is not None else ""
     if int(bet) == 0:
-        stat_line = f"حالت: <b>بازی آزاد (بدون سکه)</b> 🆓  |  💣 بمب: <code>{mines}</code>{bal_seg}"
+        stat_line = f"حالت: <b>بازی آزاد (بدون سکه)</b> 🎮  |  💣 بمب: <code>{mines}</code>{bal_seg}"
     else:
         stat_line = f"💰 شرط: <code>{bet:,}</code> سکه  |  💣 بمب: <code>{mines}</code>{bal_seg}"
 
@@ -747,7 +747,7 @@ def render_mines_config_card(
     )
 
     def _bet_btn(b: int):
-        label = "بازی آزاد 🆓" if b == 0 else f"{b} 🪙"
+        label = "بازی آزاد 🎮" if b == 0 else f"{b} 🪙"
         if b == bet:
             label = f"✅ {label}"
         return styled_button(
@@ -786,7 +786,7 @@ def render_mines_board_card(g: MinesGame, final_balance: int | None = None) -> t
         if g.is_free_play:
             text = (
                 f"💣 <b>مین‌روب</b> • <b>{owner}</b>\n"
-                f"<blockquote>بازی آزاد 🆓 (بدون سکه) | 💣 بمب: <code>{g.mines_count}</code>\n"
+                f"<blockquote>بازی آزاد 🎮 (بدون سکه) | 💣 بمب: <code>{g.mines_count}</code>\n"
                 f"💎 سالم: <code>{g.safe_opened}</code> | 📈 ضریب: <code>{mult:.2f}x</code></blockquote>"
             )
         else:
@@ -4184,7 +4184,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     raise
 
             if bet == 0:
-                await query.answer("بازی آزاد 🆓 شروع شد! (بدون سکه)")
+                await query.answer("بازی آزاد 🎮 شروع شد! (بدون سکه)")
             else:
                 await query.answer(f"🎲 بازی شروع شد! (-{bet:,} سکه)")
             t_txt, t_kb = render_mines_board_card(g, final_balance=new_bal)

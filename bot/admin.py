@@ -192,6 +192,43 @@ async def _grant_subscription(user: dict, days: int) -> datetime:
     return expires
 
 
+async def cb_admin_review_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """بازگردانی کارت بررسی رسید در صورت انصراف ادمین از تایید."""
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    try:
+        req_id = int((query.data or "").replace("adm_rev_", "", 1))
+    except ValueError:
+        await query.answer("❌ شناسه درخواست نامعتبر است", show_alert=True)
+        return
+    req = await db.get_subscription_request(req_id)
+    if not req or req["status"] != "pending":
+        await query.answer(t("admin_reversed"), show_alert=True)
+        return
+    await query.answer()
+    caption = t(
+        "admin_req_new",
+        req_id=req["id"],
+        name=html.escape((req.get("first_name") or "کاربر").strip()),
+        username=html.escape(f" (@{req['username']})" if req.get("username") else ""),
+        tg_id=req["telegram_id"],
+        title=req["plan_title"],
+        days=req["days"],
+        price=f"{req['price']:,}",
+        date=str(req["created_at"])[:16],
+    )
+    kb = admin_review_kb(req_id)
+    try:
+        if query.message and getattr(query.message, "caption", None) is not None:
+            await query.edit_message_caption(caption=caption, parse_mode="HTML", reply_markup=kb)
+        else:
+            await query.edit_message_text(caption, parse_mode="HTML", reply_markup=kb)
+    except Exception as e:
+        logger.debug(f"review restore skipped: {e}")
+
+
 async def cb_admin_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
 
@@ -199,10 +236,40 @@ async def cb_admin_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer(t("admin_only"), show_alert=True)
         return
 
+    data = query.data or ""
+    is_confirm = data.startswith("adm_okc_")
+    raw_id = data.replace("adm_okc_" if is_confirm else "adm_ok_", "", 1)
     try:
-        req_id = int((query.data or "").replace("adm_ok_", "", 1))
+        req_id = int(raw_id)
     except ValueError:
         await query.answer("❌ شناسه درخواست نامعتبر است", show_alert=True)
+        return
+
+    if not is_confirm:
+        req_pre = await db.get_subscription_request(req_id)
+        if not req_pre or req_pre["status"] != "pending":
+            await query.answer(t("admin_reversed"), show_alert=True)
+            return
+        from bot.ui_theme import styled_button
+        from telegram import InlineKeyboardMarkup
+        kb = InlineKeyboardMarkup([
+            [
+                styled_button("✅ تایید نهایی اشتراک", callback_data=f"adm_okc_{req_id}", style="success"),
+                styled_button("❌ انصراف", callback_data=f"adm_rev_{req_id}", style="danger"),
+            ]
+        ])
+        confirm_msg = (
+            f"⚠️ <b>تایید پرداخت و فعال‌سازی اشتراک</b>\n\n"
+            f"🔖 درخواست: <code>{req_id}</code>\n"
+            f"📦 پلن: <b>{html.escape(str(req_pre.get('plan_title') or ''))}</b> ({int(req_pre.get('days') or 0)} روز)\n"
+            f"👤 کاربر: <code>{req_pre['telegram_id']}</code>\n\n"
+            "آیا از تایید این درخواست مطمئن هستید؟"
+        )
+        await query.answer()
+        if query.message and getattr(query.message, "caption", None) is not None:
+            await query.edit_message_caption(caption=confirm_msg, parse_mode="HTML", reply_markup=kb)
+        else:
+            await query.edit_message_text(confirm_msg, parse_mode="HTML", reply_markup=kb)
         return
 
     # جلوگیری از تایید دوباره با دو کلیک پشت سر هم
@@ -466,13 +533,39 @@ async def cb_admin_grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     _clear_ae_input(context)
 
-    payload = query.data.replace("admsub_", "")
+    data = query.data or ""
+    is_confirm = data.startswith("admsubc_")
+    payload = data.replace("admsubc_" if is_confirm else "admsub_", "", 1)
     tg_id_str, _, plan_key = payload.partition("_")
     plan = PLANS.get(plan_key)
-    user = await db.get_user(int(tg_id_str))
+    try:
+        tg_id_val = int(tg_id_str)
+    except ValueError:
+        await query.answer("❌ نامعتبر", show_alert=True)
+        return
+    user = await db.get_user(tg_id_val)
 
     if not user or not plan:
         await query.answer("❌ نامعتبر", show_alert=True)
+        return
+
+    if not is_confirm:
+        from bot.ui_theme import styled_button
+        from telegram import InlineKeyboardMarkup
+        await query.answer()
+        await query.edit_message_text(
+            f"⚠️ <b>تایید اعطای دستی اشتراک</b>\n\n"
+            f"👤 کاربر: <code>{tg_id_val}</code>\n"
+            f"💎 پلن: <b>{html.escape(str(plan['title']))}</b> ({int(plan['days'])} روز)\n\n"
+            "آیا از فعال‌سازی این اشتراک مطمئن هستید؟",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    styled_button("✅ تایید و فعال‌سازی", callback_data=f"admsubc_{tg_id_val}_{plan_key}", style="success"),
+                    styled_button("❌ انصراف", callback_data=f"admin_user_{user['id']}", style="danger"),
+                ]
+            ]),
+        )
         return
 
     prev_expiry = user.get("plan_expires_at")
@@ -525,14 +618,34 @@ async def cb_admin_cancel_sub(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.answer(t("admin_only"), show_alert=True)
         return
 
+    data = query.data or ""
+    is_confirm = data.startswith("admcancelc_")
     try:
-        tg_id = int((query.data or "").replace("admcancel_", "", 1))
+        tg_id = int(data.replace("admcancelc_" if is_confirm else "admcancel_", "", 1))
     except ValueError:
         await query.answer("❌ شناسه نامعتبر", show_alert=True)
         return
     user = await db.get_user(tg_id)
     if not user:
         await query.answer("❌ کاربر پیدا نشد", show_alert=True)
+        return
+
+    if not is_confirm:
+        from bot.ui_theme import styled_button
+        from telegram import InlineKeyboardMarkup
+        await query.answer()
+        await query.edit_message_text(
+            f"⚠️ <b>تایید لغو اشتراک</b>\n\n"
+            f"👤 کاربر: <code>{tg_id}</code>\n\n"
+            "با تایید، اشتراک کاربر بلافاصله به رایگان تغییر می‌کند و سلف‌بات معلق می‌شود. ادامه می‌دهید؟",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    styled_button("✅ تایید لغو اشتراک", callback_data=f"admcancelc_{tg_id}", style="danger"),
+                    styled_button("❌ انصراف", callback_data=f"admin_user_{user['id']}", style="primary"),
+                ]
+            ]),
+        )
         return
 
     await db.set_user_plan(tg_id, "free", None)
@@ -555,8 +668,10 @@ async def cb_admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer(t("admin_only"), show_alert=True)
         return
 
+    data = query.data or ""
+    is_confirm = data.startswith("admbanc_")
     try:
-        tg_id = int((query.data or "").replace("admban_", "", 1))
+        tg_id = int(data.replace("admbanc_" if is_confirm else "admban_", "", 1))
     except ValueError:
         await query.answer("❌ شناسه نامعتبر", show_alert=True)
         return
@@ -570,6 +685,25 @@ async def cb_admin_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     new_state = not bool(user.get("is_banned"))
+    if not is_confirm:
+        from bot.ui_theme import styled_button
+        from telegram import InlineKeyboardMarkup
+        action_lbl = "مسدود کردن کاربر" if new_state else "رفع مسدودی کاربر"
+        await query.answer()
+        await query.edit_message_text(
+            f"⚠️ <b>تایید {action_lbl}</b>\n\n"
+            f"👤 کاربر: <code>{tg_id}</code>\n\n"
+            "آیا از انجام این تغییر مطمئن هستید؟",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [
+                    styled_button(f"✅ تایید {action_lbl}", callback_data=f"admbanc_{tg_id}", style="danger" if new_state else "success"),
+                    styled_button("❌ انصراف", callback_data=f"admin_user_{user['id']}", style="primary"),
+                ]
+            ]),
+        )
+        return
+
     await db.set_user_banned(tg_id, new_state)
     from bot.handlers import invalidate_ban_cache
     invalidate_ban_cache(tg_id)

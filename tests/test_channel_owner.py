@@ -359,7 +359,7 @@ async def _run_main():
     # ── ۷) دستور «.مالک» از مسیر واقعی ──
     sent = []
 
-    async def fake_send(text, kb=None):
+    async def fake_send(text, kb=None, **kwargs):
         sent.append(text)
         return True
 

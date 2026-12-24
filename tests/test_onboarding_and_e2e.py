@@ -407,6 +407,9 @@ async def run_all():
         q_app = _FakeQuery(f"ae:upga:{req_id}:n", 42)
         ctx_app = _Ctx(bot=bot_adm)
         await ae.cb_admin_entitlements(_cb_upd(q_app, 42, first_name="Adm"), ctx_app)
+        assert f"ae:upgac:{req_id}:n" in str(q_app.edits[-1][1])
+        q_app_c = _FakeQuery(f"ae:upgac:{req_id}:n", 42)
+        await ae.cb_admin_entitlements(_cb_upd(q_app_c, 42, first_name="Adm"), ctx_app)
         u_after_upg = await db.get_user_by_id(e2e_id)
         assert u_after_upg["tier_slug"] == "loyal"
         assert u_after_upg["ai_tokens"] == 8  # 3 (active) + 5 (loyal)

@@ -242,7 +242,7 @@ def special_monitor_kb(idx: int, has_target: bool) -> InlineKeyboardMarkup:
     rows = [[styled_button("💾 پیام‌های ذخیره‌شده",
                            callback_data=f"sp:mg:{idx}:saved", style="primary")]]
     if has_target:
-        rows.append([styled_button("📂 مقصد ذخیره‌سازی",
+        rows.append([styled_button("📂 مسیر ذخیره",
                                    callback_data=f"sp:mg:{idx}:target")])
     rows.append([styled_button("🔙 بازگشت", callback_data=f"sp:p:{idx}")])
     return InlineKeyboardMarkup(rows)
