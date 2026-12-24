@@ -2191,10 +2191,17 @@ def get_creation_lock(msg_key: str) -> asyncio.Lock:
 
 import re as _re
 
-ESM_FAMIL_CATEGORIES: tuple[str, ...] = ("اسم", "فامیل", "شهر", "میوه", "حیوان", "اشیا")
+ESM_FAMIL_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("name", "اسم"),
+    ("family", "فامیل"),
+    ("city", "شهر"),
+    ("food", "غذا"),
+    ("animal", "حیوان"),
+    ("object", "اشیا"),
+)
 ESM_FAMIL_LETTERS: tuple[str, ...] = (
     "ا", "ب", "پ", "ت", "ج", "چ", "ح", "خ", "د", "ر", "ز", "س", "ش",
-    "ص", "ع", "ف", "ق", "ک", "گ", "ل", "م", "ن", "و", "ه", "ی",
+    "ص", "ط", "ع", "ف", "ق", "ک", "گ", "ل", "م", "ن", "و", "ه", "ی",
 )
 ESM_FAMIL_TIMER_OPTIONS: tuple[int, ...] = (60, 90, 120)
 ESM_FAMIL_ROUND_OPTIONS: tuple[int, ...] = (1, 3)

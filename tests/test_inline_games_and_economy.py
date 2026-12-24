@@ -272,15 +272,21 @@ async def test_inline_popup_launcher():
     u = await db.create_user(301, "Gamer", "g1")
     uid = u["id"]
     # Need an active trial/sub or starter? Starter has inline_games=True!
-    # Empty query -> 11 games + 1 help article (total 12)
+    # Empty query -> 3 items (Quick Guide + Classic Hub + Betting Hub)
     iq_empty = _FakeInlineQuery("", 301, first_name="Gamer")
     await ig_mod.inline_popup_launcher(_iq_upd(iq_empty), _Ctx())
-    assert iq_empty.results is not None and len(iq_empty.results) == 12
+    assert iq_empty.results is not None and len(iq_empty.results) == 3
     ids = [r.id for r in iq_empty.results]
-    assert len(set(ids)) == len(ids)
+    assert ids == ["help_quick", "hub_classic", "hub_betting"]
     for r in iq_empty.results:
         assert len(r.id.encode("utf-8")) <= 64
         _assert_markup_bytes_and_styles(r.reply_markup)
+
+    # Full game search ("بازی") -> 6 classic + 6 betting = 12 game articles
+    iq_all = _FakeInlineQuery("بازی", 301, first_name="Gamer")
+    await ig_mod.inline_game_query(_iq_upd(iq_all), _Ctx())
+    assert iq_all.results is not None and len(iq_all.results) == 12
+    assert len({r.id for r in iq_all.results}) == 12
 
     # Keyword query -> matches specific game(s)
     iq_mines = _FakeInlineQuery("مین", 301, first_name="Gamer")

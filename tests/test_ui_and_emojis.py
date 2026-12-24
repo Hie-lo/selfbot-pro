@@ -98,8 +98,11 @@ def test_ui_theme():
     # 2) بررسی رنگ‌بندی معنایی بدون تغییر callback_data
     from core.feature_registry import FEATURES
     all_keys = frozenset(FEATURES)
+    from bot.user_profile import profile_kb
     mm = {b.callback_data: b.to_dict().get("style") for row in main_menu_kb(True, True, allowed_features=all_keys).inline_keyboard for b in row}
-    assert mm["admin"] == "primary" and mm["disconnect"] == "danger" and mm["user_profile"] == "primary" and mm.get("features") is None
+    assert mm["admin"] == "primary" and mm.get("disconnect") is None and mm["user_profile"] == "primary" and mm.get("features") is None
+    pk = {b.callback_data: b.to_dict().get("style") for row in profile_kb(has_account=True).inline_keyboard for b in row}
+    assert pk["disconnect"] == "danger"
 
     am = {b.callback_data: b.to_dict().get("style") for row in admin_menu_kb().inline_keyboard for b in row}
     assert am["admin_toggle_trans_engine"] == "primary" and am.get("back_main") is None

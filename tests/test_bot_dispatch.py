@@ -60,6 +60,7 @@ EXPECTED = {
     "callback:features": ("^features$", "cb_features"),
     "callback:toggle_anti_delete": ("^toggle_", "cb_toggle_feature"),
     "callback:subscription": ("^subscription$", "cb_subscription"),
+    "callback:mute:del:-100123:456": (r"^mute:del:", "cb_mute_unmute"),
     "callback:nc:m:p:1": (r"^nc:", "cb_name_clock"),
     "callback:bet:st:bj:99:ab12:25": (r"^bet:", "cb_betting_games"),
     "callback:bet:bj:hit:12": (r"^bet:", "cb_betting_games"),
@@ -118,6 +119,7 @@ DATA = {
     "callback:features": "features",
     "callback:toggle_anti_delete": "toggle_anti_delete",
     "callback:subscription": "subscription",
+    "callback:mute:del:-100123:456": "mute:del:-100123:456",
     "callback:nc:m:p:1": "nc:m:p:1",
     "callback:bet:st:bj:99:ab12:25": "bet:st:bj:99:ab12:25",
     "callback:bet:bj:hit:12": "bet:bj:hit:12",
@@ -278,9 +280,12 @@ async def main():
     kb = str(main_menu_kb(has_account=True, is_admin=False, allowed_features=set(FEATURES)))
     results.append(("دکمه‌ی «پنل مدیریت» حذف شده", "پنل مدیریت" not in kb, kb[:100]))
     results.append(("دکمه‌ی بی‌مصرف «وضعیت» از منوی کاربر حذف شده", "'status'" not in kb and "📊 وضعیت" not in kb, kb[:160]))
+    from bot.user_profile import profile_kb
+    pk = str(profile_kb(has_account=True))
     results.append(("دکمه‌های مفید منو سرجایشان هستند",
                     all(k in kb for k in ("features", "storage", "ai:menu",
-                                          "user_profile", "disconnect", "subscription", "help")), kb[:160]))
+                                          "user_profile", "up:missions", "up:shop", "subscription", "help"))
+                    and "disconnect" in pk, kb[:160]))
     results.append(("دکمه‌ی «ویژگی‌های ویژه» در منو هست",
                     "sp:menu" in kb, kb[:200]))
 

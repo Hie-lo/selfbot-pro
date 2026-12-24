@@ -401,10 +401,17 @@ def test_per_game_kill_switches_and_graceful_drain():
         iq_all = _FakeInlineQuery("", 8201)
         await ig_mod.inline_popup_launcher(SimpleNamespace(inline_query=iq_all), ctx)
         ids_all = {r.id for r in iq_all.results}
-        assert f"gm-sp-{u1['id']}" in ids_all
-        assert f"gm-c4-{u1['id']}" in ids_all
-        assert f"gm-mn-{u1['id']}" not in ids_all
-        assert f"gm-bj-{u1['id']}" not in ids_all
+        assert ids_all == {"help_quick", "hub_classic"}
+        assert "hub_betting" not in ids_all
+
+        iq_cls = _FakeInlineQuery("عادی", 8201)
+        await ig_mod.inline_game_query(SimpleNamespace(inline_query=iq_cls), ctx)
+        cls_ids = {r.id for r in iq_cls.results}
+        assert f"gm-sp-{u1['id']}" in cls_ids
+        assert f"gm-c4-{u1['id']}" in cls_ids
+        assert f"gm-mnf-{u1['id']}" in cls_ids
+        assert f"gm-mn-{u1['id']}" not in cls_ids
+        assert f"gm-bj-{u1['id']}" not in cls_ids
         hub_txt, hub_kb = ig_mod.build_games_hub_view({"inline_games"}, econ_snap=await eco_set.get_economy_snapshot())
         _assert_hygiene(hub_txt, hub_kb, "games_hub_all_disabled")
         assert ".مین" not in hub_txt

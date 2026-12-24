@@ -108,14 +108,24 @@ def _help_blob() -> str:
     return "\n".join(parts)
 
 
+ADMIN_ONLY_PLUGIN_COMMANDS = {"وضعیت"}
+
+
 def test_every_plugin_command_is_documented():
+    from core import feature_registry as FR
     commands_page = H.SECTIONS["commands"]["text"]
     blob = _help_blob()
     missing = [
-        c for c in sorted(_plugin_commands())
+        c for c in sorted(_plugin_commands() - ADMIN_ONLY_PLUGIN_COMMANDS)
         if f".{c}" not in commands_page or f".{c}" not in blob
     ]
     assert not missing, f"دستورات بدون راهنما: {missing}"
+
+    admin_blob = H.section_text_for_user("commands", frozenset(FR.FEATURES), is_admin=True)
+    admin_mgmt = H.section_text_for_user("mgmt", frozenset(FR.FEATURES), is_admin=True)
+    for adm_cmd in sorted(ADMIN_ONLY_PLUGIN_COMMANDS):
+        assert f".{adm_cmd}" not in commands_page
+        assert f".{adm_cmd}" in admin_blob and f".{adm_cmd}" in admin_mgmt
 
 
 def test_sections_fit_telegram_limits():

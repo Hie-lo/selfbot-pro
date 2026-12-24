@@ -10,11 +10,26 @@ from bot.ui_theme import styled_button
 
 # ═══════ منوی اصلی ═══════
 
+_SPECIAL_MAIN_MENU_KEYS: frozenset[str] = frozenset({
+    "user_info",
+    "forward_channel",
+    "translate",
+    "ai_prompt",
+    "mute_user",
+    "save_from_link",
+    "sticker_convert",
+    "inline_games",
+    "panel",
+})
+
+
 def main_menu_kb(
     has_account: bool = False,
     is_admin: bool = False,
     *,
     allowed_features: AbstractSet[str] = frozenset(),
+    claimable_missions: int = 0,
+    missions_enabled: bool = True,
 ) -> InlineKeyboardMarkup:
     buttons = []
     if has_account:
@@ -26,7 +41,7 @@ def main_menu_kb(
         if allowed_features & (always_keys | toggle_keys | {"inline_games"}):
             row1.append(styled_button("🧩 قابلیت‌ها", callback_data="features"))
         if allowed_features & storage_keys:
-            row1.append(styled_button("📂 ذخیره‌سازی", callback_data="storage"))
+            row1.append(styled_button("📂 مسیر ذخیره", callback_data="storage"))
         if row1:
             buttons.append(row1)
 
@@ -35,30 +50,44 @@ def main_menu_kb(
                 styled_button("🧠 هوش مصنوعی", callback_data="ai:menu", style="primary"),
             ])
 
-        row3 = []
-        if "forward_channel" in allowed_features:
-            row3.append(styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary"))
-        if "user_info" in allowed_features:
-            row3.append(styled_button("⭐ ویژگی‌های ویژه", callback_data="sp:menu", style="primary"))
-        if row3:
-            buttons.append(row3)
-
-        buttons.append([
-            styled_button("🔌 قطع اکانت", callback_data="disconnect", style="danger"),
-        ])
+        if allowed_features & _SPECIAL_MAIN_MENU_KEYS:
+            buttons.append([
+                styled_button("⭐ ویژگی‌های ویژه", callback_data="sp:menu", style="primary"),
+            ])
     else:
         buttons.append([
             styled_button("🔗 اتصال اکانت", callback_data="connect", style="primary"),
         ])
+
     buttons.append([
         styled_button("👤 پروفایل من", callback_data="user_profile", style="primary"),
         styled_button("🛒 فروشگاه", callback_data="up:shop", style="primary"),
     ])
-    buttons.append([
-        styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary"),
-        styled_button("💎 اشتراک", callback_data="subscription"),
-        styled_button("📖 راهنما", callback_data="help"),
-    ])
+    if missions_enabled:
+        mis_lbl = (
+            f"🎯 ماموریت‌ها ({int(claimable_missions)})"
+            if claimable_missions > 0
+            else "🎯 ماموریت‌ها"
+        )
+        buttons.append([
+            styled_button(
+                mis_lbl,
+                callback_data="up:missions",
+                style="success" if claimable_missions > 0 else "primary",
+            ),
+            styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary"),
+        ])
+        buttons.append([
+            styled_button("💎 اشتراک", callback_data="subscription"),
+            styled_button("📖 راهنما", callback_data="help"),
+        ])
+    else:
+        buttons.append([
+            styled_button("🤝 دعوت دوستان", callback_data="up:ref", style="primary"),
+            styled_button("💎 اشتراک", callback_data="subscription"),
+            styled_button("📖 راهنما", callback_data="help"),
+        ])
+
     if is_admin:
         buttons.append([
             styled_button("🛠 پنل ادمین", callback_data="admin", style="primary"),
@@ -409,6 +438,7 @@ def admin_menu_kb(
         [styled_button(pend_text, callback_data="admin_requests", style="primary")],
         [styled_button("👥 مدیریت مشتریان", callback_data="admin_users_0", style="primary")],
         [styled_button(upg_text, callback_data="ae:home", style="primary")],
+        [styled_button("💰 تنظیمات اکونومی", callback_data="ae:econ", style="primary")],
         [styled_button("📢 ارسال پیام همگانی", callback_data="bc:home", style="primary")],
         [styled_button("🗓 صف ارسال خودکار", callback_data="cp:menu", style="primary")],
         [styled_button(

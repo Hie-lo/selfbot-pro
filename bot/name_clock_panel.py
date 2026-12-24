@@ -139,10 +139,21 @@ async def _handle_revoked_panel(query, mode: str, owner_uid: int) -> None:
             session = await db.get_session(owner_uid)
             name = (user or {}).get("first_name") or "کاربر"
             tg_id = query.from_user.id if query.from_user else 0
+            try:
+                from bot.handlers import _safe_main_menu_mission_state
+                claimable_m, m_enabled = await _safe_main_menu_mission_state(tg_id)
+            except Exception:
+                claimable_m, m_enabled = 0, True
             await safe_edit_panel(
                 query,
                 t("welcome", name=name),
-                main_menu_kb(session is not None, is_admin=is_admin(tg_id), allowed_features=allowed),
+                main_menu_kb(
+                    session is not None,
+                    is_admin=is_admin(tg_id),
+                    allowed_features=allowed,
+                    claimable_missions=claimable_m,
+                    missions_enabled=m_enabled,
+                ),
                 parse_mode=None,
             )
         return

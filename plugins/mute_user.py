@@ -121,6 +121,7 @@ class MuteUserPlugin(BasePlugin):
         text: str,
         *,
         force_pv: bool = False,
+        reply_markup=None,
     ) -> None:
         owner_tg = await self._resolve_owner_tg()
         in_saved = self._is_saved_messages(event, owner_tg)
@@ -145,7 +146,7 @@ class MuteUserPlugin(BasePlugin):
         except Exception:
             pass
 
-        if owner_tg and await runtime.notify_user(owner_tg, text):
+        if owner_tg and await runtime.notify_user(owner_tg, text, reply_markup=reply_markup):
             return
         try:
             await self.client.send_message(
@@ -513,11 +514,18 @@ class MuteUserPlugin(BasePlugin):
         self._muted_pairs.add((mute_chat_id, int(target_id)))
         self._flood_until.pop((mute_chat_id, int(target_id)), None)
 
+        from telegram import InlineKeyboardMarkup
+        from bot.ui_theme import styled_button
+
+        unmute_kb = InlineKeyboardMarkup([[
+            styled_button("🔊 حذف سکوت", callback_data=f"mute:del:{mute_chat_id}:{int(target_id)}")
+        ]])
         await self._deliver_notice(
             event,
             f"🔇 <b>سکوت فعال شد</b>\n"
             f"👤 کاربر: {html.escape(target_label)} (<code>{target_id}</code>)\n"
             f"💬 محل: {html.escape(chat_title)}",
+            reply_markup=unmute_kb,
         )
 
     async def _on_incoming(self, event) -> None:

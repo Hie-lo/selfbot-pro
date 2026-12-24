@@ -302,6 +302,7 @@ def profile_kb(
     next_tier_cost: int = 0,
     purchasable_count: int = 0,
     claimable_missions_count: int = 0,
+    has_account: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list] = []
     if can_request_upgrade and next_tier_title_fa:
@@ -330,6 +331,8 @@ def profile_kb(
         styled_button("🔄 بروزرسانی", callback_data="user_profile"),
         styled_button("🎓 راهنمای شروع", callback_data="ob:replay"),
     ])
+    if has_account:
+        rows.append([styled_button("🔌 قطع اکانت", callback_data="disconnect", style="danger")])
     rows.append([styled_button("🔙 بازگشت به منوی اصلی", callback_data="back_main")])
     return InlineKeyboardMarkup(rows)
 
@@ -372,6 +375,7 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
         pending_tier_title_fa=pending_title_fa,
         prompt_costs=prompt_costs,
     )
+    has_account = (await db.get_session(db_user_id)) is not None
     next_tier = summary.get("next_tier") or {}
     kb = profile_kb(
         can_request_upgrade=bool(summary.get("can_request_upgrade")),
@@ -379,6 +383,7 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
         next_tier_cost=int(summary.get("next_tier_upgrade_cost") or 0),
         purchasable_count=int(summary.get("purchasable_features_count") or 0),
         claimable_missions_count=claimable_missions_count,
+        has_account=has_account,
     )
     return text, kb
 

@@ -118,10 +118,9 @@ def test_help_and_selfbot_panel_hide_admin_info_from_regular_users(monkeypatch):
 
     # Help sections for non-admin
     mgmt_user = H.section_text_for_user("mgmt", public_all, is_admin=False)
-    for leak in ("وضعیت سرور", "RAM", "CPU", "تعداد کلاینت", "مدیریت", ".ایموجی", "emojiid"):
+    for leak in ("وضعیت سرور", "RAM", "CPU", "تعداد کلاینت", "مدیریت", ".ایموجی", "emojiid", ".وضعیت"):
         assert leak not in mgmt_user
     assert "دستورات پایه" in mgmt_user
-    assert ".وضعیت" in mgmt_user
 
     faq_user = H.section_text_for_user("faq", public_all, is_admin=False)
     for leak in ("AI_BASE_URL", ".env", "ai_check.py", "تست دقیق روی سرور"):
@@ -131,10 +130,11 @@ def test_help_and_selfbot_panel_hide_admin_info_from_regular_users(monkeypatch):
     assert "وضعیت سرور" not in cmds_user
     assert "ابزار ادمین" not in cmds_user
     assert ".ایموجی" not in cmds_user
+    assert ".وضعیت" not in cmds_user
 
     # Admin still sees full controls & diagnostics
     mgmt_adm = H.section_text_for_user("mgmt", frozenset(FR.FEATURES), is_admin=True)
-    assert "وضعیت سرور" in mgmt_adm and "RAM" in mgmt_adm and ".ایموجی" in mgmt_adm
+    assert "وضعیت سرور" in mgmt_adm and "RAM" in mgmt_adm and ".ایموجی" in mgmt_adm and ".وضعیت" in mgmt_adm
     faq_adm = H.section_text_for_user("faq", frozenset(FR.FEATURES), is_admin=True)
     assert "AI_BASE_URL" in faq_adm and "tools/ai_check.py" in faq_adm
 

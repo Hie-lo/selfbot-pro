@@ -64,12 +64,100 @@ def _state(context: ContextTypes.DEFAULT_TYPE) -> dict:
 # ═══════════════════════════════════
 
 
-def special_home_kb() -> InlineKeyboardMarkup:
-    """منوی خانه‌ی «ویژگی‌های ویژه» — قابلیت‌های خاص این‌جا لیست می‌شوند"""
-    return InlineKeyboardMarkup([
-        [styled_button("🏷 شناسنامه‌ی گروه و کانال", callback_data="sp:own", style="primary")],
-        [styled_button("🔙 بازگشت", callback_data="back_main")],
-    ])
+_SPECIAL_CARD_SPECS: dict[str, tuple[str, str, str, str, str]] = {
+    "translate": (
+        "🌐 ترجمه هوشمند",
+        "save",
+        "ترجمه‌ی فوری هر متن یا پیام ریپلای‌شده با دکمه انتخاب زبان.",
+        "نمونه: <code>.ترجمه سلام دنیا</code>\n• یا روی پیام ریپلای کن و بفرست: <code>.ترجمه</code>",
+        "🌐 ترجمه هوشمند",
+    ),
+    "ai_prompt": (
+        "🤖 پرامپت مستقیم AI",
+        "ai",
+        "گفت‌وگوی مستقیم با هوش مصنوعی روی متن، ریپلای، عکس یا ویس با حافظه‌ی جداگانه برای هر چت.",
+        "نمونه: <code>.پرامپت خلاصه‌ش کن</code>\n• گفت‌وگوی تازه: <code>.پرامپت جدید</code>",
+        "🤖 پرامپت مستقیم AI",
+    ),
+    "mute_user": (
+        "🔇 سکوت کاربر",
+        "mute",
+        "حذف خودکار و بی‌صدای پیام‌های کاربر هدف در چت مشخص همراه دکمه لغو سریع در پی‌وی ربات.",
+        "نمونه: <code>.سکوت</code> (ریپلای یا آیدی)\n• لغو سریع: <code>.سکوت حذف</code> · لیست: <code>.سکوت لیست</code>",
+        "🔇 سکوت کاربر",
+    ),
+    "reminder": (
+        "⏰ یادآور هوشمند",
+        "save",
+        "ثبت یادآور با متن فارسی یا تقویم شیشه‌ای جلالی بدون شلوغ شدن چت.",
+        "نمونه: <code>.یادم بیار ۳۰ دقیقه دیگه تماس</code>\n• لیست یادآورها: <code>.یادآورها</code>",
+        "⏰ یادآور هوشمند",
+    ),
+    "user_info": (
+        "👤 استعلام کاربر (.کاربر)",
+        "user",
+        "دریافت کارت پروفایل و اطلاعات کاربر به پی‌وی ربات، یا استخراج فرستنده پیام فورواردی در پیام‌های ذخیره‌شده.",
+        "نمونه: <code>.کاربر</code> (روی ریپلای یا آیدی/یوزرنیم)\n• لیست سوابق: <code>.کاربر سابقه</code>",
+        "👤 استعلام کاربر (.کاربر)",
+    ),
+    "save_from_link": (
+        "📥 ذخیره از لینک",
+        "save",
+        "دانلود و ذخیره پیام یا آلبوم از لینک تلگرام حتی در کانال‌های با فوروارد بسته (به شرط عضویت).",
+        "نمونه: <code>.ذخیره https://t.me/channel/123</code>",
+        "📥 ذخیره از لینک",
+    ),
+    "sticker_convert": (
+        "🎨 تبدیل استیکر",
+        "save",
+        "تبدیل استیکرهای ثابت و متحرک به عکس یا گیف با یک دستور.",
+        "نمونه: روی استیکر ریپلای کن و بفرست: <code>.استیکر</code>",
+        "🎨 تبدیل استیکر",
+    ),
+    "inline_games": (
+        "🎮 بازی‌های گروهی و شرطی",
+        "fun",
+        "اجرای بازی‌های گروهی عادی و شرطی سکه داخل هر چت با @selfer_pro_bot یا دستور <code>.بازی</code>.",
+        "نمونه: <code>.بازی</code>\n• بازی‌های عادی: <code>.جاسوس</code> · <code>.جرات</code> · <code>.دوز</code> · <code>.سنگ</code> · <code>.اسم فامیل</code>",
+        "🎮 بازی‌های گروهی و شرطی",
+    ),
+}
+
+_SPECIAL_CARD_ORDER: tuple[str, ...] = (
+    "translate",
+    "ai_prompt",
+    "mute_user",
+    "reminder",
+    "user_info",
+    "save_from_link",
+    "sticker_convert",
+    "inline_games",
+)
+
+
+def special_home_kb(
+    *,
+    user_info_ok: bool = True,
+    forward_ok: bool = False,
+    cards: list[tuple[str, str, bool]] | None = None,
+) -> InlineKeyboardMarkup:
+    """منوی خانه‌ی «ویژگی‌های ویژه» — اکشن‌های مستقیم + کارت‌های هوشمند قابلیت‌های غیرسوئیچی."""
+    rows: list[list] = []
+    if user_info_ok:
+        rows.append([styled_button("🏷 شناسنامه‌ی گروه و کانال", callback_data="sp:own", style="primary")])
+    if forward_ok:
+        rows.append([styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary")])
+
+    card_list = cards if cards is not None else []
+    for i in range(0, len(card_list), 2):
+        row = []
+        for fkey, label, is_locked in card_list[i:i + 2]:
+            btn_lbl = f"🔒 {label}" if is_locked else label
+            row.append(styled_button(btn_lbl, callback_data=f"sp:card:{fkey}"))
+        rows.append(row)
+
+    rows.append([styled_button("🔙 بازگشت", callback_data="back_main")])
+    return InlineKeyboardMarkup(rows)
 
 
 def special_menu_kb() -> InlineKeyboardMarkup:
@@ -193,7 +281,97 @@ async def _plugin(user_id: int):
         return None
 
 
-async def _not_ready(query, user_id: int) -> bool:
+async def _resolve_special_home_cards(
+    user_id: int,
+    allowed: set[str] | frozenset[str],
+) -> tuple[list[tuple[str, str, bool]], int]:
+    """فهرست کارت‌های قابل نمایش در ویژگی‌های ویژه (فعال یا قفل سکه‌ای؛ مخفی روی سطح/مسدود)."""
+    from core import entitlements
+
+    cards: list[tuple[str, str, bool]] = []
+    for fkey in _SPECIAL_CARD_ORDER:
+        btn_label = _SPECIAL_CARD_SPECS[fkey][4]
+        if fkey == "reminder":
+            cards.append((fkey, btn_label, False))
+            continue
+        if fkey in allowed:
+            cards.append((fkey, btn_label, False))
+            continue
+        try:
+            detail = await entitlements.get_feature_resolution_detail(int(user_id), fkey)
+        except Exception:
+            detail = {"allowed": False, "source": "error"}
+        if detail.get("allowed"):
+            cards.append((fkey, btn_label, False))
+        elif detail.get("source") == "point_locked":
+            cards.append((fkey, btn_label, True))
+
+    visible_total = len(cards) + (1 if "user_info" in allowed else 0) + (1 if "forward_channel" in allowed else 0)
+    return cards, visible_total
+
+
+async def _handle_special_card(
+    query,
+    user_id: int,
+    card_key: str,
+    allowed: set[str] | frozenset[str],
+    *,
+    is_admin: bool = False,
+) -> None:
+    """رندر کارت هوشمند یک قابلیت غیرسوئیچی همراه وضعیت زنده و دکمه‌های بدون بن‌بست."""
+    spec = _SPECIAL_CARD_SPECS.get(card_key)
+    if spec is None:
+        await query.answer("❌ قابلیت نامعتبر است.", show_alert=True)
+        return
+
+    title, help_sec, desc, example_txt, _btn = spec
+    if card_key == "reminder":
+        is_active = True
+        is_point_locked = False
+        cost = 0
+    else:
+        from core import entitlements
+        detail = await entitlements.get_feature_resolution_detail(int(user_id), card_key)
+        is_active = bool(detail.get("allowed"))
+        is_point_locked = (not is_active) and (detail.get("source") == "point_locked")
+        cost = int(detail.get("unlock_cost_points") or 0)
+        if not is_active and not is_point_locked:
+            await query.answer("⛔ این قابلیت در سطح فعلی تو در دسترس نیست.", show_alert=True)
+            return
+
+    status_line = (
+        "✅ <b>وضعیت:</b> فعال روی حساب تو"
+        if is_active
+        else f"🔒 <b>وضعیت:</b> قفل در فروشگاه (🪙 <code>{cost:,}</code> سکه)"
+    )
+    card_text = (
+        f"<b>{_esc(title)}</b>\n"
+        f"{status_line}\n\n"
+        f"{_esc(desc)}\n\n"
+        f"📌 {example_txt}"
+    )
+
+    rows: list[list] = []
+    if is_point_locked:
+        rows.append([
+            styled_button(f"🛒 خرید از فروشگاه (🪙 {cost:,} سکه)", callback_data="up:shop", style="success")
+        ])
+    else:
+        if card_key == "inline_games":
+            rows.append([styled_button("🎮 باز کردن هاب بازی‌ها", callback_data="gm:hub", style="primary")])
+        from bot import help_content as H
+        if H.is_section_visible(help_sec, allowed, is_admin=is_admin):
+            rows.append([styled_button("📖 راهنمای کامل", callback_data=f"hlp:{help_sec}:0")])
+    rows.append([styled_button("🔙 بازگشت به ویژگی‌های ویژه", callback_data="sp:menu")])
+
+    await query.answer()
+    await _edit(query, card_text, kb=InlineKeyboardMarkup(rows))
+
+
+async def _not_ready(
+    query,
+    user_id: int,
+) -> bool:
     """اکانت وصل نیست؟ پیام روشن + خروج"""
     try:
         await _dialogs(user_id)
@@ -202,7 +380,18 @@ async def _not_ready(query, user_id: int) -> bool:
         msg = ("❌ اکانت متصل نیست. اول از منوی اصلی «🔗 اتصال اکانت» را بزن."
                if str(e) == "account_not_connected"
                else "❌ خواندن لیست چت‌ها ناموفق بود. چند لحظه بعد دوباره امتحان کن.")
-        await _edit(query, msg, kb=special_home_kb())
+        try:
+            from core import entitlements
+            allowed = await entitlements.get_effective_features(user_id)
+            cards, _ = await _resolve_special_home_cards(user_id, allowed)
+            kb = special_home_kb(
+                user_info_ok=("user_info" in allowed),
+                forward_ok=("forward_channel" in allowed),
+                cards=cards,
+            )
+        except Exception:
+            kb = special_home_kb()
+        await _edit(query, msg, kb=kb)
         return True
 
 
@@ -237,16 +426,19 @@ async def route_special_callbacks(update: Update,
         await q.answer()
         return
 
+    from bot.subscription import is_admin
     from core import entitlements
-    allowed = await entitlements.get_effective_features(user["id"])
+    from database import db
 
-    if "user_info" not in allowed:
+    allowed = await entitlements.get_effective_features(user["id"])
+    tg_id = update.effective_user.id if update.effective_user else 0
+    is_adm = is_admin(tg_id)
+
+    async def _reject_closed() -> None:
         await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
         try:
             from bot.handlers import main_kb_for_user
             from bot.texts import t
-            from database import db
-            tg_id = update.effective_user.id if update.effective_user else 0
             name = (update.effective_user.first_name if update.effective_user else None) or "کاربر"
             session = await db.get_session(user["id"])
             await q.edit_message_text(
@@ -257,12 +449,39 @@ async def route_special_callbacks(update: Update,
             )
         except Exception:
             pass
+
+    # ── خانه‌ی ویژگی‌های ویژه (`sp:menu` حتی بدون `user_info` باز است اگر قابلیت ویژه دیگری مجاز باشد) ──
+    if action == "menu":
+        cards, visible_count = await _resolve_special_home_cards(user["id"], allowed)
+        has_acct = False
+        if visible_count == 0:
+            try:
+                has_acct = (await db.get_session(user["id"])) is not None
+            except Exception:
+                has_acct = False
+        if not has_acct and visible_count == 0:
+            await _reject_closed()
+            return
+        await q.answer()
+        await _edit(
+            q,
+            SPECIAL_HOME_TEXT,
+            kb=special_home_kb(
+                user_info_ok=("user_info" in allowed),
+                forward_ok=("forward_channel" in allowed),
+                cards=cards,
+            ),
+        )
         return
 
-    # ── خانه‌ی ویژگی‌های ویژه ──
-    if action == "menu":
-        await q.answer()
-        await _edit(q, SPECIAL_HOME_TEXT, kb=special_home_kb())
+    # ── کارت هوشمند قابلیت (`sp:card:<key>`) ──
+    if action == "card":
+        card_key = parts[2] if len(parts) > 2 else ""
+        await _handle_special_card(q, user["id"], card_key, allowed, is_admin=is_adm)
+        return
+
+    if "user_info" not in allowed:
+        await _reject_closed()
         return
 
     # ── منوی شناسنامه (کانال‌ها / گروه‌ها) ──

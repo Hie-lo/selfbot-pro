@@ -374,9 +374,13 @@ async def run_all():
             await user_panel.cb_user(_make_update(1001, query=q_up), _FakeContext(), uid)
             assert q_up.answers[-1] == ("⛔ این بخش در دسترس نیست.", True)
 
-            q_sp = _FakeQuery("sp:menu", 1001)
+            q_sp = _FakeQuery("sp:own", 1001)
             await special.route_special_callbacks(_make_update(1001, query=q_sp), _FakeContext())
             assert q_sp.answers[-1] == ("⛔ این بخش در دسترس نیست.", True)
+
+            q_spm = _FakeQuery("sp:menu", 1001)
+            await special.route_special_callbacks(_make_update(1001, query=q_spm), _FakeContext())
+            assert "sp:own" not in str(q_spm.edits[-1][1]) and "sp:card:translate" in str(q_spm.edits[-1][1])
 
             q_fwd = _FakeQuery("fwd_start", 1001)
             await forward.cb_fwd_start(_make_update(1001, query=q_fwd), _FakeContext())

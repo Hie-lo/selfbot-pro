@@ -44,9 +44,20 @@ async def _render_main_menu(tg_user, user: dict) -> tuple[str, InlineKeyboardMar
     name = (getattr(tg_user, "first_name", None) or user.get("first_name") or "کاربر")
     session = await db.get_session(int(user["id"]))
     allowed = await entitlements.get_effective_features(int(user["id"]))
+    try:
+        from bot.handlers import _safe_main_menu_mission_state
+        claimable_m, m_enabled = await _safe_main_menu_mission_state(tg_id)
+    except Exception:
+        claimable_m, m_enabled = 0, True
     return (
         t("welcome", name=name),
-        main_menu_kb(session is not None, is_admin=is_admin(tg_id), allowed_features=allowed),
+        main_menu_kb(
+            session is not None,
+            is_admin=is_admin(tg_id),
+            allowed_features=allowed,
+            claimable_missions=claimable_m,
+            missions_enabled=m_enabled,
+        ),
     )
 
 

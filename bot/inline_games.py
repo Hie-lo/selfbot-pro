@@ -104,7 +104,7 @@ logger = logging.getLogger("bot.inline_games")
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 INLINE_GAME_FILTER_PATTERN = re.compile(
-    r"^(?:بازی|games?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|اسم(?:\s*فامیل)?|esmfamil|ef|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|پنالتی|فوتبال|شوت|penalty|pn|رولت|روسی|تفنگ|roulette|rr|شرط)(?:\s|$)",
+    r"^(?:بازی|games?|عادی|رایگان|کلاسیک|classic|free|شرطی|شرطبندی|شرط‌بندی|bet(?:ting)?|جاسوس|spyfall|جر[اأ]ت|حقیقت|tod|دوز|c4|سنگ|دوئل|rps|اسم(?:\s*فامیل)?|esmfamil|ef|مین|mines|بلک[\s_]*جک|بلکجک|بلک|blackjack|bj|21|۲۱|بالا|پایین|hilo|hl|پل|شیشه|bridge|glass|پنالتی|فوتبال|شوت|penalty|pn|رولت|روسی|تفنگ|roulette|rr|شرط)(?:\s|$)",
     re.IGNORECASE,
 )
 
@@ -1195,7 +1195,29 @@ def render_penalty_card(
         ])
         return "\n".join(lines), kb
 
+    p1_id = g.players[1][0] if len(g.players) > 1 else 0
     p1_safe = sanitize_display_name(g.players[1][1], max_len=24) if len(g.players) > 1 else "حریف"
+    p0_id = g.players[0][0] if g.players else 0
+    p1_icons = " | ".join(
+        "⚽" if is_goal else "🧤"
+        for _k_no, sh_uid, _kp_uid, _sp, _kp, is_goal in g.kicks
+        if sh_uid == p0_id
+    ) or "—"
+    p2_icons = " | ".join(
+        "⚽" if is_goal else "🧤"
+        for _k_no, sh_uid, _kp_uid, _sp, _kp, is_goal in g.kicks
+        if sh_uid == p1_id
+    ) or "—"
+    last_kick_line = None
+    if g.kicks:
+        k_no, sh_uid, _kp_uid, s_pk, k_pk, is_goal = g.kicks[-1]
+        sh_nm = sanitize_display_name(g.player_name(sh_uid), max_len=24)
+        res_fa = "⚽ گل" if is_goal else "🧤 مهار"
+        last_kick_line = (
+            f"▫️ آخرین ضربه ({k_no + 1} — <b>{sh_nm}</b>): "
+            f"شوت {_PENALTY_ZONE_FA[s_pk]} / مهار {_PENALTY_ZONE_FA[k_pk]} ← {res_fa}"
+        )
+
     if not g.finished:
         s_id = g.current_shooter_id
         k_id = g.current_keeper_id
@@ -1210,20 +1232,19 @@ def render_penalty_card(
         )
         lines = [
             "⚽ <b>ضربات پنالتی شرطی</b>",
-            f"📊 نتیجه — بازیکن ۱ <b>{p0_safe}</b> <code>{g.score[0]}</code> : <code>{g.score[1]}</code> <b>{p1_safe}</b>",
+            f"📊 <b>نتیجه:</b> <code>{g.score[0]}</code> - <code>{g.score[1]}</code>",
+            "",
+            f"<b>بازیکن اول ({p0_safe}):</b>\n\u200f{p1_icons}",
+            "",
+            f"<b>بازیکن دوم ({p1_safe}):</b>\n\u200f{p2_icons}",
+            "",
             f"💰 مجموع میز: <code>{pot:,}</code> سکه | جایزه برنده: <code>{net_win:,}</code> سکه ({rake_short})",
             kick_hdr,
             f"🎯 شوت‌زن: <b>{s_safe}</b> ({s_st})",
             f"🧤 دروازه‌بان: <b>{k_safe}</b> ({k_st})",
         ]
-        if g.kicks:
-            lines.append("")
-            for k_no, sh_uid, _kp_uid, s_pk, k_pk, is_goal in g.kicks[-4:]:
-                sh_nm = sanitize_display_name(g.player_name(sh_uid), max_len=24)
-                res_fa = "⚽ گل" if is_goal else "🧤 مهار"
-                lines.append(
-                    f"▫️ ضربه {k_no + 1} (<b>{sh_nm}</b>): شوت {_PENALTY_ZONE_FA[s_pk]} / مهار {_PENALTY_ZONE_FA[k_pk]} ← {res_fa}"
-                )
+        if last_kick_line:
+            lines.append(last_kick_line)
 
         rows: list[list] = [
             [
@@ -1244,16 +1265,15 @@ def render_penalty_card(
 
     lines = [
         "⚽ <b>پایان پنالتی شرطی</b>",
-        f"📊 نتیجه نهایی — بازیکن ۱ <b>{p0_safe}</b> <code>{g.score[0]}</code> : <code>{g.score[1]}</code> <b>{p1_safe}</b>",
+        f"📊 <b>نتیجه:</b> <code>{g.score[0]}</code> - <code>{g.score[1]}</code>",
+        "",
+        f"<b>بازیکن اول ({p0_safe}):</b>\n\u200f{p1_icons}",
+        "",
+        f"<b>بازیکن دوم ({p1_safe}):</b>\n\u200f{p2_icons}",
     ]
-    if g.kicks:
+    if last_kick_line:
         lines.append("")
-        for k_no, sh_uid, _kp_uid, s_pk, k_pk, is_goal in g.kicks[-6:]:
-            sh_nm = sanitize_display_name(g.player_name(sh_uid), max_len=24)
-            res_fa = "⚽ گل" if is_goal else "🧤 مهار"
-            lines.append(
-                f"▫️ ضربه {k_no + 1} (<b>{sh_nm}</b>): شوت {_PENALTY_ZONE_FA[s_pk]} / مهار {_PENALTY_ZONE_FA[k_pk]} ← {res_fa}"
-            )
+        lines.append(last_kick_line)
     lines.append("")
     if g.result == "draw_refund":
         lines.append(
@@ -1389,6 +1409,103 @@ def _render_pvp_closed_notice(code2: str, host_uid: int | None, msg: str) -> tup
     return msg, InlineKeyboardMarkup([[styled_button(lbl, callback_data=f"bet:{code2}:new:{host_uid}", style="success")]])
 
 
+_CLASSIC_ARTICLE_PREFIXES = ("gm-sp-", "gm-td-", "gm-c4-", "gm-rp-", "gm-mnf-", "gm-ef-")
+_BETTING_ARTICLE_PREFIXES = ("gm-mn-", "gm-bj-", "gm-hl-", "gm-br-", "gm-pn-", "gm-rr-")
+_BETTING_HUB_ITEMS: tuple[tuple[str, str, str, str], ...] = (
+    ("mnb", "mines", "💣 مین‌روب شرطی", "مین‌روب"),
+    ("bj", "blackjack", "🃏 بلک‌جک (۲۱)", "بلک‌جک"),
+    ("hl", "hilo", "📈 بالا یا پایین", "بالا یا پایین"),
+    ("br", "bridge", "🪟 پل شیشه‌ای", "پل شیشه‌ای"),
+    ("pn", "penalty", "⚽ پنالتی PvP", "پنالتی"),
+    ("rr", "roulette", "🔫 رولت روسی PvP", "رولت روسی"),
+)
+_HUB_BET_CODE_TO_GT: dict[str, str] = {
+    code: gt for code, gt, _btn, _short in _BETTING_HUB_ITEMS
+}
+_HUB_CLASSIC_CODES: frozenset[str] = frozenset({"spy", "tod", "c4", "rps", "mnf", "ef"})
+
+
+def _build_initial_game_card(
+    code: str,
+    db_uid: int,
+    first_name: str,
+    balance: int | None,
+    *,
+    tg_id: int = 0,
+    tier_order: int = 1,
+    host_gender: str | None = None,
+    actor: dict | None = None,
+    daily_bet_net_profit: int = 0,
+    bot_username: str = "selfer_pro_bot",
+    pvp_rake_percent: int | None = None,
+    econ_snap: dict[str, int] | None = None,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """منبع واحد ساخت کارت اولیه همه ۱۲ بازی (مشترک بین inline articles و تبدیل درجا از هاب)."""
+    if code == "spy":
+        return render_spyfall_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    if code == "tod":
+        return render_tod_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    if code == "c4":
+        return render_c4_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    if code == "rps":
+        return render_rps_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    if code == "ef":
+        return render_ef_lobby_card("0", host_db_id=db_uid, host_name=first_name, host_gender=host_gender)
+    if code == "mnf":
+        return render_mines_config_card(
+            db_uid,
+            first_name,
+            bet=0,
+            mines=5,
+            balance=balance,
+            tier_order=tier_order,
+            owner_gender=host_gender,
+            econ_snap=econ_snap,
+        )
+    if code == "mnb":
+        policy = (
+            bet_policy_from_snapshot(econ_snap, tier_order)
+            if econ_snap is not None
+            else get_bet_tier_policy(tier_order)
+        )
+        init_bet = 0
+        if policy.presets:
+            first_p = int(policy.presets[0])
+            if balance is None or int(balance) >= first_p:
+                init_bet = first_p
+        return render_mines_config_card(
+            db_uid,
+            first_name,
+            bet=init_bet,
+            mines=5,
+            balance=balance,
+            tier_order=tier_order,
+            owner_gender=host_gender,
+            econ_snap=econ_snap,
+        )
+
+    gt = _HUB_BET_CODE_TO_GT[code]
+    spec = _PVE_ARTICLE_SPECS[gt]
+    pve_actor = actor if actor is not None else {
+        "id": db_uid,
+        "telegram_id": tg_id,
+        "first_name": first_name,
+        "loyalty_points": int(balance or 0),
+        "tier_slug": {1: "starter", 2: "active", 3: "loyal", 4: "regular", 5: "pro", 6: "vip"}.get(
+            int(tier_order), "starter"
+        ),
+    }
+    return build_stake_picker_card(
+        gt,
+        spec["picker_label"],
+        pve_actor,
+        daily_net_profit=daily_bet_net_profit,
+        bot_username=bot_username,
+        pvp_rake_percent=pvp_rake_percent,
+        snapshot=econ_snap,
+    )
+
+
 def _pve_stake_article(
     game_type: str,
     actor: dict | None,
@@ -1399,15 +1516,32 @@ def _pve_stake_article(
     econ_snap: dict[str, int] | None = None,
 ) -> tuple[str, InlineQueryResultArticle]:
     spec = _PVE_ARTICLE_SPECS[game_type]
-    t_card, kb_card = build_stake_picker_card(
-        game_type,
-        spec["picker_label"],
-        actor,
-        daily_net_profit=daily_net_profit,
-        bot_username=bot_username,
-        pvp_rake_percent=pvp_rake_percent,
-        snapshot=econ_snap,
-    )
+    if actor is not None:
+        code_map = {gt: code for code, gt in _HUB_BET_CODE_TO_GT.items()}
+        t_card, kb_card = _build_initial_game_card(
+            code_map[game_type],
+            int(actor["id"]),
+            str(actor.get("first_name") or "بازیکن"),
+            actor.get("loyalty_points"),
+            tg_id=int(actor.get("telegram_id") or 0),
+            tier_order=user_level_from_tier_slug(actor.get("tier_slug")),
+            host_gender=actor.get("gender"),
+            actor=actor,
+            daily_bet_net_profit=daily_net_profit,
+            bot_username=bot_username,
+            pvp_rake_percent=pvp_rake_percent,
+            econ_snap=econ_snap,
+        )
+    else:
+        t_card, kb_card = build_stake_picker_card(
+            game_type,
+            spec["picker_label"],
+            None,
+            daily_net_profit=daily_net_profit,
+            bot_username=bot_username,
+            pvp_rake_percent=pvp_rake_percent,
+            snapshot=econ_snap,
+        )
     art_id = f"{spec['id_prefix']}-{actor['id']}" if actor is not None else f"{spec['id_prefix']}-guest"
     desc = spec["desc"] if actor is not None else "برای شروع بازی شرطی در Xp ثبت‌نام کن"
     return (
@@ -1457,7 +1591,7 @@ def _game_articles_for_user(
 ) -> list[tuple[str, InlineQueryResultArticle]]:
     items: list[tuple[str, InlineQueryResultArticle]] = []
 
-    t_sp, kb_sp = render_spyfall_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    t_sp, kb_sp = _build_initial_game_card("spy", db_uid, first_name, balance, host_gender=host_gender)
     items.append((
         "جاسوس spyfall",
         InlineQueryResultArticle(
@@ -1469,7 +1603,7 @@ def _game_articles_for_user(
         ),
     ))
 
-    t_td, kb_td = render_tod_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    t_td, kb_td = _build_initial_game_card("tod", db_uid, first_name, balance, host_gender=host_gender)
     items.append((
         "جرات جرأت حقیقت tod",
         InlineQueryResultArticle(
@@ -1481,7 +1615,7 @@ def _game_articles_for_user(
         ),
     ))
 
-    t_c4, kb_c4 = render_c4_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    t_c4, kb_c4 = _build_initial_game_card("c4", db_uid, first_name, balance, host_gender=host_gender)
     items.append((
         "دوز چهار c4",
         InlineQueryResultArticle(
@@ -1493,7 +1627,7 @@ def _game_articles_for_user(
         ),
     ))
 
-    t_rp, kb_rp = render_rps_lobby_card(db_uid, host_name=first_name, host_gender=host_gender)
+    t_rp, kb_rp = _build_initial_game_card("rps", db_uid, first_name, balance, host_gender=host_gender)
     items.append((
         "سنگ دوئل کاغذ قیچی rps",
         InlineQueryResultArticle(
@@ -1505,7 +1639,27 @@ def _game_articles_for_user(
         ),
     ))
 
-    t_ef, kb_ef = render_ef_lobby_card("0", host_db_id=db_uid, host_name=first_name, host_gender=host_gender)
+    t_mnf, kb_mnf = _build_initial_game_card(
+        "mnf",
+        db_uid,
+        first_name,
+        balance,
+        tier_order=tier_order,
+        host_gender=host_gender,
+        econ_snap=econ_snap,
+    )
+    items.append((
+        "مین مینروب رایگان آزاد mines",
+        InlineQueryResultArticle(
+            id=f"gm-mnf-{db_uid}",
+            title="💣 مین‌روب رایگان (بازی آزاد)",
+            description="تک‌نفره بدون شرط سکه • تمرین با ۵×۵",
+            input_message_content=InputTextMessageContent(t_mnf, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+            reply_markup=kb_mnf,
+        ),
+    ))
+
+    t_ef, kb_ef = _build_initial_game_card("ef", db_uid, first_name, balance, host_gender=host_gender)
     items.append((
         "اسم فامیل esmfamil ef",
         InlineQueryResultArticle(
@@ -1518,14 +1672,13 @@ def _game_articles_for_user(
     ))
 
     if econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, "mines"):
-        t_mn, kb_mn = render_mines_config_card(
+        t_mn, kb_mn = _build_initial_game_card(
+            "mnb",
             db_uid,
             first_name,
-            bet=0,
-            mines=5,
-            balance=balance,
+            balance,
             tier_order=tier_order,
-            owner_gender=host_gender,
+            host_gender=host_gender,
             econ_snap=econ_snap,
         )
         items.append((
@@ -1563,8 +1716,90 @@ def _game_articles_for_user(
     return items
 
 
+def _build_betting_disabled_article() -> InlineQueryResultArticle:
+    txt = (
+        "🔒 <b>بازی‌های شرطی موقتاً غیرفعال هستند</b>\n\n"
+        "در حال حاضر همه بازی‌های شرطی توسط مدیریت غیرفعال شده‌اند.\n"
+        "می‌توانی با نوشتن <code>عادی</code> از بازی‌های رایگان گروهی لذت ببری!"
+    )
+    return InlineQueryResultArticle(
+        id="gm-bet-disabled",
+        title="🔒 بازی‌های شرطی موقتاً غیرفعال هستند",
+        description="در حال حاضر هیچ بازی شرطی فعالی وجود ندارد — از بازی‌های عادی استفاده کن.",
+        input_message_content=InputTextMessageContent(txt, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+    )
+
+
+def render_classic_games_hub_card(
+    host_tg_id: int,
+    *,
+    show_betting_switch: bool = True,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """کارت تعاملی ۲ستونه برای ۶ بازی عادی (رایگان) اینلاین."""
+    text = (
+        "🎮 <b>منوی بازی‌های عادی (رایگان)</b>\n"
+        "┄┄┄┄┄┄┄┄┄┄\n"
+        "یکی از بازی‌های گروهی و سرگرمی زیر را انتخاب کن تا همین‌جا باز شود:"
+    )
+    rows: list[list] = [
+        [
+            styled_button("🕵️ جاسوس", callback_data=f"gm:hp:spy:{host_tg_id}", style="primary"),
+            styled_button("🎭 جرات یا حقیقت", callback_data=f"gm:hp:tod:{host_tg_id}", style="primary"),
+        ],
+        [
+            styled_button("🔴 دوز ۴ تایی", callback_data=f"gm:hp:c4:{host_tg_id}", style="primary"),
+            styled_button("✊ سنگ کاغذ قیچی", callback_data=f"gm:hp:rps:{host_tg_id}", style="primary"),
+        ],
+        [
+            styled_button("💣 مین‌روب رایگان", callback_data=f"gm:hp:mnf:{host_tg_id}", style="primary"),
+            styled_button("📝 اسم فامیل", callback_data=f"gm:hp:ef:{host_tg_id}", style="primary"),
+        ],
+    ]
+    util_row = []
+    if show_betting_switch:
+        util_row.append(styled_button("🎰 بازی‌های شرطی", callback_data=f"gm:hp:bet:{host_tg_id}", style="primary"))
+    util_row.append(styled_button("❌ بستن", callback_data=f"gm:hp:x:{host_tg_id}", style="danger"))
+    rows.append(util_row)
+    return text, InlineKeyboardMarkup(rows)
+
+
+def render_betting_games_hub_card(
+    host_tg_id: int,
+    *,
+    econ_snap: dict[str, int] | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """کارت تعاملی ۲ستونه برای بازی‌های شرطی فعال (با حذف خودکار بازی‌های غیرفعال)."""
+    enabled_items = [
+        (code, label)
+        for code, gt, label, _short in _BETTING_HUB_ITEMS
+        if econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, gt)
+    ]
+    text = (
+        "🎰 <b>منوی بازی‌های شرطی (🪙 سکه)</b>\n"
+        "┄┄┄┄┄┄┄┄┄┄\n"
+        "یکی از بازی‌های شرطی فعال زیر را انتخاب کن تا پنل شرط آن همین‌جا باز شود:"
+    )
+    rows: list[list] = []
+    for i in range(0, len(enabled_items), 2):
+        rows.append([
+            styled_button(lbl, callback_data=f"gm:hp:{code}:{host_tg_id}", style="primary")
+            for code, lbl in enabled_items[i:i + 2]
+        ])
+    rows.append([
+        styled_button("🎮 بازی‌های عادی", callback_data=f"gm:hp:cls:{host_tg_id}", style="primary"),
+        styled_button("❌ بستن", callback_data=f"gm:hp:x:{host_tg_id}", style="danger"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
 def _match_game_articles(articles: list[tuple[str, InlineQueryResultArticle]], q: str) -> list[InlineQueryResultArticle]:
     q_low = (q or "").strip().lower().replace("أ", "ا")
+    q_norm = re.sub(r"^(?:بازی|games?)\s+", "", q_low).strip()
+    if q_norm in ("عادی", "رایگان", "کلاسیک", "classic", "free"):
+        return [art for _tags, art in articles if art.id.startswith(_CLASSIC_ARTICLE_PREFIXES)]
+    if q_norm in ("شرطی", "شرط", "شرطبندی", "شرط‌بندی", "bet", "betting"):
+        bet_arts = [art for _tags, art in articles if art.id.startswith(_BETTING_ARTICLE_PREFIXES)]
+        return bet_arts or [_build_betting_disabled_article()]
     if not q_low or q_low in ("بازی", "game", "games"):
         return [art for _, art in articles]
     matched = [art for tags, art in articles if any(tok in tags for tok in q_low.split())]
@@ -1620,7 +1855,7 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """پاپ‌آپ پیش‌فرض هنگام تایپ `@bot_username`: نمایش ۶ بازی (در صورت مجوز) + راهنما."""
+    """پاپ‌آپ ۲دسته‌ای پیش‌فرض هنگام تایپ `@bot_username`: راهنمای سریع + منوی عادی + منوی شرطی."""
     iq = update.inline_query
     if not iq:
         return
@@ -1637,36 +1872,56 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     db_uid = int(actor["id"])
-    first_name = _actor_name(iq.from_user) or str(actor.get("first_name") or "بازیکن")
-    results = []
+    from bot.help_panel import build_inline_help_article
+    help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
 
-    if await _is_inline_games_enabled(db_uid):
-        bal = int(actor.get("loyalty_points") or 0)
-        tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
-        bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
-        econ_snap = await get_economy_snapshot()
-        live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
-        results.extend(
-            art
-            for _, art in _game_articles_for_user(
-                db_uid,
-                iq.from_user.id,
-                first_name,
-                bal,
-                tier_order=tier_order,
-                host_gender=actor.get("gender"),
-                actor=actor,
-                daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
-                bot_username=bot_uname,
-                pvp_rake_percent=live_rake_pct,
-                econ_snap=econ_snap,
+    if not await _is_inline_games_enabled(db_uid):
+        results = [help_art] if help_art is not None else []
+        await iq.answer(results, cache_time=0, is_personal=True)
+        return
+
+    econ_snap = await get_economy_snapshot()
+    enabled_bet_shorts = [
+        short_lbl
+        for _code, gt, _btn, short_lbl in _BETTING_HUB_ITEMS
+        if is_bet_game_enabled_in_snapshot(econ_snap, gt)
+    ]
+    has_bet = bool(enabled_bet_shorts)
+
+    results = []
+    if help_art is not None:
+        results.append(
+            InlineQueryResultArticle(
+                id="help_quick",
+                title="💡 راهنمای سریع | بنویس: «عادی» یا «شرطی»",
+                description="با نوشتن «عادی» یا «شرطی» لیست مستقیم باز می‌شود — یا یکی از ۲ منوی زیر را بفرست.",
+                input_message_content=help_art.input_message_content,
+                reply_markup=help_art.reply_markup,
             )
         )
 
-    from bot.help_panel import build_inline_help_article
-    help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
-    if help_art is not None:
-        results.append(help_art)
+    cls_txt, cls_kb = render_classic_games_hub_card(iq.from_user.id, show_betting_switch=has_bet)
+    results.append(
+        InlineQueryResultArticle(
+            id="hub_classic",
+            title="🎮 بازی‌های عادی (رایگان)",
+            description="جاسوس، جرات یا حقیقت، دوز ۴ تایی، سنگ کاغذ قیچی، مین‌روب رایگان و اسم فامیل",
+            input_message_content=InputTextMessageContent(cls_txt, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+            reply_markup=cls_kb,
+        )
+    )
+
+    if has_bet:
+        bet_txt, bet_kb = render_betting_games_hub_card(iq.from_user.id, econ_snap=econ_snap)
+        results.append(
+            InlineQueryResultArticle(
+                id="hub_betting",
+                title="🎰 بازی‌های شرطی (سکه)",
+                description=" · ".join(enabled_bet_shorts),
+                input_message_content=InputTextMessageContent(bet_txt, parse_mode="HTML", link_preview_options=_NO_PREVIEW),
+                reply_markup=bet_kb,
+            )
+        )
 
     await iq.answer(results, cache_time=0, is_personal=True)
 
@@ -2118,7 +2373,7 @@ def render_ef_round_results_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMa
         lines.append(f"  \u200f{idx}. {nm}: <b>+{r_pts}</b> (کل: {t_pts})")
 
     lines.append("\n📋 <b>خلاصه کلمات:</b>")
-    for cat_idx, cat_name in enumerate(ESM_FAMIL_CATEGORIES):
+    for cat_idx, (_cat_key, cat_name) in enumerate(ESM_FAMIL_CATEGORIES):
         parts_row: list[str] = []
         for slot_idx, p in enumerate(g.players):
             uid = int(p["id"])
@@ -2156,7 +2411,7 @@ def render_ef_round_results_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMa
 def render_ef_review_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
     g.recalculate_round_scores()
     cat_idx = max(0, min(len(ESM_FAMIL_CATEGORIES) - 1, int(g.review_active_cat)))
-    cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    _, cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
     thr = g.rejection_threshold()
 
     lines = [
@@ -2188,7 +2443,7 @@ def render_ef_review_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
     rows: list[list] = []
     tab_row_1 = [
         styled_button(
-            f"• {ESM_FAMIL_CATEGORIES[i]} •" if i == cat_idx else ESM_FAMIL_CATEGORIES[i],
+            f"• {ESM_FAMIL_CATEGORIES[i][1]} •" if i == cat_idx else ESM_FAMIL_CATEGORIES[i][1],
             callback_data=f"gm:ef:rc:{g.game_id}:{i}",
             style="primary" if i == cat_idx else None,
         )
@@ -2196,7 +2451,7 @@ def render_ef_review_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
     ]
     tab_row_2 = [
         styled_button(
-            f"• {ESM_FAMIL_CATEGORIES[i]} •" if i == cat_idx else ESM_FAMIL_CATEGORIES[i],
+            f"• {ESM_FAMIL_CATEGORIES[i][1]} •" if i == cat_idx else ESM_FAMIL_CATEGORIES[i][1],
             callback_data=f"gm:ef:rc:{g.game_id}:{i}",
             style="primary" if i == cat_idx else None,
         )
@@ -2352,7 +2607,7 @@ async def _ef_timer_loop(bot, g: EsmFamilGame) -> None:
 
 
 def _build_ef_pv_prompt(g: EsmFamilGame, cat_idx: int) -> tuple[str, InlineKeyboardMarkup]:
-    cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    _, cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
     letter_esc = html.escape(g.current_letter)
     text = (
         f"📝 <b>اسم فامیل — دور {g.current_round} از {g.total_rounds}</b>\n"
@@ -2593,7 +2848,7 @@ async def _handle_ef_callback(
             if not ok:
                 await query.answer("⏳ این مرحله قبلاً ثبت یا رد شده است.", show_alert=False)
                 return
-            cat_name = ESM_FAMIL_CATEGORIES[cidx]
+            _, cat_name = ESM_FAMIL_CATEGORIES[cidx]
             pv_cid = int(query.message.chat_id) if getattr(query, "message", None) else int(actor_tg)
             g.pv_chat_ids[actor_tg] = pv_cid
             await query.answer(f"⏭ دسته {cat_name} رد شد.")
@@ -2983,6 +3238,82 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         await query.answer()
         await _safe_edit(query, view[0], view[1])
+        return
+
+    # ── هاب ۲دسته‌ای اینلاین (`gm:hp:<action>:<host_id>`) ──
+    if sub == "hp":
+        if len(parts) != 4:
+            await query.answer("❌ دستور نامعتبر", show_alert=True)
+            return
+        act_hp = parts[2]
+        try:
+            host_tg_id = int(parts[3])
+        except ValueError:
+            await query.answer("❌ شناسه نامعتبر", show_alert=True)
+            return
+        if actor_tg != host_tg_id:
+            await query.answer("فقط ارسال‌کننده این منو می‌تواند بازی را انتخاب کند.", show_alert=True)
+            return
+        if act_hp == "x":
+            await query.answer()
+            await _safe_edit(query, "❌ منوی بازی بسته شد.", None)
+            return
+
+        user_hp = await db.get_user(actor_tg)
+        if not user_hp or bool(user_hp.get("is_banned")) or not await _is_inline_games_enabled(int(user_hp["id"])):
+            await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
+            return
+
+        econ_snap = await get_economy_snapshot()
+        has_bet = any(is_bet_game_enabled_in_snapshot(econ_snap, gt) for _c, gt, _l, _s in _BETTING_HUB_ITEMS)
+
+        if act_hp == "cls":
+            await query.answer()
+            t_cls, kb_cls = render_classic_games_hub_card(host_tg_id, show_betting_switch=has_bet)
+            await _safe_edit(query, t_cls, kb_cls)
+            return
+
+        if act_hp == "bet":
+            if not has_bet:
+                await query.answer("بازی‌های شرطی موقتاً غیرفعال هستند.", show_alert=True)
+                return
+            await query.answer()
+            t_bet, kb_bet = render_betting_games_hub_card(host_tg_id, econ_snap=econ_snap)
+            await _safe_edit(query, t_bet, kb_bet)
+            return
+
+        if act_hp not in _HUB_CLASSIC_CODES and act_hp not in _HUB_BET_CODE_TO_GT:
+            await query.answer("❌ دستور نامعتبر", show_alert=True)
+            return
+
+        if act_hp in _HUB_BET_CODE_TO_GT:
+            gt_sel = _HUB_BET_CODE_TO_GT[act_hp]
+            if not is_bet_game_enabled_in_snapshot(econ_snap, gt_sel):
+                await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
+                return
+
+        bet_stat = (
+            await db.get_user_daily_bet_stat(actor_tg, tehran_day_key())
+            if act_hp in _HUB_BET_CODE_TO_GT
+            else {}
+        )
+        live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
+        card_txt, card_kb = _build_initial_game_card(
+            act_hp,
+            int(user_hp["id"]),
+            actor_name or str(user_hp.get("first_name") or "بازیکن"),
+            int(user_hp.get("loyalty_points") or 0),
+            tg_id=actor_tg,
+            tier_order=user_level_from_tier_slug(user_hp.get("tier_slug")),
+            host_gender=user_hp.get("gender"),
+            actor=user_hp,
+            daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
+            bot_username=_resolve_bot_username(context),
+            pvp_rake_percent=live_rake_pct,
+            econ_snap=econ_snap,
+        )
+        await query.answer()
+        await _safe_edit(query, card_txt, card_kb)
         return
 
     msg_key = _msg_key_for_query(query)

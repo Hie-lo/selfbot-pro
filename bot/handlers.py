@@ -165,11 +165,30 @@ logger = logging.getLogger("bot.handlers")
 # ═══════════════════════════════════
 
 
+async def _safe_main_menu_mission_state(tg_id: int) -> tuple[int, bool]:
+    """خواندن ایمن بج ماموریت‌ها و وضعیت فعال‌بودن سیستم ماموریت برای منوی اصلی."""
+    try:
+        from core import missions
+        from core.economy_settings import get_setting_bool
+
+        ms_enabled = bool(await get_setting_bool("missions_enabled", True))
+        if not ms_enabled:
+            return 0, False
+        snap = await missions.get_user_missions_snapshot(int(tg_id))
+        if snap.get("ok"):
+            return int(snap.get("claimable_count") or 0), bool(snap.get("missions_enabled", True))
+        return 0, bool(snap.get("missions_enabled", True))
+    except Exception:
+        return 0, True
+
+
 def main_kb(
     tg_id: int,
     has_account: bool,
     *,
     allowed_features: AbstractSet[str] = frozenset(),
+    claimable_missions: int = 0,
+    missions_enabled: bool = True,
 ):
     """منوی اصلی fail-closed — برای ساخت async از main_kb_for_user استفاده کنید."""
     from bot.keyboards import main_menu_kb
@@ -177,6 +196,8 @@ def main_kb(
         has_account,
         is_admin=is_admin_id(tg_id),
         allowed_features=allowed_features,
+        claimable_missions=claimable_missions,
+        missions_enabled=missions_enabled,
     )
 
 
@@ -194,7 +215,14 @@ async def main_kb_for_user(
         allowed: AbstractSet[str] = frozenset()
     else:
         allowed = await entitlements.get_effective_features(int(uid))
-    return main_kb(tg_id, has_account, allowed_features=allowed)
+    claimable_missions, missions_enabled = await _safe_main_menu_mission_state(tg_id)
+    return main_kb(
+        tg_id,
+        has_account,
+        allowed_features=allowed,
+        claimable_missions=claimable_missions,
+        missions_enabled=missions_enabled,
+    )
 
 
 async def get_or_create_user(update: Update) -> dict:
@@ -1372,6 +1400,62 @@ async def _finalize_and_save(user: dict, context: ContextTypes.DEFAULT_TYPE) -> 
 # ═══════════════════════════════════
 
 
+async def cb_mute_unmute(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """حذف سریع سکوت از روی اعلان پی‌وی ربات + همگام‌سازی فوری کش RAM پلاگین."""
+    del context
+    query = update.callback_query
+    if not query:
+        return
+    actor = query.from_user
+    if not actor or getattr(actor, "is_bot", False):
+        await query.answer("⛔ فقط مالک مجاز است.", show_alert=True)
+        return
+
+    user = await db.get_user(int(actor.id))
+    if not user:
+        await query.answer("⛔ حساب کاربری یافت نشد.", show_alert=True)
+        return
+
+    parts = (query.data or "").split(":")
+    if len(parts) != 4 or parts[0] != "mute" or parts[1] != "del":
+        await query.answer("❌ اطلاعات دکمه نامعتبر است.", show_alert=True)
+        return
+    try:
+        chat_id = int(parts[2])
+        target_tg_id = int(parts[3])
+    except ValueError:
+        await query.answer("❌ اطلاعات دکمه نامعتبر است.", show_alert=True)
+        return
+
+    owner_db_id = int(user["id"])
+    removed = await db.remove_muted_user(owner_db_id, chat_id, target_tg_id)
+
+    try:
+        from core.plugin_manager import get_active_plugins
+        plug = get_active_plugins(owner_db_id).get("mute_user")
+        if plug is not None:
+            pairs = getattr(plug, "_muted_pairs", None)
+            if isinstance(pairs, set):
+                pairs.discard((chat_id, target_tg_id))
+            flood_map = getattr(plug, "_flood_until", None)
+            if isinstance(flood_map, dict):
+                flood_map.pop((chat_id, target_tg_id), None)
+    except Exception as exc:
+        logger.debug(f"mute:del RAM sync skipped: {exc}")
+
+    toast = "🔊 سکوت این کاربر حذف شد." if removed else "این کاربر قبلاً از سکوت خارج شده بود."
+    await query.answer(toast, show_alert=not removed)
+    try:
+        await query.edit_message_text(
+            "🔊 <b>سکوت لغو شد</b>\nدیگر پیام‌های این کاربر در این چت حذف نمی‌شود.",
+            reply_markup=None,
+            parse_mode="HTML",
+        )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            logger.debug(f"mute:del edit skipped: {exc}")
+
+
 async def cb_disconnect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -2107,6 +2191,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
+    app.add_handler(CallbackQueryHandler(cb_mute_unmute, pattern=r"^mute:del:"))
     app.add_handler(CallbackQueryHandler(cb_disconnect, pattern="^disconnect$"))
     app.add_handler(CallbackQueryHandler(cb_confirm_disconnect, pattern="^confirm_disconnect$"))
     app.add_handler(CallbackQueryHandler(cb_help, pattern="^help$"))

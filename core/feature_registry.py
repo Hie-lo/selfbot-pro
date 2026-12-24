@@ -33,7 +33,7 @@ FEATURES: dict[str, FeatureMeta] = {
         is_core=True,
         min_default_tier_order=1,
         plugin_names=("panel",),
-        help_commands=(".پنل", ".وضعیت", ".روشن", ".خاموش"),
+        help_commands=(".پنل", ".روشن", ".خاموش"),
     ),
     "help": FeatureMeta(
         key="help",
