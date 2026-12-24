@@ -928,3 +928,28 @@ class MutedUser(Base):
         String(128), default="", server_default="", nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(TZDateTime, default=utcnow, nullable=False)
+
+
+class WhisperMessage(Base):
+    __tablename__ = "whisper_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    token: Mapped[str] = mapped_column(String(16), unique=True, index=True, nullable=False)
+    sender_user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    sender_tg_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    sender_name: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
+    target_tg_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    target_label: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    read_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, index=True, nullable=False
+    )

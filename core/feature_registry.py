@@ -138,6 +138,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("mute_user",),
         help_commands=(".سکوت", ".سکوت حذف", ".سکوت لیست"),
     ),
+    "whisper": FeatureMeta(
+        key="whisper",
+        title_fa="پیام ناشناس",
+        category="protect",
+        is_core=False,
+        min_default_tier_order=2,
+        plugin_names=("whisper",),
+        help_commands=(".ناشناس",),
+    ),
 
     # ── سطح ۳: وفادار (loyal) ──
     "anti_delete": FeatureMeta(

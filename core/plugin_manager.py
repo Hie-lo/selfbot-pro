@@ -47,6 +47,7 @@ _PLUGIN_IMPORTS = {
     "InlineGamesPlugin": ("plugins.inline_games", "InlineGamesPlugin"),
     "ReminderPlugin": ("plugins.reminder", "ReminderPlugin"),
     "MuteUserPlugin": ("plugins.mute_user", "MuteUserPlugin"),
+    "WhisperPlugin": ("plugins.whisper", "WhisperPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -68,6 +69,7 @@ ALWAYS_ON_PLUGINS = {
     "inline_games": InlineGamesPlugin,
     "reminder": ReminderPlugin,
     "mute_user": MuteUserPlugin,
+    "whisper": WhisperPlugin,
 }
 
 

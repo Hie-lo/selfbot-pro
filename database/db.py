@@ -82,6 +82,7 @@ from database.models import (
     UserGameStat,
     UserMissionProgress,
     UserPurchasedFeature,
+    WhisperMessage,
     row_to_dict,
     utcnow,
 )
@@ -931,6 +932,40 @@ async def _seed_defaults_and_migrate_legacy() -> None:
             await s.execute(
                 sqlite_insert(SystemSetting)
                 .values(key="migration_v10_mute_user", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
+        # ۱۶) مهاجرت یک‌باره‌ی Phase 23 (قابلیت پیام ناشناس .ناشناس: قفل سکه‌ای ۳۵۰ در سطح ۲ به بالا)
+        migrated_v11_whisper = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v11_whisper"
+            )
+        )
+        if migrated_v11_whisper != "1":
+            whisper_cost = int(DEFAULT_FEATURE_POINT_LOCKS.get("whisper", 350))
+            await s.execute(
+                sqlite_insert(GlobalFeatureFlag)
+                .values(
+                    feature_key="whisper",
+                    enabled=True,
+                    is_point_locked=True,
+                    unlock_point_cost=whisper_cost,
+                )
+                .on_conflict_do_nothing(index_elements=["feature_key"])
+            )
+            tiers_wh = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            for tr in tiers_wh:
+                feats = _parse_tier_features(tr.features_json)
+                if "whisper" not in feats:
+                    feats["whisper"] = int(tr.sort_order) >= 2
+                    tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v11_whisper", value="1")
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
@@ -5836,3 +5871,100 @@ async def list_muted_users(
         stmt = stmt.order_by(MutedUser.id.desc())
         res = await s.execute(stmt)
         return list(res.scalars().all())
+
+
+_LAST_WHISPER_PURGE_MONO: float = 0.0
+_WHISPER_RETENTION_DAYS: int = 14
+_WHISPER_PURGE_INTERVAL_SECONDS: float = 3600.0
+
+
+async def create_whisper_message(
+    sender_user_id: int,
+    sender_tg_id: int,
+    sender_name: str,
+    target_tg_id: int,
+    target_label: str,
+    body: str,
+) -> WhisperMessage:
+    """ایجاد پیام ناشناس با توکن یکتای ۱۰کاراکتری و پاک‌سازی زمان‌بندی‌شده پیام‌های قدیمی‌تر از ۱۴ روز."""
+    global _LAST_WHISPER_PURGE_MONO
+    import time as _time
+
+    now_mono = _time.monotonic()
+    should_purge = (now_mono - _LAST_WHISPER_PURGE_MONO) >= _WHISPER_PURGE_INTERVAL_SECONDS
+    cutoff_dt = utcnow() - timedelta(days=_WHISPER_RETENTION_DAYS)
+
+    uid = int(sender_user_id)
+    stg = int(sender_tg_id)
+    ttg = int(target_tg_id)
+    sname = str(sender_name or "")[:64]
+    tlabel = str(target_label or "")[:64]
+    msg_body = str(body or "")
+
+    for _attempt in range(3):
+        tok = secrets.token_hex(5)
+        try:
+            async with _session() as s:
+                if should_purge:
+                    await s.execute(
+                        delete(WhisperMessage).where(WhisperMessage.created_at < cutoff_dt)
+                    )
+                    _LAST_WHISPER_PURGE_MONO = now_mono
+                    should_purge = False
+                row = WhisperMessage(
+                    token=tok,
+                    sender_user_id=uid,
+                    sender_tg_id=stg,
+                    sender_name=sname,
+                    target_tg_id=ttg,
+                    target_label=tlabel,
+                    body=msg_body,
+                    read_count=0,
+                    created_at=utcnow(),
+                )
+                s.add(row)
+                await s.flush()
+                await s.refresh(row)
+                return row
+        except IntegrityError:
+            continue
+    raise RuntimeError("Failed to allocate unique whisper token")
+
+
+async def get_whisper_by_token(token: str) -> WhisperMessage | None:
+    """بازیابی پیام ناشناس بر اساس توکن هگز."""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return None
+    async with _session() as s:
+        res = await s.execute(
+            select(WhisperMessage).where(WhisperMessage.token == tok)
+        )
+        return res.scalar_one_or_none()
+
+
+async def delete_whisper_by_token(token: str) -> bool:
+    """حذف پیام ناشناس بر اساس توکن (برای rollback هنگام خطای تحویل)."""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return False
+    async with _session() as s:
+        res = await s.execute(
+            delete(WhisperMessage).where(WhisperMessage.token == tok)
+        )
+        return bool(res.rowcount and int(res.rowcount) > 0)
+
+
+async def increment_whisper_read_count(token: str) -> int:
+    """افزایش اتمیک شمارنده خواندن پیام ناشناس."""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return 0
+    async with _session() as s:
+        res = await s.execute(
+            update(WhisperMessage)
+            .where(WhisperMessage.token == tok)
+            .values(read_count=WhisperMessage.read_count + 1)
+            .returning(WhisperMessage.read_count)
+        )
+        return int(res.scalar_one_or_none() or 0)

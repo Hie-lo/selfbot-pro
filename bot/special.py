@@ -86,6 +86,13 @@ _SPECIAL_CARD_SPECS: dict[str, tuple[str, str, str, str, str]] = {
         "نمونه: <code>.سکوت</code> (ریپلای یا آیدی)\n• لغو سریع: <code>.سکوت حذف</code> · لیست: <code>.سکوت لیست</code>",
         "🔇 سکوت کاربر",
     ),
+    "whisper": (
+        "💌 پیام ناشناس (.ناشناس)",
+        "user",
+        "ارسال پیام محرمانه در گروه یا پی‌وی که فقط گیرنده‌ی انتخاب‌شده می‌تواند آن را باز کند و بخواند.",
+        "نمونه (ریپلای): <code>.ناشناس سلام!</code>\n• یا صریح: <code>.ناشناس @username متن پیام</code>",
+        "💌 پیام ناشناس (.ناشناس)",
+    ),
     "reminder": (
         "⏰ یادآور هوشمند",
         "save",
@@ -127,6 +134,7 @@ _SPECIAL_CARD_ORDER: tuple[str, ...] = (
     "translate",
     "ai_prompt",
     "mute_user",
+    "whisper",
     "reminder",
     "user_info",
     "save_from_link",

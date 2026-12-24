@@ -130,6 +130,7 @@ from bot.dice_arcade_panel import (
     open_dice_menu_message,
     try_handle_dice_stake_reply,
 )
+from bot.whisper_panel import cb_whisper_read, inline_whisper
 from core.dice_arcade import clear_stake_prompts_for_user
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar, inline_reminder
@@ -2219,6 +2220,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
     app.add_handler(CallbackQueryHandler(cb_betting_games, pattern=r"^bet:"))
     app.add_handler(CallbackQueryHandler(cb_dice_arcade, pattern=r"^da:"))
+    app.add_handler(CallbackQueryHandler(cb_whisper_read, pattern=r"^wh:r:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
@@ -2245,6 +2247,9 @@ def register_handlers(app: Application):
 
     # هشدار قفل قابلیت از طریق inline (باید پیش از پاپ‌آپ پیش‌فرض باشد)
     app.add_handler(InlineQueryHandler(inline_locked_feature, pattern=INLINE_LOCK_PATTERN))
+
+    # پیام ناشناس inline (`.ناشناس`, باید پیش از پاپ‌آپ پیش‌فرض باشد)
+    app.add_handler(InlineQueryHandler(inline_whisper, pattern=r"^wh:"))
 
     # بازی‌های inline + پاپ‌آپ پیش‌فرض `@bot_username` بالای چت
     app.add_handler(InlineQueryHandler(inline_game_query, pattern=INLINE_GAME_FILTER_PATTERN))

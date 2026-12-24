@@ -52,6 +52,7 @@ FEATURE_NAMES = {
     "inline_games": "🎮 بازی‌های گروهی و شرطی",
     "reminder": "⏰ یادآور هوشمند",
     "mute_user": "🔇 سکوت کاربر",
+    "whisper": "💌 پیام ناشناس",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -59,7 +60,7 @@ FEATURE_NAMES = {
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
              "forward_channel", "typing_animation", "user_info", "translate",
-             "spam", "ai_prompt", "emoji_id", "inline_games", "reminder", "mute_user"}
+             "spam", "ai_prompt", "emoji_id", "inline_games", "reminder", "mute_user", "whisper"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -92,6 +93,8 @@ _MANUAL_NAMES = {
     "بازی": "inline_games",
     "بازی‌ها": "inline_games",
     "سکوت": "mute_user",
+    "ناشناس": "whisper",
+    "مخفی": "whisper",
 }
 
 
