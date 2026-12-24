@@ -395,13 +395,14 @@ async def test_two_category_inline_games_hub_filters_and_in_place_transform() ->
     await ig_mod.cb_inline_games(SimpleNamespace(callback_query=q_close), ctx)
     assert "بسته شد" in q_close.edits[-1][0]
 
-    # Disable ALL 6 betting games -> empty popup drops hub_betting (len == 2), "شرطی" returns 1 notice article
+    # Disable ALL betting games -> empty popup drops hub_betting (len == 2), "شرطی" returns 1 notice article
     for k in (
         "bet_game_mines_enabled",
         "bet_game_hilo_enabled",
         "bet_game_bridge_enabled",
         "bet_game_penalty_enabled",
         "bet_game_roulette_enabled",
+        "bet_game_dice_enabled",
     ):
         await eco_set.set_economy_setting(k, 0)
 

@@ -122,6 +122,15 @@ from bot.inline_games import (
     inline_game_query,
     inline_popup_launcher,
 )
+from bot.dice_arcade_panel import (
+    cb_dice_arcade,
+    cmd_dice_panel,
+    handle_dice_group_stake_reply,
+    handle_dice_roll,
+    open_dice_menu_message,
+    try_handle_dice_stake_reply,
+)
+from core.dice_arcade import clear_stake_prompts_for_user
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar, inline_reminder
 from bot.translate_panel import cb_translate_pick, inline_translate
@@ -295,6 +304,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("profile_input", None)
         context.user_data.pop("ef_input", None)
     tg_user = update.effective_user
+    clear_stake_prompts_for_user(
+        getattr(getattr(update, "effective_chat", None), "id", None),
+        tg_user.id,
+    )
     existing_user = await db.get_user(tg_user.id)
     was_registered = existing_user is not None
     if existing_user is not None:
@@ -328,6 +341,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"nickname seed skipped: {exc}")
 
     raw_start_arg = str(args[0] or "").strip() if args else ""
+    if raw_start_arg == "dice_menu":
+        if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
+            return
+        await open_dice_menu_message(update, context, show_hub_back=True)
+        return
     if raw_start_arg.startswith("ef_") and len(raw_start_arg) > 3:
         if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
             return
@@ -392,6 +410,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if getattr(update, "effective_user", None) is not None:
+        clear_stake_prompts_for_user(
+            getattr(getattr(query, "message", None), "chat_id", None),
+            update.effective_user.id,
+        )
     if getattr(context, "user_data", None):
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
@@ -1194,6 +1217,9 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     Router واحد برای همه پیام‌های متنی PV
     بر اساس state در user_data تصمیم می‌گیره
     """
+    if await try_handle_dice_stake_reply(update, context):
+        return
+
     # اولویت ۰: ادمین در حال وارد کردن محتوای صف خودکار
     if context.user_data.get("cp_input"):
         if await handle_cp_message_input(update, context):
@@ -1524,6 +1550,10 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # پاکسازی همه stateها
     context.user_data.clear()
+    clear_stake_prompts_for_user(
+        getattr(getattr(update, "effective_chat", None), "id", None),
+        update.effective_user.id,
+    )
 
     session = await db.get_session(user["id"])
     await update.message.reply_text(
@@ -2122,6 +2152,7 @@ def register_handlers(app: Application):
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("dice", cmd_dice_panel))
     app.add_handler(CommandHandler("activate", cmd_activate))
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("backup", cmd_admin_backup))
@@ -2187,6 +2218,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_name_clock, pattern=r"^nc:"))
     app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
     app.add_handler(CallbackQueryHandler(cb_betting_games, pattern=r"^bet:"))
+    app.add_handler(CallbackQueryHandler(cb_dice_arcade, pattern=r"^da:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
@@ -2278,6 +2310,13 @@ def register_handlers(app: Application):
         )
         & filters.ChatType.PRIVATE,
         handle_receipt_photo,
+    ))
+
+    # ── ۶.۵. بازی‌های انیمیشنی دایس (در پی‌وی و گروه‌ها) ──
+    app.add_handler(MessageHandler(filters.Dice.ALL, handle_dice_roll))
+    app.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND & filters.REPLY,
+        handle_dice_group_stake_reply,
     ))
 
     # ── 7. Text Router (state-based) ──

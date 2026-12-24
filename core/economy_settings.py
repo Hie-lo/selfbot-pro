@@ -213,6 +213,15 @@ def _build_specs() -> tuple[EconomySettingSpec, ...]:
             max_val=1,
             title_fa="رولت روسی شرطی",
         ),
+        EconomySettingSpec(
+            key="bet_game_dice_enabled",
+            scope="betting",
+            value_type="bool",
+            default_value=1,
+            min_val=0,
+            max_val=1,
+            title_fa="بازی‌های انیمیشنی",
+        ),
         # ── Core Loyalty & Prompt Costs (sync with DEFAULT_SYSTEM_SETTINGS) ──
         EconomySettingSpec(
             key="points_per_month",
@@ -409,6 +418,11 @@ _BET_GAME_ENABLED_KEYS: dict[str, str] = {
     "bridge": "bet_game_bridge_enabled",
     "penalty": "bet_game_penalty_enabled",
     "roulette": "bet_game_roulette_enabled",
+    "dice_slot": "bet_game_dice_enabled",
+    "dice_roll": "bet_game_dice_enabled",
+    "dice_basket": "bet_game_dice_enabled",
+    "dice_dart": "bet_game_dice_enabled",
+    "dice_bowl": "bet_game_dice_enabled",
 }
 
 

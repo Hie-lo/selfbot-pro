@@ -2168,6 +2168,10 @@ def evict_pvp_sessions(session_ids: list[int] | tuple[int, ...] | set[int]) -> i
             removed += 1
         if _roulette_games.pop(sid, None) is not None:
             removed += 1
+    if session_ids:
+        from core.dice_arcade import evict_dice_pvp_escrow_ids
+
+        removed += evict_dice_pvp_escrow_ids(session_ids)
     return removed
 
 

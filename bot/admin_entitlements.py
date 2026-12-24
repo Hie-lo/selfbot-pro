@@ -667,11 +667,12 @@ async def build_econ_scope_view(scope: str) -> tuple[str, InlineKeyboardMarkup] 
             ("bet_game_bridge_enabled", "پل شیشه‌ای"),
             ("bet_game_penalty_enabled", "پنالتی"),
             ("bet_game_roulette_enabled", "رولت روسی"),
+            ("bet_game_dice_enabled", "بازی‌های انیمیشنی"),
         )
         on_cnt = sum(1 for gk, _ in game_toggles if snap[gk])
         lines.append(f"🔥 کارمزد میزهای PvP: <b>{rake}٪</b> (سهم برنده: <b>{100 - rake}٪</b>)")
         lines.append(f"🪑 سقف میز PvP هم‌زمان: <b>{max_pvp:,}</b> میز")
-        lines.append(f"🎮 وضعیت بازی‌ها: <b>{on_cnt} از ۶ بازی فعال</b>")
+        lines.append(f"🎮 وضعیت بازی‌ها: <b>{on_cnt} از {len(game_toggles)} مورد فعال</b>")
         lines.append("\n<b>— محدودیت شرط‌بندی سطوح —</b>")
         for n in range(1, 7):
             fn = _FA_ORDINAL_DIGITS[n]

@@ -390,11 +390,12 @@ def test_per_game_kill_switches_and_graceful_drain():
         await ig_mod.cb_inline_games(u_mw, ctx)
         assert mg.settled is True
 
-        # ── D) Disabling ALL 6 betting games preserves classic games + help cleanly ──
+        # ── D) Disabling ALL betting games preserves classic games + help cleanly ──
         for k in (
             "bet_game_hilo_enabled",
             "bet_game_bridge_enabled",
             "bet_game_roulette_enabled",
+            "bet_game_dice_enabled",
         ):
             assert (await eco_set.set_economy_setting(k, 0))["ok"] is True
 
@@ -437,7 +438,7 @@ def test_admin_betting_ui_coverage_edit_resets_and_cp_menu():
         await ae.cb_admin_entitlements(u_bad_bt, ctx)
         assert q_bad_bt.answers[0][1] is True
 
-        # Check all 81 keys reachable across 6 ae:es + 6 ae:bt views + hygiene check
+        # Check all 82 keys reachable across 6 ae:es + 6 ae:bt views + hygiene check
         seen: set[str] = set()
         for sc in ae._ECON_SCOPE_META:
             t_sc, k_sc = await ae.build_econ_scope_view(sc)
@@ -457,7 +458,7 @@ def test_admin_betting_ui_coverage_edit_resets_and_cp_menu():
                         seen.add(btn.callback_data.removeprefix("ae:ec:"))
 
         assert seen == set(eco_set.ECONOMY_SPECS_BY_KEY.keys())
-        assert len(seen) == 81
+        assert len(seen) == 82
 
         # Edit tier_l2_bet_max -> verify return_cb == "ae:bt:2" and reply renders ae:bt:2
         ue, qe = _cb_upd("ae:ec:tier_l2_bet_max", tg_id=42)

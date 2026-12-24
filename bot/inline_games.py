@@ -1775,6 +1775,7 @@ def render_betting_games_hub_card(
         for code, gt, label, _short in _BETTING_HUB_ITEMS
         if econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, gt)
     ]
+    dice_on = econ_snap is None or is_bet_game_enabled_in_snapshot(econ_snap, "dice_slot")
     text = (
         "🎰 <b>منوی بازی‌های شرطی (🪙 سکه)</b>\n"
         "┄┄┄┄┄┄┄┄┄┄\n"
@@ -1785,6 +1786,10 @@ def render_betting_games_hub_card(
         rows.append([
             styled_button(lbl, callback_data=f"gm:hp:{code}:{host_tg_id}", style="primary")
             for code, lbl in enabled_items[i:i + 2]
+        ])
+    if dice_on:
+        rows.append([
+            styled_button("🎲 بازی‌های انیمیشنی", callback_data=f"gm:hp:dc:{host_tg_id}", style="primary")
         ])
     rows.append([
         styled_button("🎮 بازی‌های عادی", callback_data=f"gm:hp:cls:{host_tg_id}", style="primary"),
@@ -1887,6 +1892,8 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
         for _code, gt, _btn, short_lbl in _BETTING_HUB_ITEMS
         if is_bet_game_enabled_in_snapshot(econ_snap, gt)
     ]
+    if is_bet_game_enabled_in_snapshot(econ_snap, "dice_slot"):
+        enabled_bet_shorts.append("تاس و اسلات")
     has_bet = bool(enabled_bet_shorts)
 
     results = []
@@ -1961,6 +1968,7 @@ def build_games_hub_view(
         ("bridge", "▫️ 🌉 <b>پل شیشه‌ای شرطی</b> (تک‌نفره) — عبور از ۸ پله با برداشت در هر مرحله"),
         ("penalty", f"▫️ ⚽ <b>پنالتی شرطی</b> (۲ نفره) — شوت و مهار هم‌زمان ({win_share}٪ میز برای برنده)"),
         ("roulette", f"▫️ 🔫 <b>رولت روسی شرطی</b> (۲ تا ۶ نفر) — آخرین بازمانده ({win_share}٪ میز برای برنده)"),
+        ("dice_slot", "▫️ 🎰 <b>بازی‌های انیمیشنی دایس</b> (۱ تا ۴ نفر) — 🎰 🎲 🏀 🎯 🎳 با دستور <code>/dice</code>"),
     )
     for gt, line_txt in bet_desc_specs:
         if _bet_on(gt):
@@ -2003,6 +2011,8 @@ def build_games_hub_view(
         pvp_btns.append(styled_button("🔫 رولت روسی (۲ تا ۶ نفر)", switch_inline_query="رولت", style="primary"))
     if pvp_btns:
         kb_rows.append(pvp_btns)
+    if _bet_on("dice_slot"):
+        kb_rows.append([styled_button("🎲 بازی‌های انیمیشنی (🎰🎲🏀🎯🎳)", callback_data="da:menu", style="success")])
 
     kb_rows.append([styled_button("🔙 بازگشت", callback_data="features")])
     return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
@@ -3452,7 +3462,10 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         econ_snap = await get_economy_snapshot()
-        has_bet = any(is_bet_game_enabled_in_snapshot(econ_snap, gt) for _c, gt, _l, _s in _BETTING_HUB_ITEMS)
+        has_bet = (
+            any(is_bet_game_enabled_in_snapshot(econ_snap, gt) for _c, gt, _l, _s in _BETTING_HUB_ITEMS)
+            or is_bet_game_enabled_in_snapshot(econ_snap, "dice_slot")
+        )
 
         if act_hp == "cls":
             await query.answer()
@@ -3467,6 +3480,20 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer()
             t_bet, kb_bet = render_betting_games_hub_card(host_tg_id, econ_snap=econ_snap)
             await _safe_edit(query, t_bet, kb_bet)
+            return
+
+        if act_hp == "dc":
+            if not is_bet_game_enabled_in_snapshot(econ_snap, "dice_slot"):
+                await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
+                return
+            from bot.dice_arcade_panel import render_dice_group_notice
+
+            await query.answer()
+            t_dc, kb_dc = render_dice_group_notice(
+                host_tg_id,
+                bot_username=_resolve_bot_username(context),
+            )
+            await _safe_edit(query, t_dc, kb_dc)
             return
 
         if act_hp not in _HUB_CLASSIC_CODES and act_hp not in _HUB_BET_CODE_TO_GT:
