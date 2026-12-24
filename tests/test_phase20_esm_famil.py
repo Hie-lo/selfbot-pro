@@ -266,7 +266,9 @@ async def test_lobby_config_host_transfer_and_pv_step_by_step_guest_flow() -> No
     )
     await h_mod.cmd_start(upd_start, ctx_guest)
     assert ctx_guest.user_data.get("ef_input") == {"gid": g.game_id, "round": 1}
-    assert "دسته" in pv_msg.replies[-1][0]
+    pv_prompt_txt = pv_msg.replies[-1][0]
+    assert "ستون 1 از 6" in pv_prompt_txt and "⬜⬜⬜⬜⬜⬜" in pv_prompt_txt and "<blockquote>" in pv_prompt_txt
+    _assert_ef_hygiene(pv_prompt_txt, pv_msg.replies[-1][1])
 
     # Multiline rejection stays on category 0
     m_multi = _FakeMsg(chat_id=5505, message_id=2, text="خطاول\nخطدوم")
@@ -400,6 +402,7 @@ async def test_review_dispute_idempotent_multiround_and_settlement() -> None:
     ge.register_game(g)
     g.start_new_round()
     g.current_letter = "ا"
+    g.used_letters = ["ا"]
     # Same normalized word for u1 & u2 in cat 0 (5 pts each), unique in cat 1 for u3 (10 pts)
     g.submissions[3001] = ["آب سیب", "", "", "", "", ""]
     g.submissions[3002] = ["آب\u200cسیب", "", "", "", "", ""]
@@ -520,3 +523,146 @@ def test_worst_case_6x6_html_bidi_and_length() -> None:
 
     fin_t, fin_kb = ig_mod.render_ef_finished_card(g, reward_notes=["🏅 جایزه آزمایشی"])
     _assert_ef_hygiene(fin_t, fin_kb)
+
+
+@pytest.mark.asyncio
+async def test_phase21b_expandable_cards_column_toggle_and_fancy_latin_rtl() -> None:
+    await _reset_db()
+    fancy_players = [
+        {"id": 7101, "name": "Darci"},
+        {"id": 7102, "name": "Arshia Rad"},
+        {"id": 7103, "name": "ᵗ𝑴𝒆𝒘ᵗ"},
+        {"id": 7104, "name": "n.m🐣🌻"},
+        {"id": 7105, "name": "بی‌نام بدون پاسخ"},
+    ]
+    g = EsmFamilGame(
+        game_id="ef21b",
+        msg_key="mk-21b",
+        game_type="esm_famil",
+        host_db_id=1,
+        host_tg_id=7101,
+        host_name="Darci",
+        created_at=time.monotonic(),
+        last_activity_at=time.monotonic(),
+        host_id=7101,
+        players=fancy_players,
+        total_rounds=2,
+    )
+    ge.register_game(g)
+    g.start_new_round()
+    g.current_letter = "س"
+
+    # PV prompt RTL check + completion summary blockquote
+    p_txt, p_kb = ig_mod._build_ef_pv_prompt(g, 3)  # غذا (3 greens, 3 whites)
+    _assert_ef_hygiene(p_txt, p_kb)
+    assert "ستون 4 از 6" in p_txt and "🟩🟩🟩⬜⬜⬜" in p_txt and "🍲" in p_txt
+
+    # Word submissions:
+    # 7101 (Darci): unique in cat 0 (سارا -> 10)
+    # 7102 (Arshia Rad): submitted word in cat 0 (سمیه), rejected by majority in review -> ALL words rejected!
+    # 7103 (ᵗ𝑴𝒆𝒘ᵗ) & 7104 (n.m🐣🌻): duplicate in cat 3 food (سالاد -> 5)
+    # 7105: submitted NOTHING!
+    g.submissions[7101] = ["سارا", None, None, None, None, None]
+    g.submissions[7102] = ["سمیه", None, None, None, None, None]
+    g.submissions[7103] = [None, None, None, "سالاد", None, None]
+    g.submissions[7104] = [None, None, None, "سالاد", None, None]
+    g.submissions[7105] = ["", "", "", "", "", ""]
+
+    # Reject 7102's sole submitted word in cat 0 (5 players -> threshold = 3)
+    for voter in (7101, 7103, 7104):
+        g.dispute_votes.setdefault((0, 1), set()).add(voter)
+    g.end_round_to_results()
+
+    # Check PV summary box includes category icons
+    bot = _FakeBot()
+    await ig_mod._after_ef_step(bot, g, 7101, None, pv_chat_id=7101)
+    assert any("<blockquote>" in txt and "👤 اسم:" in txt for _c, txt, _kb in bot.sent)
+
+    # 1) Default "player" view checks
+    res_p, kb_p = ig_mod.render_ef_round_results_card(g)
+    _assert_ef_hygiene(res_p, kb_p)
+    assert "<blockquote expandable>" in res_p
+    assert "🟢 10" in res_p and "🟡 5" in res_p and "🔴 0 (رد شد)" in res_p
+    # Player 7102 with 0 round score STILL gets expandable blockquote (not "کلمه‌ای ثبت نکرد")!
+    assert "\u200f▫️ <b>\u2068Arshia Rad\u2069</b> — امتیاز دور: 0\n<blockquote expandable>" in res_p
+    # Player 7105 with 0 submitted words gets collapsed single line without blockquote
+    assert "\u200f▫️ <b>\u2068بی‌نام بدون پاسخ\u2069</b> — کلمه‌ای ثبت نکرد" in res_p
+    # ZERO middot-joined player lines & every fancy name line has \u200f + \u2068...\u2069
+    assert " · " not in res_p
+    for nm in ("Darci", "Arshia Rad", "ᵗ𝑴𝒆𝒘ᵗ", "n.m🐣🌻"):
+        assert f"\u2068{nm}\u2069" in res_p
+        for ln in res_p.splitlines():
+            if nm in ln:
+                assert ln.startswith("\u200f")
+
+    # 2) Non-player cannot toggle view mode
+    ctx = _Ctx()
+    q_bad_vm = _FakeQuery(f"gm:ef:vm:{g.game_id}", 99999)
+    await ig_mod.cb_inline_games(SimpleNamespace(callback_query=q_bad_vm), ctx)
+    assert q_bad_vm.answers[-1][1] is True and not q_bad_vm.edits
+
+    # 3) Player toggles gm:ef:vm -> "column" view
+    q_vm1 = _FakeQuery(f"gm:ef:vm:{g.game_id}", 7103)
+    await ig_mod.cb_inline_games(SimpleNamespace(callback_query=q_vm1), ctx)
+    assert g.results_view_mode == "column"
+    res_c, kb_c = q_vm1.edits[-1]
+    _assert_ef_hygiene(res_c, kb_c)
+    assert "مقایسه ستونی" in res_c
+    # Empty category 1 (فامیل) has NO empty blockquote!
+    assert "\u200f🏡 <b>فامیل</b> — بدون پاسخ" in res_c
+    assert "<blockquote></blockquote>" not in res_c
+    assert "<blockquote expandable></blockquote>" not in res_c
+    # Button label flipped to نمای نفری
+    vm_btn = [b.text for row in kb_c.inline_keyboard for b in row if b.callback_data == f"gm:ef:vm:{g.game_id}"]
+    assert vm_btn == ["🔀 نمای نفری"]
+
+    # Review -> Back (rdn) preserves results_view_mode == "column"
+    await ig_mod.cb_inline_games(SimpleNamespace(callback_query=_FakeQuery(f"gm:ef:rev:{g.game_id}", 7103)), ctx)
+    assert g.status == "review"
+    # Clicking vm while in review phase rejects cleanly!
+    q_vm_rev = _FakeQuery(f"gm:ef:vm:{g.game_id}", 7103)
+    await ig_mod.cb_inline_games(SimpleNamespace(callback_query=q_vm_rev), ctx)
+    assert not q_vm_rev.edits
+    await ig_mod.cb_inline_games(SimpleNamespace(callback_query=_FakeQuery(f"gm:ef:rdn:{g.game_id}", 7103)), ctx)
+    assert g.results_view_mode == "column"
+
+    # Advancing to round 2 resets results_view_mode to "player"
+    await ig_mod.cb_inline_games(SimpleNamespace(callback_query=_FakeQuery(f"gm:ef:nx:{g.game_id}", 7101)), ctx)
+    assert g.results_view_mode == "player"
+    g.cancel_timer()
+
+    # Finished card preserves collapsed <blockquote expandable> cards below podium
+    g.submissions[7101] = [f"{g.current_letter}پیده", None, None, None, None, None]
+    g.end_round_to_results()
+    fin_t, fin_kb = ig_mod.render_ef_finished_card(g, reward_notes=["🎉 <b>پاداش</b>"])
+    _assert_ef_hygiene(fin_t, fin_kb)
+    assert "<blockquote expandable>" in fin_t and "پایان بازی اسم فامیل" in fin_t
+
+    # Worst-case 6x6 max-length words stress test across player, column, review, finished
+    p6 = [{"id": 800 + i, "name": f"Darci_{i} ᵗ𝑴𝒆𝒘ᵗ & <Tag>" * 2} for i in range(6)]
+    g6 = EsmFamilGame(
+        game_id="ef6w",
+        msg_key="mk-6w",
+        game_type="esm_famil",
+        host_db_id=1,
+        host_tg_id=800,
+        host_name=p6[0]["name"],
+        created_at=time.monotonic(),
+        last_activity_at=time.monotonic(),
+        players=p6,
+        total_rounds=1,
+    )
+    g6.start_new_round()
+    g6.current_letter = "ط"
+    for i, p in enumerate(p6):
+        g6.submissions[p["id"]] = [f"طاها کلمه طولانی آزمایشی شماره {i}_{c}"[:30] for c in range(6)]
+    g6.end_round_to_results()
+
+    for mode in ("player", "column"):
+        g6.results_view_mode = mode
+        rt, rk = ig_mod.render_ef_round_results_card(g6)
+        assert len(rt) < 4000
+        _assert_ef_hygiene(rt, rk)
+    ft, fk = ig_mod.render_ef_finished_card(g6)
+    assert len(ft) < 4000
+    _assert_ef_hygiene(ft, fk)

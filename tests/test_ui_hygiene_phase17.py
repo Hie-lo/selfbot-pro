@@ -55,6 +55,10 @@ class _StrictTelegramHTMLValidator(HTMLParser):
         tl = tag.lower()
         if tl not in TELEGRAM_SUPPORTED_TAGS:
             self.errors.append(f"Unsupported start tag <{tag}>")
+        if tl == "blockquote":
+            for attr_k, attr_v in attrs:
+                if attr_k.lower() != "expandable" or attr_v not in (None, ""):
+                    self.errors.append(f"Unsupported attribute {attr_k}={attr_v!r} on <blockquote>")
         if any(parent in ("code", "pre") for parent in self.stack):
             # Inside <pre>, only <code> is allowed in Telegram HTML
             if not (self.stack[-1] == "pre" and tl == "code"):

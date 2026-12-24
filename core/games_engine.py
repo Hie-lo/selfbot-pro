@@ -2199,6 +2199,14 @@ ESM_FAMIL_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("animal", "حیوان"),
     ("object", "اشیا"),
 )
+ESM_FAMIL_CATEGORY_ICONS: dict[str, str] = {
+    "name": "👤",
+    "family": "🏡",
+    "city": "🏙",
+    "food": "🍲",
+    "animal": "🐾",
+    "object": "📦",
+}
 ESM_FAMIL_LETTERS: tuple[str, ...] = (
     "ا", "ب", "پ", "ت", "ج", "چ", "ح", "خ", "د", "ر", "ز", "س", "ش",
     "ص", "ط", "ع", "ف", "ق", "ک", "گ", "ل", "م", "ن", "و", "ه", "ی",
@@ -2318,6 +2326,11 @@ class EsmFamilGame(BaseGameSession):
     settled: bool = False
     max_players: int = ESM_FAMIL_MAX_PLAYERS
     host_id: int = 0
+    results_view_mode: str = "player"  # player | column
+
+    @property
+    def phase(self) -> str:
+        return self.status
 
     def __post_init__(self) -> None:
         if not self.host_id and self.host_tg_id:
@@ -2341,7 +2354,11 @@ class EsmFamilGame(BaseGameSession):
             except RuntimeError:
                 current = None
             if task is not current:
-                task.cancel()
+                try:
+                    if not task.get_loop().is_closed():
+                        task.cancel()
+                except RuntimeError:
+                    pass
 
     def player_ids(self) -> list[int]:
         return [int(p["id"]) for p in self.players]
@@ -2443,6 +2460,7 @@ class EsmFamilGame(BaseGameSession):
         self.pv_chat_ids = {}
         self.review_active_cat = 0
         self.review_opened_by = None
+        self.results_view_mode = "player"
         self.dispute_votes = {}
         self.round_word_points = {}
         self.submissions = {
@@ -2525,7 +2543,22 @@ class EsmFamilGame(BaseGameSession):
     def rejection_threshold(self) -> int:
         return max(1, ((len(self.players) - 1) // 2) + 1)
 
-    def is_word_rejected(self, cat_idx: int, slot_idx: int) -> bool:
+    def _is_slot_rejected(self, cat_idx: int, slot_idx: int) -> bool:
+        voters = self.dispute_votes.get((cat_idx, slot_idx))
+        return bool(voters and len(voters) >= self.rejection_threshold())
+
+    def is_word_rejected(self, first_idx: int, second_idx: int) -> bool:
+        """بررسی رد شدن کلمه با هر دو قرارداد `(cat_idx, slot_idx)` و `(player_id, cat_idx)`."""
+        if 0 <= second_idx < len(ESM_FAMIL_CATEGORIES) and self.has_player(first_idx):
+            return self.is_player_word_rejected(first_idx, second_idx)
+        return self._is_slot_rejected(first_idx, second_idx)
+
+    def is_player_word_rejected(self, player_id: int, cat_idx: int) -> bool:
+        """بررسی رد شدن کلمه یک بازیکن مشخص در یک ستون بر اساس شناسه بازیکن."""
+        target = int(player_id)
+        slot_idx = next((i for i, p in enumerate(self.players) if int(p["id"]) == target), -1)
+        if slot_idx < 0 or not (0 <= cat_idx < len(ESM_FAMIL_CATEGORIES)):
+            return False
         voters = self.dispute_votes.get((cat_idx, slot_idx))
         return bool(voters and len(voters) >= self.rejection_threshold())
 
@@ -2565,7 +2598,7 @@ class EsmFamilGame(BaseGameSession):
             for slot_idx, p in enumerate(self.players):
                 uid = int(p["id"])
                 raw_word = (self.submissions.get(uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
-                if not raw_word or self.is_word_rejected(cat_idx, slot_idx):
+                if not raw_word or self._is_slot_rejected(cat_idx, slot_idx):
                     self.round_word_points[(cat_idx, uid)] = 0
                     continue
                 ckey = esm_compare_key(raw_word)

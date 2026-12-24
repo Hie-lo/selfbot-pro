@@ -49,6 +49,7 @@ from core.economy_settings import get_economy_snapshot, get_setting_int, is_bet_
 _BET_GAME_DISABLED_TOAST = "این بازی شرطی موقتاً توسط مدیریت غیرفعال شده است"
 from core.games_engine import (
     ESM_FAMIL_CATEGORIES,
+    ESM_FAMIL_CATEGORY_ICONS,
     ESM_FAMIL_MIN_PLAYERS,
     GLASS_BRIDGE_MAX_STEPS,
     EsmFamilGame,
@@ -2271,6 +2272,130 @@ async def _handle_multiplayer_rematch(query, sub: str, gid: str, msg_key: str, a
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+_EF_BIDI_STRIP_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
+
+
+def _ef_rtl_name(raw_name: str | None, limit: int = 18) -> str:
+    """ایزوله‌سازی نام بازیکن برای رندر راست‌به‌چپ امن حتی با حروف لاتین و نمادها."""
+    clean = " ".join(_EF_BIDI_STRIP_RE.sub("", str(raw_name or "")).split()).strip()
+    if not clean:
+        clean = "بازیکن"
+    if len(clean) > limit:
+        clean = clean[: max(1, limit - 1)].rstrip() + "…"
+    return f"\u2068{html.escape(clean)}\u2069"
+
+
+def _ef_sub_word(g: EsmFamilGame, uid: int, cat_idx: int) -> str:
+    subs = g.submissions.get(int(uid))
+    if isinstance(subs, dict):
+        val = subs.get(cat_idx)
+    elif subs is not None and 0 <= cat_idx < len(subs):
+        val = subs[cat_idx]
+    else:
+        val = None
+    return str(val or "").strip()
+
+
+def _ef_has_any_word(g: EsmFamilGame, uid: int) -> bool:
+    subs = g.submissions.get(int(uid))
+    if not subs:
+        return False
+    vals = subs.values() if isinstance(subs, dict) else subs
+    return any(bool(str(v).strip()) for v in vals if v is not None)
+
+
+def _ef_score_badge(g: EsmFamilGame, uid: int, cat_idx: int, raw_word: str) -> str:
+    if not str(raw_word or "").strip():
+        return "—"
+    pts = g.round_word_points.get((cat_idx, int(uid)), 0)
+    if pts == 10:
+        return "🟢 10"
+    if pts == 5:
+        return "🟡 5"
+    if g.is_player_word_rejected(int(uid), cat_idx):
+        return "🔴 0 (رد شد)"
+    return "🔴 0"
+
+
+def _ef_sorted_players(g: EsmFamilGame) -> list[dict]:
+    indexed = list(enumerate(g.players))
+    indexed.sort(
+        key=lambda item: (
+            -g.total_scores.get(int(item[1]["id"]), 0),
+            -g.round_scores.get(int(item[1]["id"]), 0),
+            item[0],
+        )
+    )
+    return [p for _, p in indexed]
+
+
+def _ef_player_cards_blocks(
+    g: EsmFamilGame,
+    ranked_players: list[dict],
+    *,
+    word_limit: int = 22,
+    show_round_pts: bool = True,
+) -> list[str]:
+    medals = ("🥇", "🥈", "🥉")
+    blocks: list[str] = []
+    for idx, p in enumerate(ranked_players):
+        uid = int(p["id"])
+        nm_iso = _ef_rtl_name(p.get("name"), limit=18)
+        medal = medals[idx] if idx < 3 else "▫️"
+        r_pts = g.round_scores.get(uid, 0)
+        if not _ef_has_any_word(g, uid):
+            blocks.append(f"\u200f▫️ <b>{nm_iso}</b> — کلمه‌ای ثبت نکرد")
+            continue
+        body_lines: list[str] = []
+        for cat_idx, (ckey, clabel) in enumerate(ESM_FAMIL_CATEGORIES):
+            icon = ESM_FAMIL_CATEGORY_ICONS.get(ckey, "📋")
+            raw_clean = _ef_sub_word(g, uid, cat_idx)
+            if not raw_clean:
+                cell = "—"
+            else:
+                badge = _ef_score_badge(g, uid, cat_idx, raw_clean)
+                clipped = raw_clean[:word_limit] + ("…" if len(raw_clean) > word_limit else "")
+                cell = f"{html.escape(clipped)}  •  {badge}"
+            body_lines.append(f"\u200f{icon} {html.escape(clabel)}: {cell}")
+        if show_round_pts:
+            hdr = f"\u200f{medal} <b>{nm_iso}</b> — امتیاز دور: {r_pts}"
+        else:
+            hdr = f"\u200f{medal} <b>{nm_iso}</b>"
+        blocks.append(hdr + "\n<blockquote expandable>" + "\n".join(body_lines) + "</blockquote>")
+    return blocks
+
+
+def _ef_column_cards_blocks(
+    g: EsmFamilGame,
+    ranked_players: list[dict],
+    *,
+    word_limit: int = 22,
+) -> list[str]:
+    blocks: list[str] = []
+    for cat_idx, (ckey, clabel) in enumerate(ESM_FAMIL_CATEGORIES):
+        icon = ESM_FAMIL_CATEGORY_ICONS.get(ckey, "📋")
+        col_lines: list[str] = []
+        for p in ranked_players:
+            uid = int(p["id"])
+            raw_clean = _ef_sub_word(g, uid, cat_idx)
+            if not raw_clean:
+                continue
+            badge = _ef_score_badge(g, uid, cat_idx, raw_clean)
+            clipped = raw_clean[:word_limit] + ("…" if len(raw_clean) > word_limit else "")
+            col_lines.append(
+                f"\u200f{_ef_rtl_name(p.get('name'), limit=16)}: {html.escape(clipped)}  •  {badge}"
+            )
+        if not col_lines:
+            blocks.append(f"\u200f{icon} <b>{html.escape(clabel)}</b> — بدون پاسخ")
+        else:
+            blocks.append(
+                f"\u200f{icon} <b>{html.escape(clabel)}</b>\n<blockquote expandable>"
+                + "\n".join(col_lines)
+                + "</blockquote>"
+            )
+    return blocks
+
+
 def render_ef_lobby_card(
     gid: str,
     *,
@@ -2281,20 +2406,22 @@ def render_ef_lobby_card(
     timer_seconds: int = 90,
     total_rounds: int = 1,
 ) -> tuple[str, InlineKeyboardMarkup]:
+    del host_gender  # تمرکز روی رندر یکدست و RTL نام بازیکنان در اسم‌فامیل
     plist = list(players) if players else [{"id": 0, "name": host_name}]
+    cat_summary = " · ".join(lbl for _k, lbl in ESM_FAMIL_CATEGORIES)
     lines = [
-        "📝 <b>اسم فامیل گروهی (۲ تا ۶ نفر)</b>",
-        "┄┄┄┄┄┄┄┄┄┄",
-        f"👑 میزبان: {sanitize_display_name(plist[0].get('name') or host_name, gender=host_gender if not players else None)}",
-        f"⏱ زمان هر دور: <b>{int(timer_seconds)} ثانیه</b>   •   🔁 تعداد دور: <b>{int(total_rounds)}</b>",
+        "📝 <b>اسم فامیل</b>  •  لابی بازی",
         "",
-        f"👥 <b>بازیکنان ({len(plist)}/6):</b>",
+        f"<blockquote>⏱ زمان هر راند: <b>{int(timer_seconds)} ثانیه</b>",
+        f"🔁 تعداد راند: <b>{int(total_rounds)} راند</b>",
+        f"📋 ستون‌ها: {html.escape(cat_summary)}</blockquote>",
+        "",
+        f"👥 <b>بازیکنان ({len(plist)} از 6):</b>",
     ]
     for idx, p in enumerate(plist, start=1):
-        nm = sanitize_display_name(p.get("name") or "بازیکن")
-        crown = " 👑" if idx == 1 else ""
-        lines.append(f"  \u200f{idx}. {nm}{crown}")
-    lines.append("\n💡 کلمات در پی‌وی ربات ثبت می‌شوند تا چت شلوغ نشود.")
+        nm_iso = _ef_rtl_name(p.get("name") or host_name, limit=18)
+        crown = "  👑" if idx == 1 else ""
+        lines.append(f"\u200f{idx}. {nm_iso}{crown}")
 
     suf = f"0:{int(host_db_id or 0)}" if gid == "0" else str(gid)
     kb = InlineKeyboardMarkup([
@@ -2320,23 +2447,28 @@ def render_ef_playing_card(
 ) -> tuple[str, InlineKeyboardMarkup]:
     rem = max(0, int(round(g.round_deadline - time.monotonic())))
     uname = (bot_username or "selfer_pro_bot").strip().lstrip("@") or "selfer_pro_bot"
-    lines = [
-        f"📝 <b>اسم فامیل — دور {g.current_round} از {g.total_rounds}</b>",
-        "┄┄┄┄┄┄┄┄┄┄",
-        f"🔤 <b>حرف این دور:</b> « <b>{html.escape(g.current_letter)}</b> »",
-        f"⏳ زمان باقی‌مانده: <b>{rem} ثانیه</b>",
-    ]
     if g.stop_triggered_by is not None:
-        fin_nm = sanitize_display_name(g.get_player_name(g.stop_triggered_by))
-        lines.append(f"⚡ {fin_nm} تمام شد — تایمر ۱۵ ثانیه‌ای فعال است!")
-    lines.append("\n👥 <b>وضعیت بازیکنان:</b>")
+        fin_nm = _ef_rtl_name(g.get_player_name(g.stop_triggered_by), limit=18)
+        status_line = f"\u200f🚨 {fin_nm} تمام کرد! <b>15 ثانیه فرصت آخر...</b>"
+    else:
+        status_line = f"⏱ مهلت پاسخ: <b>{rem} ثانیه</b>"
+
+    lines = [
+        f"📝 <b>اسم فامیل</b>  •  دور {g.current_round} از {g.total_rounds}",
+        "",
+        f"<blockquote>🔤 حرف این دور: <b>«{html.escape(g.current_letter)}»</b>",
+        f"{status_line}</blockquote>",
+        "",
+        "👥 <b>وضعیت بازیکنان:</b>",
+    ]
+    total_cats = len(ESM_FAMIL_CATEGORIES)
     for p in g.players:
         uid = int(p["id"])
-        nm = sanitize_display_name(p.get("name") or "بازیکن")
-        done_cnt = g.answered_count(uid)
-        mark = "🎯 تکمیل" if done_cnt >= len(ESM_FAMIL_CATEGORIES) else f"⏳ {done_cnt}/6"
-        lines.append(f"  • \u200f{nm} — {mark}")
-    lines.append("\n👇 دکمه زیر را بزن و کلمات را در پی‌وی ربات بفرست:")
+        nm_iso = _ef_rtl_name(p.get("name"), limit=18)
+        if g.answered_count(uid) >= total_cats:
+            lines.append(f"\u200f✅ <b>{nm_iso}</b> — آماده")
+        else:
+            lines.append(f"\u200f✍️ <b>{nm_iso}</b> — در حال نوشتن...")
 
     kb = InlineKeyboardMarkup([
         [
@@ -2354,44 +2486,49 @@ def render_ef_playing_card(
     return "\n".join(lines), kb
 
 
-def render_ef_round_results_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
-    g.recalculate_round_scores()
+def _build_ef_round_results_text(g: EsmFamilGame, *, word_limit: int = 22) -> str:
+    ranked = _ef_sorted_players(g)
+    medals = ("🥇", "🥈", "🥉")
     lines = [
-        f"📊 <b>نتایج دور {g.current_round} از {g.total_rounds} — حرف «{html.escape(g.current_letter)}»</b>",
-        "┄┄┄┄┄┄┄┄┄┄",
+        f"📝 <b>نتایج دور {g.current_round} از {g.total_rounds}</b>  •  حرف «<b>{html.escape(g.current_letter)}</b>»",
+        "",
+        "🏆 <b>جدول امتیازات</b>",
     ]
-    ranked = sorted(
-        g.players,
-        key=lambda p: (-g.round_scores.get(int(p["id"]), 0), -g.total_scores.get(int(p["id"]), 0), int(p["id"])),
-    )
-    lines.append("🏅 <b>امتیاز بازیکنان:</b>")
-    for idx, p in enumerate(ranked, start=1):
+    for idx, p in enumerate(ranked):
         uid = int(p["id"])
-        nm = sanitize_display_name(p.get("name") or "بازیکن")
+        nm_iso = _ef_rtl_name(p.get("name"), limit=18)
+        medal = medals[idx] if idx < 3 else "▫️"
         r_pts = g.round_scores.get(uid, 0)
         t_pts = g.total_scores.get(uid, 0)
-        lines.append(f"  \u200f{idx}. {nm}: <b>+{r_pts}</b> (کل: {t_pts})")
+        if _ef_has_any_word(g, uid):
+            lines.append(f"\u200f{medal} <b>{nm_iso}</b> — {t_pts} امتیاز (این دور: {r_pts})")
+        else:
+            lines.append(f"\u200f{medal} <b>{nm_iso}</b> — {t_pts} امتیاز (بدون پاسخ)")
 
-    lines.append("\n📋 <b>خلاصه کلمات:</b>")
-    for cat_idx, (_cat_key, cat_name) in enumerate(ESM_FAMIL_CATEGORIES):
-        parts_row: list[str] = []
-        for slot_idx, p in enumerate(g.players):
-            uid = int(p["id"])
-            nm = sanitize_display_name(p.get("name") or "بازیکن", max_len=14)
-            raw_word = (g.submissions.get(uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
-            pts = g.round_word_points.get((cat_idx, uid), 0)
-            if not raw_word:
-                parts_row.append(f"{nm}: —")
-            elif g.is_word_rejected(cat_idx, slot_idx):
-                parts_row.append(f"{nm}: <s>{html.escape(raw_word)}</s> (۰)")
-            else:
-                parts_row.append(f"{nm}: {html.escape(raw_word)} ({pts})")
-        candidate = f"• <b>{html.escape(cat_name)}:</b> " + " · ".join(parts_row)
-        if sum(len(x) + 1 for x in lines) + len(candidate) < 3750:
-            lines.append(candidate)
+    lines.append("")
+    if g.results_view_mode == "column":
+        lines.append("📋 <b>مقایسه ستونی</b> (برای باز کردن هر ستون لمس کن):")
+        lines.extend(_ef_column_cards_blocks(g, ranked, word_limit=word_limit))
+    else:
+        lines.append("📋 <b>برگه‌های این دور</b> (برای باز کردن هر برگه لمس کن):")
+        lines.extend(_ef_player_cards_blocks(g, ranked, word_limit=word_limit, show_round_pts=True))
+    return "\n".join(lines)
 
+
+def render_ef_round_results_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
+    g.recalculate_round_scores()
+    text = _build_ef_round_results_text(g, word_limit=22)
+    if len(text) > 3900:
+        text = _build_ef_round_results_text(g, word_limit=14)
+    if len(text) > 3900:
+        text = _build_ef_round_results_text(g, word_limit=8)
+
+    toggle_lbl = "🔀 نمای ستونی" if g.results_view_mode == "player" else "🔀 نمای نفری"
     rows: list[list] = [
-        [styled_button("🔍 بازبینی و اعتراض", callback_data=f"gm:ef:rev:{g.game_id}", style="primary")]
+        [
+            styled_button("🔍 بازبینی و اعتراض", callback_data=f"gm:ef:rev:{g.game_id}", style="primary"),
+            styled_button(toggle_lbl, callback_data=f"gm:ef:vm:{g.game_id}"),
+        ]
     ]
     if g.current_round < g.total_rounds:
         rows.append([
@@ -2403,42 +2540,47 @@ def render_ef_round_results_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMa
         ])
     else:
         rows.append([
-            styled_button("🏁 ثبت نتیجه نهایی", callback_data=f"gm:ef:fin:{g.game_id}", style="success")
+            styled_button("🏁 پایان و ثبت امتیاز", callback_data=f"gm:ef:fin:{g.game_id}", style="success")
         ])
-    return "\n".join(lines)[:3950], InlineKeyboardMarkup(rows)
+    return text, InlineKeyboardMarkup(rows)
 
 
 def render_ef_review_card(g: EsmFamilGame) -> tuple[str, InlineKeyboardMarkup]:
     g.recalculate_round_scores()
     cat_idx = max(0, min(len(ESM_FAMIL_CATEGORIES) - 1, int(g.review_active_cat)))
-    _, cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    ckey, cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    icon = ESM_FAMIL_CATEGORY_ICONS.get(ckey, "📋")
     thr = g.rejection_threshold()
 
     lines = [
-        f"🔍 <b>بازبینی و اعتراض — دسته «{html.escape(cat_name)}»</b>",
-        f"🔤 حرف «{html.escape(g.current_letter)}»  •  حد نصاب رد کلمه: <b>{thr} رای</b>",
-        "┄┄┄┄┄┄┄┄┄┄",
+        f"🔍 <b>بازبینی ستون «{icon} {html.escape(cat_name)}»</b>  •  حرف «<b>{html.escape(g.current_letter)}</b>»",
+        f"⚖️ حد نصاب رد کلمه: <b>{thr} رای</b>",
+        "",
     ]
+    box_lines: list[str] = []
     vote_buttons: list = []
     for slot_idx, p in enumerate(g.players):
         uid = int(p["id"])
-        nm = sanitize_display_name(p.get("name") or "بازیکن", max_len=16)
-        raw_word = (g.submissions.get(uid) or [None] * len(ESM_FAMIL_CATEGORIES))[cat_idx]
-        voters = g.dispute_votes.get((cat_idx, slot_idx), set())
-        rejected = g.is_word_rejected(cat_idx, slot_idx)
-        pts = g.round_word_points.get((cat_idx, uid), 0)
+        raw_word = _ef_sub_word(g, uid, cat_idx)
         if not raw_word:
-            lines.append(f"  • \u200f{nm}: <i>خالی / رد شده</i> (۰ امتیاز)")
+            continue
+        nm_iso = _ef_rtl_name(p.get("name"), limit=16)
+        voters = g.dispute_votes.get((cat_idx, slot_idx), set())
+        rejected = g.is_player_word_rejected(uid, cat_idx)
+        w_esc = html.escape(raw_word)
+        if rejected:
+            box_lines.append(f"\u200f<s>{w_esc}</s>  ({nm_iso}) — 🚫 رد شد (0 امتیاز)")
         else:
-            w_esc = html.escape(raw_word)
-            if rejected:
-                lines.append(f"  • \u200f{nm}: <s>{w_esc}</s> — ❌ مردود ({len(voters)}/{thr} رای)")
-            else:
-                lines.append(f"  • \u200f{nm}: <b>{w_esc}</b> — {pts} امتیاز (اعتراض: {len(voters)}/{thr})")
-            lbl = f"{'✅' if rejected else '🚫'} {sanitize_plain_name(p.get('name') or 'بازیکن', max_len=10)}: {raw_word[:12]} ({len(voters)}/{thr})"
-            vote_buttons.append(
-                styled_button(lbl[:40], callback_data=f"gm:ef:rv:{g.game_id}:{cat_idx}:{slot_idx}")
-            )
+            box_lines.append(f"\u200f<b>{w_esc}</b>  ({nm_iso}) — ⏳ رأی رد: {len(voters)}/{thr}")
+        lbl = f"{'✅' if rejected else '🚫'} {sanitize_plain_name(p.get('name') or 'بازیکن', max_len=10)}: {raw_word[:12]} ({len(voters)}/{thr})"
+        vote_buttons.append(
+            styled_button(lbl[:40], callback_data=f"gm:ef:rv:{g.game_id}:{cat_idx}:{slot_idx}")
+        )
+
+    if box_lines:
+        lines.append("<blockquote>" + "\n".join(box_lines) + "</blockquote>")
+    else:
+        lines.append("<blockquote>کلمه‌ی معتبری در این ستون ثبت نشده است.</blockquote>")
 
     rows: list[list] = []
     tab_row_1 = [
@@ -2468,21 +2610,36 @@ def render_ef_finished_card(
     g: EsmFamilGame,
     reward_notes: list[str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    ranked = g.finalize_match()
+    ranked_tuples = g.finalize_match()
+    ranked_players = _ef_sorted_players(g)
     medals = ("🥇", "🥈", "🥉")
-    lines = [
+    hdr_lines = [
         "🏆 <b>پایان بازی اسم فامیل</b>",
-        f"🔁 {g.total_rounds} دور تکمیل شد",
-        "┄┄┄┄┄┄┄┄┄┄",
+        f"🔁 {g.total_rounds} دور تکمیل شد  •  حرف آخر «<b>{html.escape(g.current_letter)}</b>»",
+        "",
     ]
-    for idx, (_uid, name, score) in enumerate(ranked):
-        badge = medals[idx] if idx < 3 else f"{idx + 1}."
-        lines.append(f"  \u200f{badge} {sanitize_display_name(name)} — <b>{score}</b> امتیاز")
+    for idx, (_uid, name, score) in enumerate(ranked_tuples):
+        badge = medals[idx] if idx < 3 else "▫️"
+        hdr_lines.append(f"\u200f{badge} <b>{_ef_rtl_name(name, limit=18)}</b> — {score} امتیاز")
     if reward_notes:
-        lines.append("\n🪙 <b>پاداش وفاداری:</b>")
+        hdr_lines.append("\n🪙 <b>پاداش وفاداری:</b>")
         for note in reward_notes:
-            lines.append(f"  • \u200f{note}")
-    return "\n".join(lines)[:3950], None
+            hdr_lines.append(f"\u200f• {note}")
+
+    base_text = "\n".join(hdr_lines)
+    if any(_ef_has_any_word(g, int(p["id"])) for p in ranked_players):
+        for wlim in (18, 12, 8):
+            card_blocks = _ef_player_cards_blocks(
+                g, ranked_players, word_limit=wlim, show_round_pts=True
+            )
+            full_text = (
+                base_text
+                + "\n\n📋 <b>برگه‌های دور آخر</b> (برای باز کردن لمس کن):\n"
+                + "\n".join(card_blocks)
+            )
+            if len(full_text) <= 3900:
+                return full_text, None
+    return base_text[:3900], None
 
 
 def render_ef_card(
@@ -2607,18 +2764,30 @@ async def _ef_timer_loop(bot, g: EsmFamilGame) -> None:
 
 
 def _build_ef_pv_prompt(g: EsmFamilGame, cat_idx: int) -> tuple[str, InlineKeyboardMarkup]:
-    _, cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    ckey, cat_name = ESM_FAMIL_CATEGORIES[cat_idx]
+    icon = ESM_FAMIL_CATEGORY_ICONS.get(ckey, "📋")
     letter_esc = html.escape(g.current_letter)
+    progress_bar = "🟩" * cat_idx + "⬜" * (len(ESM_FAMIL_CATEGORIES) - cat_idx)
     text = (
-        f"📝 <b>اسم فامیل — دور {g.current_round} از {g.total_rounds}</b>\n"
-        f"🔤 حرف این دور: « <b>{letter_esc}</b> »\n"
-        f"📂 دسته <b>{cat_idx + 1} از 6</b>: <b>{html.escape(cat_name)}</b>\n\n"
-        f"✍️ یک کلمه فارسی تک‌خطی با حرف «{letter_esc}» بفرستید:"
+        f"📝 <b>اسم فامیل</b>  •  دور {g.current_round} از {g.total_rounds}\n"
+        f"ستون {cat_idx + 1} از 6:  {progress_bar}\n"
+        f"<blockquote>{icon} <b>{html.escape(cat_name)}</b>  •  حرف «<b>{letter_esc}</b>»</blockquote>\n"
+        "کلمه‌ات را بفرست (یا این ستون را رد کن):"
     )
     kb = InlineKeyboardMarkup([
-        [styled_button("⏭ رد کردن این دسته", callback_data=f"gm:ef:sk:{g.game_id}:{g.current_round}:{cat_idx}")]
+        [styled_button("⏭ رد کردن این ستون", callback_data=f"gm:ef:sk:{g.game_id}:{g.current_round}:{cat_idx}")]
     ])
     return text, kb
+
+
+def _build_ef_pv_summary_box(g: EsmFamilGame, tg_uid: int) -> str:
+    rows: list[str] = []
+    for idx, (ckey, clabel) in enumerate(ESM_FAMIL_CATEGORIES):
+        icon = ESM_FAMIL_CATEGORY_ICONS.get(ckey, "📋")
+        w = _ef_sub_word(g, tg_uid, idx)
+        cell = html.escape(w) if w else "—"
+        rows.append(f"\u200f{icon} {html.escape(clabel)}: {cell}")
+    return "<blockquote>" + "\n".join(rows) + "</blockquote>"
 
 
 async def _after_ef_step(
@@ -2643,11 +2812,15 @@ async def _after_ef_step(
     if context and getattr(context, "user_data", None) is not None:
         context.user_data.pop("ef_input", None)
 
+    summary_box = _build_ef_pv_summary_box(g, tg_uid)
     if g.is_all_finished():
         g.end_round_to_results()
         r_txt, r_kb = render_ef_round_results_card(g)
         await _safe_edit_ef_card(bot, g, r_txt, r_kb)
-        done_txt = "🎉 تمام ۶ دسته تکمیل شد! همه بازیکنان تمام کردند و نتیجه در گروه نمایش داده شد."
+        done_txt = (
+            "🎉 <b>تمام 6 ستون تکمیل شد!</b> همه بازیکنان تمام کردند و نتیجه در گروه نمایش داده شد.\n\n"
+            + summary_box
+        )
         if reply_msg is not None:
             await reply_msg.reply_text(done_txt, parse_mode="HTML")
         elif bot is not None:
@@ -2665,18 +2838,21 @@ async def _after_ef_step(
     p_card, p_kb = render_ef_playing_card(g, bot_username=bot_username)
     await _safe_edit_ef_card(bot, g, p_card, p_kb)
 
-    done_txt = "✅ تمام ۶ دسته شما ثبت شد! نتیجه در گروه ثبت گردید و به‌زودی دور تمام می‌شود."
+    done_txt = (
+        "✅ <b>تمام 6 ستون شما ثبت شد!</b> نتیجه در گروه ثبت گردید و به‌زودی دور تمام می‌شود.\n\n"
+        + summary_box
+    )
     if reply_msg is not None:
         await reply_msg.reply_text(done_txt, parse_mode="HTML")
     elif bot is not None:
         await bot.send_message(chat_id=pv_chat_id, text=done_txt, parse_mode="HTML")
 
     if triggered and bot is not None:
-        fin_nm = sanitize_display_name(g.get_player_name(tg_uid))
+        fin_nm = _ef_rtl_name(g.get_player_name(tg_uid), limit=18)
         secs = max(1, int(round(rem)))
         alert_txt = (
-            f"⚡ بازیکن {fin_nm} کلماتش را تمام کرد!\n"
-            f"⏳ فقط <b>{secs} ثانیه</b> فرصت باقی‌مانده است."
+            f"\u200f🚨 بازیکن {fin_nm} کلماتش را تمام کرد!\n"
+            f"⏱ فقط <b>{secs} ثانیه</b> فرصت باقی‌مانده است."
         )
         for uid, cid in list(g.pv_chat_ids.items()):
             if int(uid) == int(tg_uid):
@@ -3014,6 +3190,17 @@ async def _handle_ef_callback(
 
         if not g.has_player(actor_tg):
             await query.answer("⛔ شما در این بازی حضور ندارید.", show_alert=True)
+            return
+
+        if act == "vm":
+            if g.status != "round_results":
+                await query.answer("این صفحه دیگر فعال نیست.", show_alert=False)
+                return
+            g.results_view_mode = "column" if g.results_view_mode == "player" else "player"
+            g.touch()
+            await query.answer()
+            t_txt, t_kb = render_ef_round_results_card(g)
+            await _safe_edit(query, t_txt, t_kb)
             return
 
         if act == "rev":
