@@ -485,3 +485,99 @@ def test_phase26_native_bot_picker_fsm_and_hygiene():
             assert "fwd_picker_open" not in ctx_cl.user_data
 
     asyncio.run(run())
+
+
+def test_phase26b_monitor_in_special_panel(monkeypatch):
+    import bot.handlers as handlers_mod
+    import bot.keyboards as kb_mod
+    import bot.special as special_mod
+
+    assert "channel_monitor" in kb_mod._SPECIAL_MAIN_MENU_KEYS
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(7201, "P26B", "p26b")
+        await db.set_user_feature_override(u["id"], "channel_monitor", "allow")
+        await db.set_user_feature_override(u["id"], "user_info", "deny")
+        await db.set_channel_route(u["id"], -100111222333, "SrcMon", "custom", -100444555666, "DstMon")
+
+        # 1) main_menu_kb shows Special panel even when ONLY channel_monitor is allowed
+        kb_only = kb_mod.main_menu_kb(has_account=True, allowed_features={"channel_monitor"})
+        assert "sp:menu" in str(kb_only)
+
+        # 2) Allowed without user_info: sp:menu & sp:card:channel_monitor work
+        sent_bot_msgs: list[dict] = []
+
+        async def _send_msg(chat_id, text="", reply_markup=None, **_kw):
+            sent_bot_msgs.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+            return SimpleNamespace(message_id=950 + len(sent_bot_msgs))
+
+        fake_bot = SimpleNamespace(send_message=_send_msg, edit_message_text=AsyncMock())
+        ctx = SimpleNamespace(user_data={}, bot=fake_bot)
+
+        q_menu = _FakeQuery("sp:menu", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_menu, effective_user=q_menu.from_user), ctx)
+        assert "sp:card:channel_monitor" in str(q_menu.edits[-1][1]["reply_markup"])
+
+        q_home = _FakeQuery("sp:home", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_home, effective_user=q_home.from_user), ctx)
+        assert "sp:card:channel_monitor" in str(q_home.edits[-1][1]["reply_markup"])
+
+        q_card = _FakeQuery("sp:card:channel_monitor", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_card, effective_user=q_card.from_user), ctx)
+        card_text, card_kw = q_card.edits[-1]
+        card_kb_s = str(card_kw["reply_markup"])
+        assert "مسیرهای ثبت‌شده:" in card_text
+        assert "1" in card_text
+        assert "sp:mn:add" in card_kb_s
+        assert "sp:mn:menu" in card_kb_s
+        assert "hlp:monitor:0" in card_kb_s
+        assert "sp:menu" in card_kb_s
+
+        # 3) sp:mn:menu opens monitor_menu_kb with back -> sp:card:channel_monitor
+        q_mn_menu = _FakeQuery("sp:mn:menu", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_mn_menu, effective_user=q_mn_menu.from_user), ctx)
+        assert ctx.user_data.get("mon_back_cb") == "sp:card:channel_monitor"
+        menu_kb_s = str(q_mn_menu.edits[-1][1]["reply_markup"])
+        assert "mon_add" in menu_kb_s
+        assert "sp:card:channel_monitor" in menu_kb_s
+
+        # 4) sp:mn:add launches native Telegram picker and sets mon_back_cb
+        with patch.object(handlers_mod, "check_subscription", new=AsyncMock(return_value=True)):
+            q_mn_add = _FakeQuery("sp:mn:add", 7201)
+            await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_mn_add, effective_user=q_mn_add.from_user), ctx)
+            assert ctx.user_data.get("awaiting_mon_source") is True
+            assert ctx.user_data.get("mon_picker_open") is True
+            assert len(sent_bot_msgs) >= 1
+            assert isinstance(sent_bot_msgs[-1]["reply_markup"], ReplyKeyboardMarkup)
+            assert "کانال" in q_mn_add.edits[-1][0]
+
+        # 5) sp:menu dismisses mon_picker_open & clears awaiting_mon_source + mon_back_cb
+        sent_before = len(sent_bot_msgs)
+        q_back = _FakeQuery("sp:menu", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_back, effective_user=q_back.from_user), ctx)
+        assert "awaiting_mon_source" not in ctx.user_data
+        assert "mon_picker_open" not in ctx.user_data
+        assert "mon_back_cb" not in ctx.user_data
+        assert len(sent_bot_msgs) == sent_before + 1  # dismiss_reply_picker sent
+
+        # 6) storage callback clears mon_back_cb so storage->monitor uses default "storage" back_cb
+        ctx.user_data["mon_back_cb"] = "sp:card:channel_monitor"
+        monkeypatch.setattr(handlers_mod.db, "get_session", AsyncMock(return_value={"id": 1}))
+        q_stor = _FakeQuery("storage", 7201)
+        await handlers_mod.cb_storage(SimpleNamespace(callback_query=q_stor, effective_user=q_stor.from_user), ctx)
+        assert "mon_back_cb" not in ctx.user_data
+
+        # 7) Denied override blocks sp:card:channel_monitor and sp:mn:*
+        await db.set_user_feature_override(u["id"], "channel_monitor", "deny")
+
+        q_deny_card = _FakeQuery("sp:card:channel_monitor", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_deny_card, effective_user=q_deny_card.from_user), ctx)
+        assert q_deny_card.answers[-1][1] is True
+
+        q_deny_mn = _FakeQuery("sp:mn:add", 7201)
+        await special_mod.route_special_callbacks(SimpleNamespace(callback_query=q_deny_mn, effective_user=q_deny_mn.from_user), ctx)
+        assert q_deny_mn.answers[-1][1] is True
+
+    asyncio.run(run())
+

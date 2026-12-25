@@ -14,6 +14,7 @@ _SPECIAL_MAIN_MENU_KEYS: frozenset[str] = frozenset({
     "user_info",
     "whisper",
     "joiner",
+    "channel_monitor",
     "forward_channel",
     "translate",
     "ai_prompt",
@@ -331,7 +332,7 @@ def back_kb(target: str = "back_main") -> InlineKeyboardMarkup:
 # ═══════ مانیتور کانال ═══════
 
 
-def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
+def monitor_menu_kb(routes: list, *, back_cb: str = "storage") -> InlineKeyboardMarkup:
     """
     لیست مسیرهای مانیتور با دکمه فعال/غیرفعال
     routes: لیست دیکشنری‌ها از DB
@@ -371,7 +372,7 @@ def monitor_menu_kb(routes: list) -> InlineKeyboardMarkup:
         ),
     ])
     buttons.append([
-        styled_button("🔙 بازگشت", callback_data="storage"),
+        styled_button("🔙 بازگشت", callback_data=back_cb or "storage"),
     ])
 
     return InlineKeyboardMarkup(buttons)

@@ -312,6 +312,7 @@ _TRANSIENT_FSM_KEYS: tuple[str, ...] = (
     "mon_source_title",
     "mon_source_info",
     "mon_picker_open",
+    "mon_back_cb",
     "fwd",
     "fwd_pending_join",
     "fwd_picker_open",
@@ -634,6 +635,9 @@ async def cb_toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cb_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    ud = getattr(context, "user_data", None)
+    if isinstance(ud, dict):
+        ud.pop("mon_back_cb", None)
     user = await get_or_create_user(update)
     session = await db.get_session(user["id"])
     if not session:
@@ -2126,6 +2130,15 @@ STATE_MON_SOURCE = 10
 STATE_MON_DEST = 11
 
 
+def _monitor_back_cb(context: ContextTypes.DEFAULT_TYPE | None) -> str:
+    ud = getattr(context, "user_data", None)
+    if isinstance(ud, dict):
+        val = str(ud.get("mon_back_cb") or "").strip()
+        if val:
+            return val
+    return "storage"
+
+
 def _clear_monitor_fsm(ud: dict | None) -> bool:
     """پاکسازی هدفمند وضعیت‌های مانیتور بدون دست‌زدن به بقیه داده‌های کاربر."""
     if not isinstance(ud, dict):
@@ -2207,7 +2220,7 @@ async def _finalize_monitor_route(
         routes = await db.get_all_channel_routes(user["id"])
         await msg.reply_text(
             "📡 <b>مانیتور کانال و ربات</b>\n\nبرای مدیریت مسیرها از گزینه‌های زیر استفاده کن:",
-            reply_markup=monitor_menu_kb(routes),
+            reply_markup=monitor_menu_kb(routes, back_cb=_monitor_back_cb(context)),
             parse_mode="HTML",
         )
     logger.info(f"Monitor route added: {src_id} -> {dst_id}")
@@ -2236,7 +2249,7 @@ async def cb_monitor_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "هر کانال، گروه یا رباتی را به یک مقصد وصل کنید.\n"
         "با دکمه ✅/❌ فعال/غیرفعال کنید.\n"
         "با 🗑 حذف کنید.",
-        reply_markup=monitor_menu_kb(routes),
+        reply_markup=monitor_menu_kb(routes, back_cb=_monitor_back_cb(context)),
         parse_mode="HTML",
     )
 
@@ -2271,11 +2284,11 @@ async def cb_mon_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # رفرش منو
     routes = await db.get_all_channel_routes(user["id"])
     await query.edit_message_text(
-        "📡 <b>مانیتور کانال</b>\n\n"
-        "هر کانال را به یک مقصد وصل کنید.\n"
+        "📡 <b>مانیتور کانال و ربات</b>\n\n"
+        "هر کانال، گروه یا رباتی را به یک مقصد وصل کنید.\n"
         "با دکمه ✅/❌ فعال/غیرفعال کنید.\n"
         "با 🗑 حذف کنید.",
-        reply_markup=monitor_menu_kb(routes),
+        reply_markup=monitor_menu_kb(routes, back_cb=_monitor_back_cb(context)),
         parse_mode="HTML",
     )
 
@@ -2329,9 +2342,9 @@ async def cb_mon_confirm_del(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     routes = await db.get_all_channel_routes(user["id"])
     await query.edit_message_text(
-        "📡 <b>مانیتور کانال</b>\n\n"
-        "هر کانال را به یک مقصد وصل کنید.",
-        reply_markup=monitor_menu_kb(routes),
+        "📡 <b>مانیتور کانال و ربات</b>\n\n"
+        "هر کانال، گروه یا رباتی را به یک مقصد وصل کنید.",
+        reply_markup=monitor_menu_kb(routes, back_cb=_monitor_back_cb(context)),
         parse_mode="HTML",
     )
 
@@ -2406,7 +2419,7 @@ async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_
         )
         await update.message.reply_text(
             "📡 <b>مانیتور کانال و ربات</b>",
-            reply_markup=monitor_menu_kb(routes),
+            reply_markup=monitor_menu_kb(routes, back_cb=_monitor_back_cb(context)),
             parse_mode="HTML",
         )
         return
@@ -2504,7 +2517,7 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
         )
         await update.message.reply_text(
             "📡 <b>مانیتور کانال و ربات</b>",
-            reply_markup=monitor_menu_kb(routes),
+            reply_markup=monitor_menu_kb(routes, back_cb=_monitor_back_cb(context)),
             parse_mode="HTML",
         )
         return
@@ -2720,13 +2733,14 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("awaiting_fwd_search", None)
                 context.user_data.pop("awaiting_fwd_manual", None)
                 context.user_data.pop("fwd_picker_open", None)
-            if cb and not ((cb.data or "").startswith("mon") or (cb.data or "").startswith("storage_monitor")):
+            if cb and not ((cb.data or "").startswith("mon") or (cb.data or "").startswith("storage_monitor") or (cb.data or "").startswith("sp:")):
                 context.user_data.pop("awaiting_mon_source", None)
                 context.user_data.pop("awaiting_mon_dest", None)
                 context.user_data.pop("mon_source_ref", None)
                 context.user_data.pop("mon_source_title", None)
                 context.user_data.pop("mon_source_info", None)
                 context.user_data.pop("mon_picker_open", None)
+                context.user_data.pop("mon_back_cb", None)
 
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):

@@ -135,6 +135,13 @@ _SPECIAL_CARD_SPECS: dict[str, tuple[str, str, str, str, str]] = {
         "نمونه: <code>.جوینر</code> · <code>.جوینر لفت ۱۰</code> · <code>.جوینر لغو</code>",
         "🔗 جوینر خودکار (.جوینر)",
     ),
+    "channel_monitor": (
+        "📡 مانیتور خودکار (.مانیتور)",
+        "monitor",
+        "کپی خودکار پیام‌های جدید از کانال، گروه یا ربات منبع به مقصد دلخواه شما با پشتیبانی از انتخابگر مستقیم تلگرام.",
+        "نمونه: <code>.مانیتور @source @dest</code> · <code>.لیست مانیتور</code>",
+        "📡 مانیتور خودکار (.مانیتور)",
+    ),
 }
 
 _SPECIAL_CARD_ORDER: tuple[str, ...] = (
@@ -143,6 +150,7 @@ _SPECIAL_CARD_ORDER: tuple[str, ...] = (
     "mute_user",
     "whisper",
     "joiner",
+    "channel_monitor",
     "reminder",
     "user_info",
     "save_from_link",
@@ -422,6 +430,14 @@ async def _handle_special_card(
             f"\n• مقصد: <b>{_esc(j_dest)}</b>"
             f"\n• لفت‌های در انتظار: <code>{j_pend}</code>"
         )
+    elif card_key == "channel_monitor" and is_active:
+        from database import db
+        all_routes = await db.get_all_channel_routes(int(user_id))
+        active_cnt = sum(1 for r in all_routes if r.get("is_active", True))
+        extra_lines = (
+            f"\n\n• مسیرهای ثبت‌شده: <code>{len(all_routes)}</code> "
+            f"(فعال: <code>{active_cnt}</code>)"
+        )
     card_text = (
         f"<b>{_esc(title)}</b>\n"
         f"{status_line}\n\n"
@@ -439,6 +455,9 @@ async def _handle_special_card(
             rows.append([styled_button("🎮 باز کردن هاب بازی‌ها", callback_data="gm:hub", style="primary")])
         elif card_key == "joiner":
             rows.append([styled_button("⚙️ تنظیمات جوینر", callback_data="sp:jn:menu", style="primary")])
+        elif card_key == "channel_monitor":
+            rows.append([styled_button("➕ افزودن مسیر (انتخابگر تلگرام)", callback_data="sp:mn:add", style="primary")])
+            rows.append([styled_button("⚙️ مدیریت مسیرهای مانیتور", callback_data="sp:mn:menu")])
         from bot import help_content as H
         if H.is_section_visible(help_sec, allowed, is_admin=is_admin):
             rows.append([styled_button("📖 راهنمای کامل", callback_data=f"hlp:{help_sec}:0")])
@@ -515,17 +534,33 @@ async def route_special_callbacks(update: Update,
     is_adm = is_admin(tg_id)
 
     sub_jn = parts[2] if (action == "jn" and len(parts) > 2) else ""
-    if not (action == "jn" and sub_jn == "dst_custom"):
-        if context and getattr(context, "user_data", None) is not None:
-            context.user_data.pop("awaiting_joiner_dest", None)
-            if context.user_data.pop("joiner_picker_open", None):
-                from bot.chat_picker import dismiss_reply_picker
+    ud = getattr(context, "user_data", None) if context else None
+    if isinstance(ud, dict):
+        from bot.chat_picker import dismiss_reply_picker
 
-                _chat_id = (
-                    getattr(getattr(q, "message", None), "chat_id", None)
-                    or tg_id
-                )
-                await dismiss_reply_picker(getattr(context, "bot", None), _chat_id)
+        _chat_id = (
+            getattr(getattr(q, "message", None), "chat_id", None)
+            or tg_id
+        )
+        should_dismiss_picker = False
+        if not (action == "jn" and sub_jn == "dst_custom"):
+            ud.pop("awaiting_joiner_dest", None)
+            if ud.pop("joiner_picker_open", None):
+                should_dismiss_picker = True
+        for _mk in (
+            "awaiting_mon_source",
+            "awaiting_mon_dest",
+            "mon_source_ref",
+            "mon_source_title",
+            "mon_source_info",
+        ):
+            ud.pop(_mk, None)
+        if ud.pop("mon_picker_open", None):
+            should_dismiss_picker = True
+        if not (action == "mn" or (action == "card" and len(parts) > 2 and parts[2] == "channel_monitor")):
+            ud.pop("mon_back_cb", None)
+        if should_dismiss_picker:
+            await dismiss_reply_picker(getattr(context, "bot", None), _chat_id)
 
     async def _reject_closed() -> None:
         await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
@@ -543,8 +578,8 @@ async def route_special_callbacks(update: Update,
         except Exception:
             pass
 
-    # ── خانه‌ی قابلیت‌های ویژه (`sp:menu` حتی بدون `user_info` باز است اگر قابلیت ویژه دیگری مجاز باشد) ──
-    if action == "menu":
+    # ── خانه‌ی قابلیت‌های ویژه (`sp:menu` / `sp:home` حتی بدون `user_info` باز است اگر قابلیت ویژه دیگری مجاز باشد) ──
+    if action in ("menu", "home"):
         cards, visible_count = await _resolve_special_home_cards(user["id"], allowed)
         has_acct = False
         if visible_count == 0:
@@ -664,6 +699,25 @@ async def route_special_callbacks(update: Update,
             await q.answer(f"🛑 {cancelled} خروج زمان‌بندی‌شده لغو شد.")
             j_txt, j_kb = await _render_joiner_settings(user["id"])
             await _edit(q, j_txt, kb=j_kb)
+            return
+        await q.answer("❌ دستور نامعتبر", show_alert=True)
+        return
+
+    # ── مدیریت و افزودن مسیر مانیتور از پنل ویژه (`sp:mn:*`) ──
+    if action == "mn":
+        if "channel_monitor" not in allowed:
+            await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+            return
+        sub = parts[2] if len(parts) > 2 else "menu"
+        if isinstance(ud, dict):
+            ud["mon_back_cb"] = "sp:card:channel_monitor"
+        from bot.handlers import cb_mon_add, cb_monitor_menu
+
+        if sub == "menu":
+            await cb_monitor_menu(update, context)
+            return
+        if sub == "add":
+            await cb_mon_add(update, context)
             return
         await q.answer("❌ دستور نامعتبر", show_alert=True)
         return
