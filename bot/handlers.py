@@ -109,6 +109,7 @@ from bot.admin_backup import (
 )
 from core.security import (
     validate_phone,
+    validate_telegram_code,
     validate_2fa_password,
     check_rate_limit,
     hash_phone,
@@ -285,7 +286,7 @@ async def render_main_menu_for_user(
     name = (getattr(tg_user, "first_name", None) or user.get("first_name") or "کاربر")
     session = await db.get_session(int(user["id"]))
     markup = await main_kb_for_user(
-        tg_id, session is not None, db_user_id=int(user["id"])
+        tg_id, access.is_session_usable(session), db_user_id=int(user["id"])
     )
     if is_registered or is_admin_id(tg_id):
         text = await render_registered_start_text(tg_user, user)
@@ -529,7 +530,7 @@ async def cb_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     user = await get_or_create_user(update)
     session = await db.get_session(user["id"])
-    if not session:
+    if not access.is_session_usable(session):
         await query.edit_message_text(t("error_no_account"), reply_markup=back_kb())
         return
     status = access.status_label(session)
@@ -561,7 +562,7 @@ async def cb_features(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     session = await db.get_session(user["id"])
-    if not session:
+    if not access.is_session_usable(session):
         await query.edit_message_text(t("error_no_account"), reply_markup=back_kb())
         return
     allowed = await entitlements.get_effective_features(user["id"])
@@ -678,7 +679,7 @@ async def cb_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ud.pop("mon_back_cb", None)
     user = await get_or_create_user(update)
     session = await db.get_session(user["id"])
-    if not session:
+    if not access.is_session_usable(session):
         await query.edit_message_text(t("error_no_account"), reply_markup=back_kb())
         return
     allowed = await entitlements.get_effective_features(user["id"])
@@ -1510,15 +1511,38 @@ async def cb_connect(update: Update, context: ContextTypes.DEFAULT_TYPE):
     session = await db.get_session(user["id"])
     if session and session.get("status") in access.DEAD_STATUSES:
         # session باطل/منقضی‌شده نباید جلوی اتصال دوباره را بگیرد
-        # (قبلاً کاربر برای همیشه «قبلاً متصل شده» می‌دید)
         await db.delete_session(user["id"])
         session = None
     if session:
-        await query.edit_message_text(
-            t("login_already") + f"\n📌 {access.status_label(session)}",
-            reply_markup=back_kb(),
-        )
-        return
+        if user["id"] in client_manager.active_clients:
+            await query.edit_message_text(
+                t("login_already") + f"\n📌 {access.status_label(session)}",
+                reply_markup=back_kb(),
+            )
+            return
+        try:
+            sync_state = await access.sync_user(user["id"], notify=False)
+        except Exception as exc:
+            logger.warning(f"cb_connect manual reconnect failed user={user['id']}: {type(exc).__name__}")
+            sync_state = "suspended"
+        if sync_state == "running":
+            await query.edit_message_text(
+                "✅ اکانت سلف‌بات شما مجدداً متصل و فعال شد!",
+                reply_markup=await main_kb_for_user(
+                    update.effective_user.id, True, db_user_id=user["id"]
+                ),
+            )
+            return
+        fresh_sess = await db.get_session(user["id"])
+        if access.is_session_usable(fresh_sess):
+            await query.edit_message_text(
+                "📡 اتصال موقتاً برقرار نشد؛ لحظاتی دیگر دوباره تلاش کنید یا با «🔌 قطع اکانت» دوباره وارد شوید.",
+                reply_markup=back_kb(),
+            )
+            return
+        if fresh_sess:
+            await db.delete_session(user["id"])
+        session = None
 
     if not check_rate_limit(
         user["telegram_id"], "login", MAX_LOGIN_ATTEMPTS, 300
@@ -1583,6 +1607,7 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     await db.audit_log(user["id"], "login_code_sent", "")
     context.user_data["entered_code"] = ""
+    context.user_data["awaiting_code"] = True
 
     try:
         await safe_send(
@@ -1596,14 +1621,14 @@ async def handle_phone_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def cb_code_digit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """کاربر یک رقم از کیبورد مجازی زد"""
+    """کاربر یک رقم از کیبورد مجازی زد (تا ۶ رقم، بدون ثبت خودکار روی رقم ۵)"""
     query = update.callback_query
 
     digit = query.data.replace("code_", "")
     entered = context.user_data.get("entered_code", "")
 
-    if len(entered) >= 5:
-        await query.answer("کد کامل وارد شده")
+    if len(entered) >= 6:
+        await query.answer("حداکثر ۶ رقم مجاز است؛ «✅ تایید کد» را بزنید")
         return
 
     entered += digit
@@ -1611,16 +1636,24 @@ async def cb_code_digit(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.answer(f"رقم {digit}")
 
-    # آپدیت نمایش
+    # آپدیت نمایش (کدهای ۵ یا ۶ رقمی با دکمه ✅ تایید کد ثبت می‌شوند)
     await query.edit_message_text(
         code_entry_text(entered),
         reply_markup=numpad_kb(entered),
         parse_mode="HTML",
     )
 
-    # اگر ۵ رقم کامل شد → لاگین
-    if len(entered) == 5:
-        await _process_code(update, context, entered)
+
+async def cb_code_submit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ثبت کد ۵ یا ۶ رقمی با دکمه‌ی «✅ تایید کد»"""
+    query = update.callback_query
+    raw_entered = context.user_data.get("entered_code", "")
+    code = validate_telegram_code(raw_entered)
+    if not code:
+        await query.answer("❌ کد تایید باید ۵ یا ۶ رقمی باشد.", show_alert=True)
+        return
+    await query.answer()
+    await _process_code(update, context, code)
 
 
 async def cb_code_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1658,17 +1691,15 @@ async def cb_code_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
-    """پردازش کد ۵ رقمی بعد از تکمیل شدن"""
-    query = update.callback_query
-    user = await get_or_create_user(update)
-
-    # نمایش loading
-    await query.edit_message_text(
-        "⏳ <b>در حال بررسی کد...</b>",
-        parse_mode="HTML",
-    )
-
+async def _verify_and_finalize_otp(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: dict,
+    code: str,
+    *,
+    send_fn,
+) -> None:
+    """هسته مشترک تایید کد ۵ یا ۶ رقمی برای کیبورد شیشه‌ای و ورودی متنی."""
     try:
         result = await client_manager.complete_login(
             user_db_id=user["id"],
@@ -1676,7 +1707,7 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         )
     except ValueError as e:
         context.user_data.clear()
-        await query.edit_message_text(
+        await send_fn(
             t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
@@ -1687,7 +1718,7 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         logger.error(f"Login verify failed user {user['id']}: {type(e).__name__}: {e}")
         await client_manager.cleanup_pending(user["id"])
         context.user_data.clear()
-        await query.edit_message_text(
+        await send_fn(
             t("login_failed", error=humanize_login_error(e)),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
@@ -1695,8 +1726,9 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         )
         return
 
+    context.user_data.pop("awaiting_code", None)
     if result == "2fa_required":
-        await query.edit_message_text(
+        await send_fn(
             t("login_2fa", timeout=LOGIN_TIMEOUT),
         )
         # 2FA از طریق متن عادی وارد می‌شود
@@ -1714,7 +1746,7 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         pf_bonus_login = effective_int(ov_login, "profile_completion_bonus", PROFILE_COMPLETION_BONUS)
         if pf_bonus_login > 0 and not bool(u_fresh_login.get("profile_bonus_claimed", False)):
             ok_text += f"\n\n🎁 با تکمیل «پروفایل من ← اطلاعات کاربری»، +{pf_bonus_login:,} 🪙 سکه هدیه بگیرید!"
-        await query.edit_message_text(
+        await send_fn(
             ok_text,
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, True, db_user_id=user["id"]
@@ -1722,12 +1754,49 @@ async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code
         )
     except Exception as e:
         logger.error(f"Finalize failed user {user['id']}: {type(e).__name__}: {e}")
-        await query.edit_message_text(
+        await send_fn(
             t("login_failed", error="خطا در ذخیره سشن"),
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
         )
+
+
+async def _process_code(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
+    """پردازش کد ۵ یا ۶ رقمی بعد از زدن دکمه تایید"""
+    query = update.callback_query
+    user = await get_or_create_user(update)
+
+    await query.edit_message_text(
+        "⏳ <b>در حال بررسی کد...</b>",
+        parse_mode="HTML",
+    )
+
+    async def _edit_fn(text: str, **kwargs):
+        await query.edit_message_text(text, **kwargs)
+
+    await _verify_and_finalize_otp(update, context, user, code, send_fn=_edit_fn)
+
+
+async def handle_code_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دریافت مستقیم کد ۵ یا ۶ رقمی به صورت متن"""
+    user = await get_or_create_user(update)
+    raw_code = (getattr(update.message, "text", None) or "").strip()
+
+    try:
+        await update.message.delete()
+    except Exception as e:
+        logger.debug(f"otp delete skipped: {e}")
+
+    code = validate_telegram_code(raw_code)
+    if not code:
+        await safe_send(update.effective_chat, t("login_invalid_code"))
+        return
+
+    async def _send_fn(text: str, **kwargs):
+        await safe_send(update.effective_chat, text, **kwargs)
+
+    await _verify_and_finalize_otp(update, context, user, code, send_fn=_send_fn)
 
 
 async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1846,6 +1915,11 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # اولویت ۴: login phone
     if context.user_data.get("awaiting_phone"):
         await handle_phone_input(update, context)
+        return
+
+    # اولویت ۴.۵: login OTP code (متنی ۵ یا ۶ رقمی)
+    if context.user_data.get("awaiting_code"):
+        await handle_code_input(update, context)
         return
 
     # اولویت ۵: 2FA
@@ -2193,7 +2267,11 @@ async def cmd_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.warning(f"on_subscription_granted on /activate failed: {e}")
-    state = await access.sync_user(user["id"])
+    try:
+        state = await access.sync_user(user["id"])
+    except Exception as e:
+        logger.warning(f"sync_user after /activate failed user={user['id']}: {type(e).__name__}: {e}")
+        state = "suspended"
     await update.message.reply_text(
         f"✅ اشتراک فعال شد\nکاربر: {target_id}\nروز: {days}\n"
         f"انقضا: {expires.strftime('%Y-%m-%d')}\nسلف‌بات: {state}"
@@ -2986,6 +3064,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_code_digit, pattern=r"^code_[0-9]$"))
     app.add_handler(CallbackQueryHandler(cb_code_back, pattern="^code_back$"))
     app.add_handler(CallbackQueryHandler(cb_code_cancel, pattern="^code_cancel$"))
+    app.add_handler(CallbackQueryHandler(cb_code_submit, pattern="^code_submit$"))
 
     # noop
     async def cb_noop(update: Update, context: ContextTypes.DEFAULT_TYPE):

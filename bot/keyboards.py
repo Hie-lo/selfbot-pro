@@ -123,10 +123,14 @@ def numpad_kb(entered_digits: str = "") -> InlineKeyboardMarkup:
             styled_button("❌ لغو", callback_data="code_cancel", style="danger"),
         ],
     ]
+    if len(entered_digits) >= 5:
+        buttons.append([
+            styled_button("✅ تایید کد", callback_data="code_submit", style="success"),
+        ])
     return InlineKeyboardMarkup(buttons)
 
 
-def format_code_display(entered: str, total: int = 5) -> str:
+def format_code_display(entered: str, total: int = 6) -> str:
     display = ""
     for i in range(total):
         if i < len(entered):
@@ -136,14 +140,14 @@ def format_code_display(entered: str, total: int = 5) -> str:
     return display.strip()
 
 
-def code_entry_text(entered: str = "", total: int = 5) -> str:
+def code_entry_text(entered: str = "", total: int = 6) -> str:
     dots = format_code_display(entered, total)
     count = len(entered)
     return (
-        f"🔢 <b>کد تایید را وارد کنید:</b>\n\n"
+        f"🔢 <b>کد تایید ۵ یا ۶ رقمی را وارد کنید:</b>\n\n"
         f"    {dots}\n\n"
-        f"    ({count} از {total} رقم)\n\n"
-        f"💡 کد تایید به اپ تلگرام شما ارسال شده."
+        f"    ({count} رقم وارد شده — ۵ یا ۶ رقم)\n\n"
+        f"💡 کد را با دکمه‌های زیر وارد کرده و «✅ تایید کد» را بزنید (یا مستقیم به صورت متن ارسال کنید)."
     )
 
 

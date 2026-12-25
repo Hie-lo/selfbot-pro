@@ -78,17 +78,23 @@ def is_subscription_active(user: dict | None) -> bool:
 
 # ── Validators ──
 
+_OTP_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _normalize_digits(text: str) -> str:
+    return (text or "").translate(_OTP_DIGIT_TRANS)
+
 
 def validate_phone(phone: str) -> str | None:
-    cleaned = re.sub(r"[\s\-\(\)]+", "", phone.strip())
+    cleaned = re.sub(r"[\s\-\(\)]+", "", _normalize_digits(phone).strip())
     if re.match(r"^\+\d{10,15}$", cleaned):
         return cleaned
     return None
 
 
 def validate_telegram_code(code: str) -> str | None:
-    cleaned = code.strip()
-    if re.match(r"^\d{5}$", cleaned):
+    cleaned = re.sub(r"[\s\-\.\u200c]+", "", _normalize_digits(code).strip())
+    if re.match(r"^\d{5,6}$", cleaned):
         return cleaned
     return None
 

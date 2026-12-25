@@ -234,6 +234,13 @@ async def reconnect_client(
     خطای شبکه/موقت → exception بالا می‌رود تا صدازننده session را
     (به‌اشتباه) باطل‌شده علامت نزند و بعداً دوباره تلاش شود.
     """
+    if not session_string:
+        return None
+
+    stale = active_clients.pop(user_db_id, None)
+    if stale is not None:
+        await _safe_disconnect(stale)
+
     client = _make_client(session_string)
 
     try:
@@ -241,7 +248,7 @@ async def reconnect_client(
 
         if not await client.is_user_authorized():
             logger.warning(f"Session expired for user_db_id={user_db_id}")
-            await client.disconnect()
+            await _safe_disconnect(client)
             return None
 
         active_clients[user_db_id] = client
@@ -274,11 +281,81 @@ async def _safe_disconnect(client: TelegramClient | None, timeout: float = 5.0) 
 
 
 async def disconnect_client(user_db_id: int):
-    """قطع یک کلاینت فعال"""
+    """قطع یک کلاینت فعال (بدون log_out و بدون پاک کردن session از DB)"""
     client = active_clients.pop(user_db_id, None)
     if client:
         await _safe_disconnect(client)
         logger.info(f"Disconnected user_db_id={user_db_id}")
+
+
+async def stop_client(user_db_id: int) -> bool:
+    """توقف تمیز پلاگین‌ها و اتصال کلاینت بدون ابطال session_string یا log_out()."""
+    from core.plugin_manager import unload_all_for_user
+
+    was_running = user_db_id in active_clients
+    try:
+        await unload_all_for_user(user_db_id)
+    except Exception as e:
+        logger.warning(f"unload plugins user={user_db_id}: {e}")
+    await disconnect_client(user_db_id)
+    try:
+        from core.forwarder import clear_cache
+        clear_cache(user_db_id)
+    except Exception as e:
+        logger.debug(f"clear_cache user={user_db_id}: {e}")
+    return was_running
+
+
+async def start_client(
+    user_db_id: int,
+    *,
+    session_string: str | None = None,
+) -> TelegramClient | None:
+    """راه‌اندازی ایمن کلاینت از session ذخیره‌شده و بارگذاری پلاگین‌ها."""
+    from core.plugin_manager import load_plugins_for_user
+    from database import db
+
+    existing = active_clients.get(user_db_id)
+    if existing is not None:
+        try:
+            if existing.is_connected():
+                return existing
+        except Exception:
+            pass
+        await disconnect_client(user_db_id)
+
+    raw_session = session_string
+    if raw_session is None:
+        sess = await db.get_session(user_db_id)
+        if not sess or sess.get("status") in {"expired", "revoked", "error", "inactive"}:
+            return None
+        try:
+            from core.crypto import decrypt
+            raw_session = decrypt(sess.get("session_data_enc") or "")
+        except Exception as e:
+            logger.warning(f"start_client decrypt failed user_db_id={user_db_id}: {type(e).__name__}")
+            return None
+
+    if not raw_session:
+        return None
+
+    try:
+        client = await reconnect_client(user_db_id, raw_session)
+    except SESSION_DEAD_ERRORS as e:
+        logger.warning(f"start_client dead session user_db_id={user_db_id}: {type(e).__name__}")
+        active_clients.pop(user_db_id, None)
+        return None
+
+    if not client:
+        return None
+
+    try:
+        await load_plugins_for_user(user_db_id, client)
+    except Exception as e:
+        logger.error(f"load plugins on start user={user_db_id}: {e}")
+
+    await db.update_session_status(user_db_id, "connected")
+    return client
 
 
 async def get_client(user_db_id: int) -> TelegramClient | None:

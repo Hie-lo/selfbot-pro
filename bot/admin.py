@@ -323,7 +323,10 @@ async def cb_admin_approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"approve message edit skipped: {e}")
 
     # اگر سلف‌بات به‌خاطر انقضا معلق بود، همین حالا برمی‌گردد
-    await access.sync_user(user["id"])
+    try:
+        await access.sync_user(user["id"])
+    except Exception as e:
+        logger.warning(f"sync_user after approve failed user={user['id']}: {type(e).__name__}: {e}")
 
     # اطلاع به مشتری
     try:
@@ -600,7 +603,10 @@ async def cb_admin_grant(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user["id"], "admin_grant_subscription",
         f"{plan_key} {plan['days']}d by {update.effective_user.id}",
     )
-    await access.sync_user(user["id"])
+    try:
+        await access.sync_user(user["id"])
+    except Exception as e:
+        logger.warning(f"sync_user after grant failed user={user['id']}: {type(e).__name__}: {e}")
 
     await query.answer(
         t("admin_user_granted", plan=plan["title"], tg_id=tg_id_str,

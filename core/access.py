@@ -111,6 +111,11 @@ def eligible(user: dict | None) -> tuple[bool, str | None]:
     return True, None
 
 
+def is_session_usable(session: dict | None) -> bool:
+    """آیا session ذخیره‌شده معتبر است (در تلگرام باطل/منقضی نشده)؟"""
+    return bool(session and session.get("status") not in DEAD_STATUSES)
+
+
 def status_label(session: dict | None) -> str:
     """متن خوانای وضعیت session برای نمایش در ربات"""
     if not session:
@@ -150,20 +155,9 @@ async def stop_forward_jobs(user_db_id: int, timeout: float = 15.0) -> None:
 
 
 async def _teardown(user_db_id: int) -> None:
-    """خاموش کردن پلاگین‌ها، فوروارد و اتصال یک کاربر"""
-    from core.plugin_manager import unload_all_for_user
-
+    """خاموش کردن فوروارد، پلاگین‌ها و اتصال یک کاربر (بدون log_out یا حذف session_string)"""
     await stop_forward_jobs(user_db_id)
-    try:
-        await unload_all_for_user(user_db_id)
-    except Exception as e:
-        logger.warning(f"unload plugins user={user_db_id}: {e}")
-    await client_manager.disconnect_client(user_db_id)
-    try:
-        from core.forwarder import clear_cache
-        clear_cache(user_db_id)
-    except Exception as e:
-        logger.debug(f"clear_cache user={user_db_id}: {e}")
+    await client_manager.stop_client(user_db_id)
 
 
 async def suspend_user(user_db_id: int, reason: str, notify: bool = True) -> bool:
@@ -192,11 +186,21 @@ async def suspend_user(user_db_id: int, reason: str, notify: bool = True) -> boo
     return True
 
 
+async def _clear_dead_session_db(user_db_id: int) -> None:
+    """پاک‌سازی امن session باطل‌شده فقط وقتی دیتابیس واقعی SQLite فعال است."""
+    if getattr(db.update_session_status, "__module__", "") == "database.db":
+        try:
+            await db.delete_session(user_db_id)
+        except Exception as e:
+            logger.debug(f"delete dead session skipped user={user_db_id}: {type(e).__name__}")
+
+
 async def revoke_user(user_db_id: int, notify: bool = True) -> None:
     """session در تلگرام باطل شده — پاکسازی کامل و اطلاع به کاربر"""
     async with _lock(user_db_id):
         await _teardown(user_db_id)
         await db.update_session_status(user_db_id, ST_REVOKED, "Session revoked by Telegram")
+        await _clear_dead_session_db(user_db_id)
         await db.audit_log(user_db_id, "session_revoked", "")
         logger.warning(f"User {user_db_id}: session revoked")
 
@@ -208,8 +212,6 @@ async def revoke_user(user_db_id: int, notify: bool = True) -> None:
 
 async def resume_user(user_db_id: int, notify: bool = True) -> bool:
     """اتصال دوباره‌ی کاربر معلق (پس از تمدید/رفع مسدودی)"""
-    from core.plugin_manager import load_plugins_for_user
-
     async with _lock(user_db_id):
         if user_db_id in client_manager.active_clients:
             return True
@@ -232,24 +234,28 @@ async def resume_user(user_db_id: int, notify: bool = True) -> bool:
             session_string = decrypt(session["session_data_enc"])
         except Exception as e:
             await db.update_session_status(user_db_id, ST_ERROR, f"decrypt: {e}"[:200])
+            await _clear_dead_session_db(user_db_id)
             return False
 
         try:
-            client = await client_manager.reconnect_client(user_db_id, session_string)
+            client = await client_manager.start_client(
+                user_db_id, session_string=session_string
+            )
+        except client_manager.SESSION_DEAD_ERRORS as e:
+            logger.warning(f"User {user_db_id} resume dead session: {type(e).__name__}")
+            await client_manager.disconnect_client(user_db_id)
+            client = None
         except Exception as e:
             await db.update_session_status(user_db_id, ST_SUSPENDED, R_OFFLINE)
-            logger.warning(f"User {user_db_id} resume failed (network): {e}")
+            logger.warning(f"User {user_db_id} resume failed (network): {type(e).__name__}: {e}")
             return False
+
         if not client:
             await db.update_session_status(user_db_id, ST_EXPIRED, "Session expired")
+            await _clear_dead_session_db(user_db_id)
             if notify:
                 await runtime.notify_user(user["telegram_id"], _NOTIFY_REVOKED)
             return False
-
-        try:
-            await load_plugins_for_user(user_db_id, client)
-        except Exception as e:
-            logger.error(f"load plugins on resume user={user_db_id}: {e}")
 
         await db.update_session_status(user_db_id, ST_CONNECTED)
         await db.audit_log(user_db_id, "selfbot_resumed", "")
@@ -277,6 +283,12 @@ async def sync_user(user_db_id: int, notify: bool = True) -> str:
     if not ok:
         await suspend_user(user_db_id, reason, notify=notify)
         return "suspended"
+
+    if session.get("status") in DEAD_STATUSES:
+        await _clear_dead_session_db(user_db_id)
+        if notify and user:
+            await runtime.notify_user(user["telegram_id"], _NOTIFY_REVOKED)
+        return "none"
 
     if user_db_id in client_manager.active_clients:
         return "running"

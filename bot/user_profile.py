@@ -384,7 +384,8 @@ async def render_user_profile_for_user(tg_user, user: dict) -> tuple[str, Inline
         pending_tier_title_fa=pending_title_fa,
         prompt_costs=prompt_costs,
     )
-    has_account = (await db.get_session(db_user_id)) is not None
+    from core import access as _access
+    has_account = _access.is_session_usable(await db.get_session(db_user_id))
     next_tier = summary.get("next_tier") or {}
     kb = profile_kb(
         can_request_upgrade=bool(summary.get("can_request_upgrade")),
