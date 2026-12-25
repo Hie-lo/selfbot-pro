@@ -85,7 +85,8 @@ def build_chat_picker_keyboard(
     return ReplyKeyboardMarkup(
         rows,
         resize_keyboard=True,
-        one_time_keyboard=True,
+        one_time_keyboard=False,
+        is_persistent=True,
     )
 
 

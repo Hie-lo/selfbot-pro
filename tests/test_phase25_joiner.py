@@ -807,6 +807,8 @@ def test_phase25b_native_chat_picker_and_special_rename():
         channel_req_id=10, group_req_id=11, user_req_id=12
     )
     assert isinstance(full_picker, ReplyKeyboardMarkup)
+    assert full_picker.one_time_keyboard is False
+    assert full_picker.is_persistent is True
     all_btns = [b for row in full_picker.keyboard for b in row]
     assert any(
         isinstance(getattr(b, "request_chat", None), KeyboardButtonRequestChat)
@@ -910,5 +912,125 @@ def test_phase25b_native_chat_picker_and_special_rename():
         assert tgt["target_type"] == "custom"
         assert int(tgt["target_id"]) == -1000000555666
         assert tgt["target_title"] == "My Target Channel"
+
+    asyncio.run(run())
+
+
+def test_phase25c_invite_already_left_true_titles_and_callback_answer():
+    """
+    Phase 25C:
+      1) ChatInviteAlready(chat.left=True) MUST proceed to ImportChatInviteRequest & schedule leave.
+      2) ChatInviteAlready(chat.left=False) stays untouched & prints escaped RTL-isolated channel title.
+      3) Verify button BotCallbackAnswer.message is HTML-escaped and included in Bot-PV report.
+    """
+    from telethon.tl.types.messages import BotCallbackAnswer
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8701, "InvLeftUser", "ilu")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        notices: list[str] = []
+
+        async def _fake_notify(_tg, txt, **_kw):
+            notices.append(txt)
+            return True
+
+        class _Client:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8701)
+
+            def add_event_handler(self, fn, ev):
+                self._h = (fn, ev)
+
+            async def get_messages(self, _chat, limit=15):
+                return []
+
+            async def __call__(self, req):
+                if isinstance(req, CheckChatInviteRequest):
+                    if req.hash == "AlreadyLeftTrueHash":
+                        return tl_types.ChatInviteAlready(
+                            chat=_mk_channel(701, "WasLeftChan", access_hash=11, left=True)
+                        )
+                    if req.hash == "AlreadyLeftFalseHash":
+                        return tl_types.ChatInviteAlready(
+                            chat=_mk_channel(702, "RealMember <A&B>", access_hash=22, left=False)
+                        )
+                if isinstance(req, ImportChatInviteRequest) and req.hash == "AlreadyLeftTrueHash":
+                    return SimpleNamespace(
+                        chats=[_mk_channel(701, "WasLeftChan", access_hash=11, left=False)]
+                    )
+                raise AssertionError(f"Unexpected request: {req!r}")
+
+        cli = _Client()
+        plugin = JoinerPlugin(cli, u["id"])
+        await plugin.start()
+        cmd_fn = cli._h[0]
+
+        target_msg = tl_types.Message(
+            id=200,
+            peer_id=tl_types.PeerUser(888),
+            date=datetime.now(timezone.utc),
+            message="عضو شوید",
+            reply_markup=tl_types.ReplyInlineMarkup(rows=[
+                tl_types.KeyboardButtonRow(buttons=[
+                    tl_types.KeyboardButtonUrl("1", "https://t.me/+AlreadyLeftTrueHash"),
+                    tl_types.KeyboardButtonUrl("2", "https://t.me/+AlreadyLeftFalseHash"),
+                ]),
+                tl_types.KeyboardButtonRow(buttons=[
+                    tl_types.KeyboardButtonCallback("تایید", b"ok"),
+                ]),
+            ]),
+        )
+        ans_obj = BotCallbackAnswer(
+            cache_time=0,
+            message="ابتدا در <همه> کانال‌ها عضو شوید & تایید بزنید",
+        )
+        target_wrap = SimpleNamespace(
+            id=target_msg.id,
+            out=False,
+            reply_markup=target_msg.reply_markup,
+            click=AsyncMock(return_value=ans_obj),
+        )
+        bot_chat = SimpleNamespace(id=888, bot=True, username="VerifyBot", first_name="VerifyBot")
+        ev = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=201,
+            chat_id=888,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت 5"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=target_wrap),
+            delete=AsyncMock(),
+        )
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            await cmd_fn(ev)
+
+        assert len(notices) == 1
+        rep = notices[0]
+        assert "عضویت جدید: <b>1</b>" in rep
+        assert "عضو قبلی (دست‌نخورده): <b>1</b>" in rep
+        assert "RealMember &lt;A&amp;B&gt;" in rep
+        assert "💬 پاسخ دکمه تایید:" in rep
+        assert "ابتدا در &lt;همه&gt; کانال‌ها عضو شوید &amp; تایید بزنید" in rep
+        _assert_ui_clean(rep, None, "phase25c_report")
+
+        # Only WasLeftChan (701) was newly joined & scheduled for auto-leave!
+        async with db._session() as s:
+            rows = list(
+                (await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"])))
+                .scalars()
+                .all()
+            )
+        assert [int(r.peer_id) for r in rows] == [701]
 
     asyncio.run(run())

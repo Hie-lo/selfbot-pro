@@ -395,10 +395,18 @@ class JoinerPlugin(BasePlugin):
         """اجرای عضویت‌ها با چک زنده از سرور تلگرام، تاخیر انسانی و ضدتکرار."""
         newly_joined: list[dict] = []
         already_member_count = 0
+        already_titles: list[str] = []
         requested_count = 0
         skipped_count = 0
         flood_wait_sec: int | None = None
         channels_full = False
+
+        def _record_already_title(obj) -> None:
+            if len(already_titles) >= 5 or obj is None:
+                return
+            t_raw = str(getattr(obj, "title", None) or "").strip()
+            if t_raw:
+                already_titles.append(t_raw[:48])
 
         for idx, (kind, ref) in enumerate(join_targets):
             if idx > 0 and JOIN_DELAY_MAX > 0:
@@ -406,12 +414,33 @@ class JoinerPlugin(BasePlugin):
                 hi = max(lo, float(JOIN_DELAY_MAX))
                 await asyncio.sleep(random.uniform(lo, hi))
 
+            cur_chat = None
+            inv_res_type = "-"
             try:
                 if kind == "invite":
                     inv_res = await self.client(CheckChatInviteRequest(ref))
-                    if isinstance(inv_res, tl_types.ChatInviteAlready) or type(inv_res).__name__ == "ChatInviteAlready":
-                        already_member_count += 1
-                        continue
+                    inv_res_type = type(inv_res).__name__
+                    if isinstance(inv_res, tl_types.ChatInviteAlready) or inv_res_type == "ChatInviteAlready":
+                        inv_chat = getattr(inv_res, "chat", None)
+                        cur_chat = inv_chat
+                        inv_left = getattr(inv_chat, "left", None)
+                        inv_cid = getattr(inv_chat, "id", None)
+                        inv_title = str(getattr(inv_chat, "title", "") or "")[:48]
+                        if inv_left is not True:
+                            self.logger.info(
+                                f"Joiner target kind={kind} inv_res={inv_res_type} "
+                                f"chat_id={inv_cid} title={inv_title!r} left={inv_left} outcome=already_member"
+                            )
+                            _record_already_title(inv_chat)
+                            already_member_count += 1
+                            continue
+                        self.logger.info(
+                            f"Joiner target kind={kind} inv_res={inv_res_type} "
+                            f"chat_id={inv_cid} title={inv_title!r} left={inv_left} outcome=proceed_import_left_true"
+                        )
+                    else:
+                        cur_chat = getattr(inv_res, "chat", None)
+
                     updates = await self.client(ImportChatInviteRequest(ref))
                     chats = getattr(updates, "chats", None) or []
                     picked = None
@@ -424,16 +453,32 @@ class JoinerPlugin(BasePlugin):
                     if picked is not None:
                         ah = getattr(picked, "access_hash", None)
                         ptype = "channel" if ah is not None else "chat"
+                        picked_title = str(getattr(picked, "title", "") or "")[:128]
                         newly_joined.append({
                             "peer_id": abs(int(picked.id)),
                             "access_hash": int(ah) if ah is not None else None,
                             "peer_type": ptype,
-                            "title": str(getattr(picked, "title", "") or "")[:128],
+                            "title": picked_title,
                         })
+                        self.logger.info(
+                            f"Joiner target kind={kind} inv_res={inv_res_type} "
+                            f"chat_id={getattr(picked, 'id', None)} title={picked_title[:48]!r} "
+                            f"left={getattr(picked, 'left', None)} outcome=joined"
+                        )
+                    else:
+                        self.logger.info(
+                            f"Joiner target kind={kind} inv_res={inv_res_type} "
+                            "chat_id=None title='' left=None outcome=joined_no_chat"
+                        )
 
                 else:
                     ent = await self.client.get_entity(ref)
                     if not isinstance(ent, tl_types.Channel):
+                        self.logger.info(
+                            f"Joiner target kind={kind} inv_res=- "
+                            f"chat_id={getattr(ent, 'id', None)} title={str(getattr(ent, 'title', '') or '')[:48]!r} "
+                            "left=None outcome=skipped_non_channel"
+                        )
                         skipped_count += 1
                         continue
                     fresh = ent
@@ -453,11 +498,20 @@ class JoinerPlugin(BasePlugin):
                         except Exception:
                             fresh = ent
 
+                    cur_chat = fresh
+                    fresh_left = getattr(fresh, "left", None)
+                    fresh_title = str(getattr(fresh, "title", "") or ref)[:48]
                     if (
                         getattr(fresh, "creator", False)
                         or getattr(fresh, "admin_rights", None) is not None
-                        or getattr(fresh, "left", None) is False
+                        or fresh_left is False
                     ):
+                        self.logger.info(
+                            f"Joiner target kind={kind} inv_res=- "
+                            f"chat_id={getattr(fresh, 'id', None)} title={fresh_title!r} "
+                            f"left={fresh_left} outcome=already_member"
+                        )
+                        _record_already_title(fresh)
                         already_member_count += 1
                         continue
 
@@ -469,10 +523,28 @@ class JoinerPlugin(BasePlugin):
                         "peer_type": "channel",
                         "title": str(getattr(fresh, "title", "") or ref)[:128],
                     })
+                    self.logger.info(
+                        f"Joiner target kind={kind} inv_res=- "
+                        f"chat_id={getattr(fresh, 'id', None)} title={fresh_title!r} "
+                        f"left={fresh_left} outcome=joined"
+                    )
 
             except UserAlreadyParticipantError:
+                _record_already_title(cur_chat)
+                self.logger.info(
+                    f"Joiner target kind={kind} inv_res={inv_res_type} "
+                    f"chat_id={getattr(cur_chat, 'id', None)} "
+                    f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
+                    f"left={getattr(cur_chat, 'left', None)} outcome=already_participant_error"
+                )
                 already_member_count += 1
             except InviteRequestSentError:
+                self.logger.info(
+                    f"Joiner target kind={kind} inv_res={inv_res_type} "
+                    f"chat_id={getattr(cur_chat, 'id', None)} "
+                    f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
+                    f"left={getattr(cur_chat, 'left', None)} outcome=requested"
+                )
                 requested_count += 1
             except (
                 InviteHashExpiredError,
@@ -481,7 +553,12 @@ class JoinerPlugin(BasePlugin):
                 UsernameInvalidError,
                 ChannelPrivateError,
                 ValueError,
-            ):
+            ) as exc:
+                self.logger.info(
+                    f"Joiner target kind={kind} inv_res={inv_res_type} "
+                    f"chat_id={getattr(cur_chat, 'id', None)} title='' left=None "
+                    f"outcome=skipped:{type(exc).__name__}"
+                )
                 skipped_count += 1
             except ChannelsTooMuchError:
                 channels_full = True
@@ -498,6 +575,7 @@ class JoinerPlugin(BasePlugin):
         return {
             "newly_joined": newly_joined,
             "already_member_count": already_member_count,
+            "already_titles": already_titles,
             "requested_count": requested_count,
             "skipped_count": skipped_count,
             "flood_wait_sec": flood_wait_sec,
@@ -692,6 +770,7 @@ class JoinerPlugin(BasePlugin):
             join_res = await self._join_targets_safely(join_targets)
             newly_joined = join_res["newly_joined"]
             already_cnt = join_res["already_member_count"]
+            already_titles = join_res.get("already_titles") or []
             req_cnt = join_res["requested_count"]
             skipped_cnt = join_res["skipped_count"]
             flood_wait_sec = join_res["flood_wait_sec"]
@@ -716,6 +795,7 @@ class JoinerPlugin(BasePlugin):
             auto_save = bool(((feat_entry or {}).get("config_json") or {}).get("auto_save", False))
 
             verify_status = ""
+            verify_answer = ""
             saved_media = 0
             skipped_media = 0
 
@@ -752,8 +832,11 @@ class JoinerPlugin(BasePlugin):
                 try:
                     if verify_btn["kind"] == "callback":
                         try:
-                            await target_msg.click(verify_btn["row"], verify_btn["col"])
+                            click_res = await target_msg.click(verify_btn["row"], verify_btn["col"])
                             verify_status = "✅ دکمه تایید زده شد"
+                            raw_ans = str(getattr(click_res, "message", None) or "").strip()
+                            if raw_ans:
+                                verify_answer = raw_ans[:180]
                         except (asyncio.TimeoutError, TimeoutError, BotResponseTimeoutError):
                             verify_status = "✅ دکمه تایید زده شد"
                         except FloodWaitError as fw:
@@ -797,13 +880,19 @@ class JoinerPlugin(BasePlugin):
             lines = [f"🔗 <b>گزارش جوینر خودکار</b> — {bot_label}\n"]
             lines.append(f"• عضویت جدید: <b>{len(newly_joined)}</b>")
             if already_cnt:
-                lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b>")
+                if already_titles:
+                    titles_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in already_titles[:5])
+                    lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b> ({titles_str})")
+                else:
+                    lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b>")
             if req_cnt:
                 lines.append(f"• درخواست عضویت ارسال‌شده: <b>{req_cnt}</b>")
             if skipped_cnt:
                 lines.append(f"• ردشده/منقضی: <b>{skipped_cnt}</b>")
             if verify_status:
                 lines.append(f"• {verify_status}")
+            if verify_answer:
+                lines.append(f"• 💬 پاسخ دکمه تایید: \u2068{html.escape(verify_answer)}\u2069")
             if scheduled_cnt > 0:
                 lines.append(
                     f"• ⏱ خروج خودکار تا <b>{int(leave_minutes)} دقیقه</b> دیگر برای <b>{scheduled_cnt}</b> چت ثبت شد "
