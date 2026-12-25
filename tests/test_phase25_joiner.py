@@ -299,14 +299,12 @@ def test_joiner_plugin_execution_fresh_cache_and_timeouts():
                     return await self._custom_call(req)
                 self.calls.append(type(req).__name__)
                 if isinstance(req, CheckChatInviteRequest):
+                    raise AssertionError("CheckChatInviteRequest must NOT be called (direct ImportChatInviteRequest)")
+                if isinstance(req, ImportChatInviteRequest):
                     if req.hash == "AlreadyInvHash":
-                        return tl_types.ChatInviteAlready(chat=_mk_channel(501, "AlreadyPriv", left=False))
+                        raise UserAlreadyParticipantError(request=req)
                     if req.hash == "ExpiredInvHash":
                         raise InviteHashExpiredError(request=req)
-                    return tl_types.ChatInvite(
-                        title="NewPriv", participants_count=10, photo=tl_types.ChatPhotoEmpty(), color=0
-                    )
-                if isinstance(req, ImportChatInviteRequest):
                     return SimpleNamespace(chats=[_mk_channel(502, "NewPriv", access_hash=222, left=False)])
                 if isinstance(req, GetChannelsRequest):
                     cid = req.id[0].channel_id
@@ -415,11 +413,11 @@ def test_joiner_plugin_execution_fresh_cache_and_timeouts():
             fl_count = [0]
 
             async def _fw_call(req):
-                if isinstance(req, CheckChatInviteRequest) and req.hash == "OkBeforeFW11":
-                    return tl_types.ChatInvite(title="OK1", participants_count=1, photo=tl_types.ChatPhotoEmpty(), color=0)
+                if isinstance(req, CheckChatInviteRequest):
+                    raise AssertionError("CheckChatInviteRequest must NOT be called")
                 if isinstance(req, ImportChatInviteRequest) and req.hash == "OkBeforeFW11":
                     return SimpleNamespace(chats=[_mk_channel(701, "OK1", access_hash=7010)])
-                if isinstance(req, CheckChatInviteRequest) and req.hash == "HitsFloodWait":
+                if isinstance(req, ImportChatInviteRequest) and req.hash == "HitsFloodWait":
                     fl_count[0] += 1
                     raise FloodWaitError(request=req, capture=120)
                 raise AssertionError("Must not continue after FloodWait")
@@ -948,20 +946,27 @@ def test_phase25c_invite_already_left_true_titles_and_callback_answer():
             async def get_messages(self, _chat, limit=15):
                 return []
 
+            async def get_entity(self, ref):
+                if ref == "RealMemberPub":
+                    return _mk_channel(702, "RealMember <A&B>", access_hash=22, left=False)
+                raise AssertionError(f"Unknown entity ref: {ref}")
+
             async def __call__(self, req):
                 if isinstance(req, CheckChatInviteRequest):
-                    if req.hash == "AlreadyLeftTrueHash":
-                        return tl_types.ChatInviteAlready(
-                            chat=_mk_channel(701, "WasLeftChan", access_hash=11, left=True)
+                    raise AssertionError("CheckChatInviteRequest must not be called")
+                if isinstance(req, ImportChatInviteRequest):
+                    if req.hash == "JoinDirectHash":
+                        return SimpleNamespace(
+                            chats=[_mk_channel(701, "JoinedChan", access_hash=11, left=False)]
                         )
-                    if req.hash == "AlreadyLeftFalseHash":
-                        return tl_types.ChatInviteAlready(
-                            chat=_mk_channel(702, "RealMember <A&B>", access_hash=22, left=False)
+                    if req.hash == "AlreadyPrivHash":
+                        raise UserAlreadyParticipantError(request=req)
+                if isinstance(req, GetChannelsRequest):
+                    cid = int(req.id[0].channel_id)
+                    if cid == 702:
+                        return SimpleNamespace(
+                            chats=[_mk_channel(702, "RealMember <A&B>", access_hash=22, left=False)]
                         )
-                if isinstance(req, ImportChatInviteRequest) and req.hash == "AlreadyLeftTrueHash":
-                    return SimpleNamespace(
-                        chats=[_mk_channel(701, "WasLeftChan", access_hash=11, left=False)]
-                    )
                 raise AssertionError(f"Unexpected request: {req!r}")
 
         cli = _Client()
@@ -976,8 +981,8 @@ def test_phase25c_invite_already_left_true_titles_and_callback_answer():
             message="عضو شوید",
             reply_markup=tl_types.ReplyInlineMarkup(rows=[
                 tl_types.KeyboardButtonRow(buttons=[
-                    tl_types.KeyboardButtonUrl("1", "https://t.me/+AlreadyLeftTrueHash"),
-                    tl_types.KeyboardButtonUrl("2", "https://t.me/+AlreadyLeftFalseHash"),
+                    tl_types.KeyboardButtonUrl("1", "https://t.me/+JoinDirectHash"),
+                    tl_types.KeyboardButtonUrl("2", "https://t.me/RealMemberPub"),
                 ]),
                 tl_types.KeyboardButtonRow(buttons=[
                     tl_types.KeyboardButtonCallback("تایید", b"ok"),
@@ -1032,5 +1037,240 @@ def test_phase25c_invite_already_left_true_titles_and_callback_answer():
                 .all()
             )
         assert [int(r.peer_id) for r in rows] == [701]
+
+    asyncio.run(run())
+
+
+def test_phase25d_flood_retry_status_edit_and_transparent_report():
+    """
+    Phase 25D:
+      1) Short FloodWaitError(3) retries up to 2x on same target & across multiple links + verify click retry 1x.
+      2) CheckChatInviteRequest is NEVER called; UserAlreadyParticipantError never scheduled for auto-leave.
+      3) Outgoing .جوینر message is edited once to '⏳ در حال انجام...' and deleted inside finally.
+      4) Long FloodWaitError(60) aborts cleanly, keeps partial scheduled leaves, and omits misleading auto-save line.
+      5) Joined titles (HTML-escaped & RTL-isolated) + skipped_count appear in report.
+    """
+    from telethon.tl.types.messages import BotCallbackAnswer
+
+    assert joiner_mod.JOIN_DELAY_MIN == 2.5
+    assert joiner_mod.JOIN_DELAY_MAX == 4.0
+    assert joiner_mod.MAX_AUTO_WAIT_FLOOD_SECONDS == 20
+    assert joiner_mod.MAX_TOTAL_FLOOD_WAIT_SECONDS == 65
+    assert joiner_mod.MAX_FLOOD_RETRIES_PER_TARGET == 2
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8801, "FloodRetryUser", "fru")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        await db.set_feature(u["id"], "joiner", True, {"auto_save": True})
+
+        notices: list[str] = []
+        sleeps: list[float] = []
+
+        async def _fake_notify(_tg, txt, **_kw):
+            notices.append(txt)
+            return True
+
+        async def _fake_sleep(sec):
+            sleeps.append(float(sec))
+
+        bot_chat = SimpleNamespace(id=999, bot=True, username="Bot25D", first_name="Bot25D")
+
+        # --- Run 1: Multiple short FloodWaitError(3) on link 1 (2x retries), link 2 (1x retry), already-member, expired, and verify (1x retry) ---
+        attempts: dict[str, int] = {}
+        verify_attempts = [0]
+
+        class _RetryClient:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8801)
+
+            def add_event_handler(self, fn, ev):
+                self._h = (fn, ev)
+
+            def remove_event_handler(self, _fn):
+                pass
+
+            async def get_messages(self, _chat, limit=15):
+                return []
+
+            async def __call__(self, req):
+                if isinstance(req, CheckChatInviteRequest):
+                    raise AssertionError("CheckChatInviteRequest must NEVER be called in Phase 25D!")
+                if isinstance(req, ImportChatInviteRequest):
+                    h = req.hash
+                    attempts[h] = attempts.get(h, 0) + 1
+                    if h == "FlTwoRetries1":
+                        if attempts[h] <= 2:
+                            raise FloodWaitError(request=req, capture=3)
+                        return SimpleNamespace(
+                            chats=[_mk_channel(901, "Joined <One & Alpha>", access_hash=1, left=False)]
+                        )
+                    if h == "FlOneRetry22":
+                        if attempts[h] == 1:
+                            raise FloodWaitError(request=req, capture=3)
+                        return SimpleNamespace(
+                            chats=[
+                                _mk_channel(999, "LeftStub", access_hash=9, left=True),
+                                _mk_channel(902, "Joined Two", access_hash=2, left=False),
+                            ]
+                        )
+                    if h == "AlreadyInvite3":
+                        raise UserAlreadyParticipantError(request=req)
+                    if h == "ExpiredInvite4":
+                        raise InviteHashExpiredError(request=req)
+                raise AssertionError(f"Unexpected call: {req!r}")
+
+        async def _verify_click(*_args, **_kw):
+            verify_attempts[0] += 1
+            if verify_attempts[0] == 1:
+                raise FloodWaitError(request=None, capture=3)
+            return BotCallbackAnswer(cache_time=0, message="عضویت تایید شد")
+
+        msg_retry = SimpleNamespace(
+            id=300,
+            out=False,
+            reply_markup=_mk_markup(
+                [_mk_url_btn("1", "https://t.me/+FlTwoRetries1")],
+                [_mk_url_btn("2", "https://t.me/+FlOneRetry22")],
+                [_mk_url_btn("3", "https://t.me/+AlreadyInvite3")],
+                [_mk_url_btn("4", "https://t.me/+ExpiredInvite4")],
+                [_mk_cb_btn("تایید", b"v")],
+            ),
+            click=AsyncMock(side_effect=_verify_click),
+        )
+        ev_retry = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=301,
+            chat_id=999,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت 7"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=msg_retry),
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+
+        cli = _RetryClient()
+        plugin = JoinerPlugin(cli, u["id"])
+        await plugin.start()
+        cmd_fn = cli._h[0]
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod, "CAPTURE_WINDOW_SECONDS", 0.0),
+            patch.object(joiner_mod.asyncio, "sleep", side_effect=_fake_sleep),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            await cmd_fn(ev_retry)
+
+        ev_retry.edit.assert_awaited_once_with("⏳ در حال انجام عملیات جوینر (4 لینک)...")
+        ev_retry.delete.assert_awaited_once()
+        assert verify_attempts[0] == 2
+        assert sleeps.count(4.0) == 4  # 2x + 1x in join loop + 1x in verify click (3+1 = 4s)
+
+        rep1 = notices[-1]
+        assert "عضویت جدید: <b>2</b>" in rep1
+        assert "Joined &lt;One &amp; Alpha&gt;" in rep1
+        assert "Joined Two" in rep1
+        assert "عضو قبلی (دست‌نخورده): <b>1</b>" in rep1
+        assert "ردشده/منقضی: <b>1</b>" in rep1
+        assert "✅ دکمه تایید زده شد" in rep1
+        assert "📥 ذخیره‌ی خودکار" in rep1
+        _assert_ui_clean(rep1, None, "phase25d_retry_report")
+
+        async with db._session() as s:
+            rows = list(
+                (await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"])))
+                .scalars()
+                .all()
+            )
+        assert {int(r.peer_id) for r in rows} == {901, 902}
+
+        # --- Run 2: Long FloodWaitError(60) aborts without retry, persists partial leave, and hides auto-save line ---
+        await db.cancel_pending_joiner_leaves(u["id"])
+        sleeps.clear()
+
+        class _LongFWClient:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8801)
+
+            def add_event_handler(self, fn, ev):
+                self._h = (fn, ev)
+
+            def remove_event_handler(self, _fn):
+                pass
+
+            async def __call__(self, req):
+                if isinstance(req, ImportChatInviteRequest):
+                    if req.hash == "PartialOkHash1":
+                        return SimpleNamespace(chats=[_mk_channel(903, "PartialChan", access_hash=3, left=False)])
+                    if req.hash == "LongFloodHash2":
+                        raise FloodWaitError(request=req, capture=60)
+                raise AssertionError("Must not continue after long FloodWait")
+
+        msg_long = SimpleNamespace(
+            id=310,
+            out=False,
+            reply_markup=_mk_markup(
+                [_mk_url_btn("1", "https://t.me/+PartialOkHash1")],
+                [_mk_url_btn("2", "https://t.me/+LongFloodHash2")],
+                [_mk_cb_btn("تایید", b"v")],
+            ),
+            click=AsyncMock(),
+        )
+        ev_long = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=311,
+            chat_id=999,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت 5"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=msg_long),
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+
+        cli2 = _LongFWClient()
+        plugin2 = JoinerPlugin(cli2, u["id"])
+        await plugin2.start()
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod.asyncio, "sleep", side_effect=_fake_sleep),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            await cli2._h[0](ev_long)
+
+        ev_long.edit.assert_awaited_once_with("⏳ در حال انجام عملیات جوینر (2 لینک)...")
+        ev_long.delete.assert_awaited_once()
+        msg_long.click.assert_not_awaited()
+        assert sleeps == []
+
+        rep2 = notices[-1]
+        assert "PartialChan" in rep2
+        assert "محدودیت موقت تلگرام" in rep2
+        assert "مدیایی از ربات دریافت نشد" not in rep2
+        assert "📥 ذخیره‌ی خودکار" not in rep2
+        _assert_ui_clean(rep2, None, "phase25d_long_fw_report")
+
+        async with db._session() as s:
+            rows2 = list(
+                (await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"], JoinerScheduledLeave.status == "pending")))
+                .scalars()
+                .all()
+            )
+        assert [int(r.peer_id) for r in rows2] == [903]
 
     asyncio.run(run())

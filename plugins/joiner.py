@@ -1,7 +1,7 @@
 """
 پلاگین جوینر خودکار (`.جوینر`, Phase 25):
-  • عضویت خودکار در کانال‌ها و گروه‌های قفل جوین اجباری ربات‌ها با تاخیر انسانی ۱.۲ تا ۲.۸ ثانیه
-  • بررسی زنده‌ی عضویت از سرور تلگرام (`CheckChatInviteRequest` / `GetChannelsRequest`) و عدم ثبت لفت برای چت‌های ازپیش‌عضو
+  • عضویت خودکار در کانال‌ها و گروه‌های قفل جوین اجباری ربات‌ها با تاخیر انسانی ۲.۵ تا ۴.۰ ثانیه
+  • فراخوانی مستقیم `ImportChatInviteRequest` برای لینک دعوت و بررسی زنده `GetChannelsRequest` برای کانال عمومی
   • زمان‌بندی لفت خودکار ماندگار در SQLite با دستور `.جوینر لفت` / `.جوینر لفت <دقیقه>` و لغو با `.جوینر لغو`
   • اختیاری: دریافت و ذخیره‌سازی خودکار محتوای ارسالی ربات پس از کلیک تایید (همراه با دور زدن امن `noforwards` با کنترل سقف دیسک و فایل)
   • کنترل دسترسی fail-closed تحت ویژگی `"joiner"`
@@ -36,7 +36,7 @@ from telethon.errors import (
 )
 from telethon.tl import types as tl_types
 from telethon.tl.functions.channels import GetChannelsRequest, JoinChannelRequest
-from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
 
 from config import DOWNLOADS_DIR
 from core import runtime
@@ -54,8 +54,11 @@ from plugins.base import BasePlugin, resolve_storage_peer
 
 logger = logging.getLogger("plugin.joiner")
 
-JOIN_DELAY_MIN: float = 1.2
-JOIN_DELAY_MAX: float = 2.8
+JOIN_DELAY_MIN: float = 2.5
+JOIN_DELAY_MAX: float = 4.0
+MAX_AUTO_WAIT_FLOOD_SECONDS: int = 20
+MAX_TOTAL_FLOOD_WAIT_SECONDS: int = 65
+MAX_FLOOD_RETRIES_PER_TARGET: int = 2
 MAX_JOIN_LINKS_PER_RUN: int = 10
 DEFAULT_LEAVE_MINUTES: int = 4
 MIN_LEAVE_MINUTES: int = 1
@@ -392,13 +395,14 @@ class JoinerPlugin(BasePlugin):
         self,
         join_targets: list[tuple[str, str]],
     ) -> dict:
-        """اجرای عضویت‌ها با چک زنده از سرور تلگرام، تاخیر انسانی و ضدتکرار."""
+        """اجرای عضویت‌ها با تاخیر انسانی، تلاش مجدد FloodWait کوتاه و ضدتکرار."""
         newly_joined: list[dict] = []
         already_member_count = 0
         already_titles: list[str] = []
         requested_count = 0
         skipped_count = 0
         flood_wait_sec: int | None = None
+        total_flood_slept = 0
         channels_full = False
 
         def _record_already_title(obj) -> None:
@@ -414,73 +418,56 @@ class JoinerPlugin(BasePlugin):
                 hi = max(lo, float(JOIN_DELAY_MAX))
                 await asyncio.sleep(random.uniform(lo, hi))
 
-            cur_chat = None
-            inv_res_type = "-"
-            try:
-                if kind == "invite":
-                    inv_res = await self.client(CheckChatInviteRequest(ref))
-                    inv_res_type = type(inv_res).__name__
-                    if isinstance(inv_res, tl_types.ChatInviteAlready) or inv_res_type == "ChatInviteAlready":
-                        inv_chat = getattr(inv_res, "chat", None)
-                        cur_chat = inv_chat
-                        inv_left = getattr(inv_chat, "left", None)
-                        inv_cid = getattr(inv_chat, "id", None)
-                        inv_title = str(getattr(inv_chat, "title", "") or "")[:48]
-                        if inv_left is not True:
+            retries_for_target = 0
+            abort_outer = False
+
+            while True:
+                cur_chat = None
+                try:
+                    if kind == "invite":
+                        updates = await self.client(ImportChatInviteRequest(ref))
+                        chats = getattr(updates, "chats", None) or []
+                        valid_chats = [
+                            ch for ch in chats
+                            if not isinstance(ch, (tl_types.ChannelForbidden, tl_types.ChatForbidden))
+                            and getattr(ch, "id", None) is not None
+                        ]
+                        picked = next(
+                            (ch for ch in valid_chats if getattr(ch, "left", None) is not True),
+                            None,
+                        )
+                        if picked is None and valid_chats:
+                            picked = valid_chats[0]
+
+                        if picked is not None:
+                            ah = getattr(picked, "access_hash", None)
+                            ptype = "channel" if ah is not None else "chat"
+                            picked_title = str(getattr(picked, "title", "") or "")[:128]
+                            newly_joined.append({
+                                "peer_id": abs(int(picked.id)),
+                                "access_hash": int(ah) if ah is not None else None,
+                                "peer_type": ptype,
+                                "title": picked_title,
+                            })
                             self.logger.info(
-                                f"Joiner target kind={kind} inv_res={inv_res_type} "
-                                f"chat_id={inv_cid} title={inv_title!r} left={inv_left} outcome=already_member"
+                                f"Joiner target kind={kind} chat_id={getattr(picked, 'id', None)} "
+                                f"title={picked_title[:48]!r} left={getattr(picked, 'left', None)} outcome=joined"
                             )
-                            _record_already_title(inv_chat)
-                            already_member_count += 1
-                            continue
-                        self.logger.info(
-                            f"Joiner target kind={kind} inv_res={inv_res_type} "
-                            f"chat_id={inv_cid} title={inv_title!r} left={inv_left} outcome=proceed_import_left_true"
-                        )
-                    else:
-                        cur_chat = getattr(inv_res, "chat", None)
+                        else:
+                            self.logger.info(
+                                f"Joiner target kind={kind} chat_id=None title='' left=None outcome=joined_no_chat"
+                            )
+                        break
 
-                    updates = await self.client(ImportChatInviteRequest(ref))
-                    chats = getattr(updates, "chats", None) or []
-                    picked = None
-                    for ch in chats:
-                        if isinstance(ch, (tl_types.ChannelForbidden, tl_types.ChatForbidden)):
-                            continue
-                        if getattr(ch, "id", None) is not None:
-                            picked = ch
-                            break
-                    if picked is not None:
-                        ah = getattr(picked, "access_hash", None)
-                        ptype = "channel" if ah is not None else "chat"
-                        picked_title = str(getattr(picked, "title", "") or "")[:128]
-                        newly_joined.append({
-                            "peer_id": abs(int(picked.id)),
-                            "access_hash": int(ah) if ah is not None else None,
-                            "peer_type": ptype,
-                            "title": picked_title,
-                        })
-                        self.logger.info(
-                            f"Joiner target kind={kind} inv_res={inv_res_type} "
-                            f"chat_id={getattr(picked, 'id', None)} title={picked_title[:48]!r} "
-                            f"left={getattr(picked, 'left', None)} outcome=joined"
-                        )
-                    else:
-                        self.logger.info(
-                            f"Joiner target kind={kind} inv_res={inv_res_type} "
-                            "chat_id=None title='' left=None outcome=joined_no_chat"
-                        )
-
-                else:
                     ent = await self.client.get_entity(ref)
                     if not isinstance(ent, tl_types.Channel):
                         self.logger.info(
-                            f"Joiner target kind={kind} inv_res=- "
-                            f"chat_id={getattr(ent, 'id', None)} title={str(getattr(ent, 'title', '') or '')[:48]!r} "
-                            "left=None outcome=skipped_non_channel"
+                            f"Joiner target kind={kind} chat_id={getattr(ent, 'id', None)} "
+                            f"title={str(getattr(ent, 'title', '') or '')[:48]!r} left=None outcome=skipped_non_channel"
                         )
                         skipped_count += 1
-                        continue
+                        break
+
                     fresh = ent
                     ah = getattr(ent, "access_hash", None)
                     if ah is not None:
@@ -507,13 +494,12 @@ class JoinerPlugin(BasePlugin):
                         or fresh_left is False
                     ):
                         self.logger.info(
-                            f"Joiner target kind={kind} inv_res=- "
-                            f"chat_id={getattr(fresh, 'id', None)} title={fresh_title!r} "
-                            f"left={fresh_left} outcome=already_member"
+                            f"Joiner target kind={kind} chat_id={getattr(fresh, 'id', None)} "
+                            f"title={fresh_title!r} left={fresh_left} outcome=already_member"
                         )
                         _record_already_title(fresh)
                         already_member_count += 1
-                        continue
+                        break
 
                     await self.client(JoinChannelRequest(fresh))
                     fresh_ah = getattr(fresh, "access_hash", None)
@@ -524,53 +510,78 @@ class JoinerPlugin(BasePlugin):
                         "title": str(getattr(fresh, "title", "") or ref)[:128],
                     })
                     self.logger.info(
-                        f"Joiner target kind={kind} inv_res=- "
-                        f"chat_id={getattr(fresh, 'id', None)} title={fresh_title!r} "
-                        f"left={fresh_left} outcome=joined"
+                        f"Joiner target kind={kind} chat_id={getattr(fresh, 'id', None)} "
+                        f"title={fresh_title!r} left={fresh_left} outcome=joined"
                     )
+                    break
 
-            except UserAlreadyParticipantError:
-                _record_already_title(cur_chat)
-                self.logger.info(
-                    f"Joiner target kind={kind} inv_res={inv_res_type} "
-                    f"chat_id={getattr(cur_chat, 'id', None)} "
-                    f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
-                    f"left={getattr(cur_chat, 'left', None)} outcome=already_participant_error"
-                )
-                already_member_count += 1
-            except InviteRequestSentError:
-                self.logger.info(
-                    f"Joiner target kind={kind} inv_res={inv_res_type} "
-                    f"chat_id={getattr(cur_chat, 'id', None)} "
-                    f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
-                    f"left={getattr(cur_chat, 'left', None)} outcome=requested"
-                )
-                requested_count += 1
-            except (
-                InviteHashExpiredError,
-                InviteHashInvalidError,
-                UsernameNotOccupiedError,
-                UsernameInvalidError,
-                ChannelPrivateError,
-                ValueError,
-            ) as exc:
-                self.logger.info(
-                    f"Joiner target kind={kind} inv_res={inv_res_type} "
-                    f"chat_id={getattr(cur_chat, 'id', None)} title='' left=None "
-                    f"outcome=skipped:{type(exc).__name__}"
-                )
-                skipped_count += 1
-            except ChannelsTooMuchError:
-                channels_full = True
+                except UserAlreadyParticipantError:
+                    _record_already_title(cur_chat)
+                    self.logger.info(
+                        f"Joiner target kind={kind} chat_id={getattr(cur_chat, 'id', None)} "
+                        f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
+                        f"left={getattr(cur_chat, 'left', None)} outcome=already_participant_error"
+                    )
+                    already_member_count += 1
+                    break
+                except InviteRequestSentError:
+                    self.logger.info(
+                        f"Joiner target kind={kind} chat_id={getattr(cur_chat, 'id', None)} "
+                        f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
+                        f"left={getattr(cur_chat, 'left', None)} outcome=requested"
+                    )
+                    requested_count += 1
+                    break
+                except (
+                    InviteHashExpiredError,
+                    InviteHashInvalidError,
+                    UsernameNotOccupiedError,
+                    UsernameInvalidError,
+                    ChannelPrivateError,
+                    ValueError,
+                ) as exc:
+                    self.logger.info(
+                        f"Joiner target kind={kind} chat_id={getattr(cur_chat, 'id', None)} "
+                        f"title='' left=None outcome=skipped:{type(exc).__name__}"
+                    )
+                    skipped_count += 1
+                    break
+                except ChannelsTooMuchError:
+                    channels_full = True
+                    abort_outer = True
+                    break
+                except FloodWaitError as fw:
+                    wait_sec = int(getattr(fw, "seconds", 0) or 1)
+                    if (
+                        wait_sec <= MAX_AUTO_WAIT_FLOOD_SECONDS
+                        and (total_flood_slept + wait_sec + 1) <= MAX_TOTAL_FLOOD_WAIT_SECONDS
+                        and retries_for_target < MAX_FLOOD_RETRIES_PER_TARGET
+                    ):
+                        sleep_sec = max(1, wait_sec + 1)
+                        self.logger.info(
+                            f"Joiner target kind={kind} wait={wait_sec}s sleep={sleep_sec}s "
+                            f"retry={retries_for_target + 1}/{MAX_FLOOD_RETRIES_PER_TARGET} outcome=flood_retry"
+                        )
+                        await asyncio.sleep(sleep_sec)
+                        total_flood_slept += sleep_sec
+                        retries_for_target += 1
+                        continue
+                    self.logger.info(
+                        f"Joiner target kind={kind} wait={wait_sec}s total_slept={total_flood_slept}s "
+                        f"retries={retries_for_target} outcome=flood_abort"
+                    )
+                    flood_wait_sec = wait_sec
+                    abort_outer = True
+                    break
+                except Exception as exc:
+                    self.logger.warning(
+                        f"Joiner target failed kind={kind}: {type(exc).__name__}: {exc}"
+                    )
+                    skipped_count += 1
+                    break
+
+            if abort_outer:
                 break
-            except FloodWaitError as fw:
-                flood_wait_sec = int(getattr(fw, "seconds", 0) or 1)
-                break
-            except Exception as exc:
-                self.logger.warning(
-                    f"Joiner target failed kind={kind}: {type(exc).__name__}: {exc}"
-                )
-                skipped_count += 1
 
         return {
             "newly_joined": newly_joined,
@@ -579,6 +590,7 @@ class JoinerPlugin(BasePlugin):
             "requested_count": requested_count,
             "skipped_count": skipped_count,
             "flood_wait_sec": flood_wait_sec,
+            "total_flood_slept": total_flood_slept,
             "channels_full": channels_full,
         }
 
@@ -731,19 +743,21 @@ class JoinerPlugin(BasePlugin):
         cmd_msg_id = int(getattr(event, "id", 0) or 0)
         reply_msg = await event.get_reply_message() if getattr(event, "is_reply", False) else None
 
-        # حذف فوری دستور خروجی تا ربات مقصد خطای دستور نامعتبر ندهد
-        try:
-            await event.delete()
-        except Exception:
-            pass
+        async def _safe_delete_event() -> None:
+            try:
+                await event.delete()
+            except Exception:
+                pass
 
         if self._busy_lock.locked():
+            await _safe_delete_event()
             await self._notify_owner_private("⏳ یک عملیات جوینر هم‌اکنون در حال اجراست؛ چند لحظه صبر کن.")
             return
 
         async with self._busy_lock:
             now_mono = time.monotonic()
             if (now_mono - self._last_run_monotonic) < JOINER_COOLDOWN_SECONDS:
+                await _safe_delete_event()
                 left_sec = max(1, int(JOINER_COOLDOWN_SECONDS - (now_mono - self._last_run_monotonic) + 0.99))
                 await self._notify_owner_private(
                     f"⏳ برای جلوگیری از محدودیت تلگرام، حدود {left_sec} ثانیه دیگر دوباره امتحان کن."
@@ -752,6 +766,7 @@ class JoinerPlugin(BasePlugin):
 
             target_msg = await self._find_target_message(chat, reply_msg)
             if target_msg is None:
+                await _safe_delete_event()
                 await self._notify_owner_private(
                     "⚠️ پیام دکمه‌داری برای بررسی پیدا نشد؛ روی پیام لینک‌های ربات ریپلای بزن و <code>.جوینر</code> بفرست."
                 )
@@ -760,6 +775,7 @@ class JoinerPlugin(BasePlugin):
             bot_uname = getattr(chat, "username", None)
             join_targets, verify_btn = parse_joiner_buttons(target_msg, bot_uname)
             if not join_targets and verify_btn is None:
+                await _safe_delete_event()
                 await self._notify_owner_private(
                     "⚠️ لینک عضویت یا دکمه تایید معتبری روی این پیام پیدا نشد."
                 )
@@ -767,152 +783,190 @@ class JoinerPlugin(BasePlugin):
 
             self._last_run_monotonic = time.monotonic()
 
-            join_res = await self._join_targets_safely(join_targets)
-            newly_joined = join_res["newly_joined"]
-            already_cnt = join_res["already_member_count"]
-            already_titles = join_res.get("already_titles") or []
-            req_cnt = join_res["requested_count"]
-            skipped_cnt = join_res["skipped_count"]
-            flood_wait_sec = join_res["flood_wait_sec"]
-            channels_full = join_res["channels_full"]
-
-            scheduled_cnt = 0
-            bot_chat_id = int(getattr(chat, "id", 0) or getattr(event, "chat_id", 0) or 0)
-            owner_tg = await self._resolve_owner_tg()
-            if leave_minutes is not None and newly_joined:
-                leave_at = datetime.now(timezone.utc) + timedelta(minutes=int(leave_minutes))
-                created = await db.create_joiner_scheduled_leaves(
-                    self.user_id,
-                    owner_tg,
-                    newly_joined,
-                    leave_at,
-                    source_bot_id=bot_chat_id or None,
-                )
-                scheduled_cnt = len(created)
-
-            # بررسی auto_save و اجرای دکمه‌ی تایید
-            feat_entry = await db.get_feature_entry(self.user_id, "joiner")
-            auto_save = bool(((feat_entry or {}).get("config_json") or {}).get("auto_save", False))
-
-            verify_status = ""
-            verify_answer = ""
-            saved_media = 0
-            skipped_media = 0
-
-            if flood_wait_sec is None and verify_btn is not None:
-                if JOIN_DELAY_MAX > 0:
-                    lo = max(0.0, min(float(JOIN_DELAY_MIN), float(JOIN_DELAY_MAX)))
-                    hi = max(lo, float(JOIN_DELAY_MAX))
-                    await asyncio.sleep(random.uniform(lo, hi))
-
-                after_msg_id = max(cmd_msg_id, int(getattr(target_msg, "id", 0) or 0))
-                captured: list = []
-                last_arrival = [time.monotonic()]
-                listener = None
-
-                if auto_save:
-                    async def _on_bot_media(ev_in) -> None:
-                        m_in = getattr(ev_in, "message", None)
-                        if m_in is None:
-                            return
-                        if int(getattr(m_in, "id", 0) or 0) <= after_msg_id:
-                            return
-                        if len(captured) >= CAPTURE_MAX_MEDIA:
-                            return
-                        if _is_valid_capturable_media(m_in):
-                            captured.append(m_in)
-                            last_arrival[0] = time.monotonic()
-
-                    listener = _on_bot_media
-                    self.client.add_event_handler(
-                        listener,
-                        events.NewMessage(chats=bot_chat_id, incoming=True),
-                    )
-
+            try:
                 try:
-                    if verify_btn["kind"] == "callback":
-                        try:
-                            click_res = await target_msg.click(verify_btn["row"], verify_btn["col"])
-                            verify_status = "✅ دکمه تایید زده شد"
-                            raw_ans = str(getattr(click_res, "message", None) or "").strip()
-                            if raw_ans:
-                                verify_answer = raw_ans[:180]
-                        except (asyncio.TimeoutError, TimeoutError, BotResponseTimeoutError):
-                            verify_status = "✅ دکمه تایید زده شد"
-                        except FloodWaitError as fw:
-                            flood_wait_sec = int(getattr(fw, "seconds", 0) or 1)
-                        except Exception as exc:
-                            verify_status = f"⚠️ تایید: {html.escape(humanize_error(exc, action='کلیک دکمه تایید'))}"
-                    else:
-                        payload = verify_btn["payload"]
-                        try:
-                            await self.client.send_message(chat, f"/start {payload}")
-                            verify_status = "✅ تایید مجدد ارسال شد"
-                        except FloodWaitError as fw:
-                            flood_wait_sec = int(getattr(fw, "seconds", 0) or 1)
-                        except Exception as exc:
-                            verify_status = f"⚠️ تایید: {html.escape(humanize_error(exc, action='ارسال تایید'))}"
+                    await event.edit(f"⏳ در حال انجام عملیات جوینر ({len(join_targets)} لینک)...")
+                except Exception:
+                    pass
 
-                    if auto_save and flood_wait_sec is None:
-                        start_wait = time.monotonic()
-                        while (time.monotonic() - start_wait) < CAPTURE_WINDOW_SECONDS:
-                            if len(captured) >= CAPTURE_MAX_MEDIA:
-                                break
-                            if captured and (time.monotonic() - last_arrival[0]) >= CAPTURE_IDLE_SECONDS:
-                                break
-                            await asyncio.sleep(0.25)
-                finally:
-                    if listener is not None:
-                        try:
-                            self.client.remove_event_handler(listener)
-                        except Exception:
-                            pass
+                join_res = await self._join_targets_safely(join_targets)
+                newly_joined = join_res["newly_joined"]
+                already_cnt = join_res["already_member_count"]
+                already_titles = join_res.get("already_titles") or []
+                req_cnt = join_res["requested_count"]
+                skipped_cnt = join_res["skipped_count"]
+                flood_wait_sec = join_res["flood_wait_sec"]
+                total_flood_slept = int(join_res.get("total_flood_slept") or 0)
+                channels_full = join_res["channels_full"]
 
-                if auto_save and captured:
-                    saved_media, skipped_media = await self._save_captured_media(chat, captured)
-
-            bot_label = html.escape(
-                str(
-                    getattr(chat, "first_name", None)
-                    or (f"@{bot_uname}" if bot_uname else str(bot_chat_id))
-                )[:64]
-            )
-            lines = [f"🔗 <b>گزارش جوینر خودکار</b> — {bot_label}\n"]
-            lines.append(f"• عضویت جدید: <b>{len(newly_joined)}</b>")
-            if already_cnt:
-                if already_titles:
-                    titles_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in already_titles[:5])
-                    lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b> ({titles_str})")
-                else:
-                    lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b>")
-            if req_cnt:
-                lines.append(f"• درخواست عضویت ارسال‌شده: <b>{req_cnt}</b>")
-            if skipped_cnt:
-                lines.append(f"• ردشده/منقضی: <b>{skipped_cnt}</b>")
-            if verify_status:
-                lines.append(f"• {verify_status}")
-            if verify_answer:
-                lines.append(f"• 💬 پاسخ دکمه تایید: \u2068{html.escape(verify_answer)}\u2069")
-            if scheduled_cnt > 0:
-                lines.append(
-                    f"• ⏱ خروج خودکار تا <b>{int(leave_minutes)} دقیقه</b> دیگر برای <b>{scheduled_cnt}</b> چت ثبت شد "
-                    "(لغو: <code>.جوینر لغو</code>)"
-                )
-            elif leave_minutes is not None and not newly_joined:
-                lines.append("• خروج خودکار ثبت نشد (عضویت جدیدی انجام نشد).")
-            if auto_save:
-                if saved_media or skipped_media:
-                    lines.append(
-                        f"• 📥 ذخیره‌ی خودکار محتوا: <b>{saved_media}</b> ذخیره شد"
-                        + (f" ({skipped_media} مورد رد شد)" if skipped_media else "")
+                scheduled_cnt = 0
+                bot_chat_id = int(getattr(chat, "id", 0) or getattr(event, "chat_id", 0) or 0)
+                owner_tg = await self._resolve_owner_tg()
+                if leave_minutes is not None and newly_joined:
+                    leave_at = datetime.now(timezone.utc) + timedelta(minutes=int(leave_minutes))
+                    created = await db.create_joiner_scheduled_leaves(
+                        self.user_id,
+                        owner_tg,
+                        newly_joined,
+                        leave_at,
+                        source_bot_id=bot_chat_id or None,
                     )
-                else:
-                    lines.append("• 📥 ذخیره‌ی خودکار فعال بود؛ مدیایی از ربات دریافت نشد.")
-            if channels_full:
-                lines.append("• ⚠️ ظرفیت کانال‌های اکانت پر شده است (مابقی متوقف شد).")
-            if flood_wait_sec is not None:
-                lines.append(
-                    f"• ⏳ محدودیت موقت تلگرام: حدود <b>{_format_wait_duration_fa(flood_wait_sec)}</b> صبر کن."
-                )
+                    scheduled_cnt = len(created)
 
-            await self._notify_owner_private("\n".join(lines))
+                # بررسی auto_save و اجرای دکمه‌ی تایید
+                feat_entry = await db.get_feature_entry(self.user_id, "joiner")
+                auto_save = bool(((feat_entry or {}).get("config_json") or {}).get("auto_save", False))
+
+                verify_status = ""
+                verify_answer = ""
+                verify_executed = False
+                saved_media = 0
+                skipped_media = 0
+
+                if flood_wait_sec is None and verify_btn is not None:
+                    if JOIN_DELAY_MAX > 0:
+                        lo = max(0.0, min(float(JOIN_DELAY_MIN), float(JOIN_DELAY_MAX)))
+                        hi = max(lo, float(JOIN_DELAY_MAX))
+                        await asyncio.sleep(random.uniform(lo, hi))
+
+                    after_msg_id = max(cmd_msg_id, int(getattr(target_msg, "id", 0) or 0))
+                    captured: list = []
+                    last_arrival = [time.monotonic()]
+                    listener = None
+
+                    if auto_save:
+                        async def _on_bot_media(ev_in) -> None:
+                            m_in = getattr(ev_in, "message", None)
+                            if m_in is None:
+                                return
+                            if int(getattr(m_in, "id", 0) or 0) <= after_msg_id:
+                                return
+                            if len(captured) >= CAPTURE_MAX_MEDIA:
+                                return
+                            if _is_valid_capturable_media(m_in):
+                                captured.append(m_in)
+                                last_arrival[0] = time.monotonic()
+
+                        listener = _on_bot_media
+                        self.client.add_event_handler(
+                            listener,
+                            events.NewMessage(chats=bot_chat_id, incoming=True),
+                        )
+
+                    try:
+                        verify_retried = False
+                        while True:
+                            try:
+                                if verify_btn["kind"] == "callback":
+                                    click_res = await target_msg.click(verify_btn["row"], verify_btn["col"])
+                                    verify_status = "✅ دکمه تایید زده شد"
+                                    raw_ans = str(getattr(click_res, "message", None) or "").strip()
+                                    if raw_ans:
+                                        verify_answer = raw_ans[:180]
+                                else:
+                                    payload = verify_btn["payload"]
+                                    await self.client.send_message(chat, f"/start {payload}")
+                                    verify_status = "✅ تایید مجدد ارسال شد"
+                                verify_executed = True
+                                break
+                            except (asyncio.TimeoutError, TimeoutError, BotResponseTimeoutError):
+                                verify_status = "✅ دکمه تایید زده شد"
+                                verify_executed = True
+                                break
+                            except FloodWaitError as fw:
+                                wait_sec = int(getattr(fw, "seconds", 0) or 1)
+                                if (
+                                    not verify_retried
+                                    and wait_sec <= MAX_AUTO_WAIT_FLOOD_SECONDS
+                                    and (total_flood_slept + wait_sec + 1) <= MAX_TOTAL_FLOOD_WAIT_SECONDS
+                                ):
+                                    sleep_sec = max(1, wait_sec + 1)
+                                    self.logger.info(
+                                        f"Joiner verify kind={verify_btn['kind']} wait={wait_sec}s sleep={sleep_sec}s "
+                                        "retry=1/1 outcome=flood_retry"
+                                    )
+                                    await asyncio.sleep(sleep_sec)
+                                    total_flood_slept += sleep_sec
+                                    verify_retried = True
+                                    continue
+                                flood_wait_sec = wait_sec
+                                break
+                            except Exception as exc:
+                                act = "کلیک دکمه تایید" if verify_btn["kind"] == "callback" else "ارسال تایید"
+                                verify_status = f"⚠️ تایید: {html.escape(humanize_error(exc, action=act))}"
+                                break
+
+                        if auto_save and verify_executed and flood_wait_sec is None:
+                            start_wait = time.monotonic()
+                            while (time.monotonic() - start_wait) < CAPTURE_WINDOW_SECONDS:
+                                if len(captured) >= CAPTURE_MAX_MEDIA:
+                                    break
+                                if captured and (time.monotonic() - last_arrival[0]) >= CAPTURE_IDLE_SECONDS:
+                                    break
+                                await asyncio.sleep(0.25)
+                    finally:
+                        if listener is not None:
+                            try:
+                                self.client.remove_event_handler(listener)
+                            except Exception:
+                                pass
+
+                    if auto_save and verify_executed and captured:
+                        saved_media, skipped_media = await self._save_captured_media(chat, captured)
+
+                bot_label = html.escape(
+                    str(
+                        getattr(chat, "first_name", None)
+                        or (f"@{bot_uname}" if bot_uname else str(bot_chat_id))
+                    )[:64]
+                )
+                lines = [f"🔗 <b>گزارش جوینر خودکار</b> — {bot_label}\n"]
+                joined_titles = [
+                    str(item.get("title") or "").strip()[:48]
+                    for item in newly_joined
+                    if str(item.get("title") or "").strip()
+                ][:5]
+                if joined_titles:
+                    j_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in joined_titles)
+                    lines.append(f"• عضویت جدید: <b>{len(newly_joined)}</b> ({j_str})")
+                else:
+                    lines.append(f"• عضویت جدید: <b>{len(newly_joined)}</b>")
+                if already_cnt:
+                    if already_titles:
+                        titles_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in already_titles[:5])
+                        lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b> ({titles_str})")
+                    else:
+                        lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b>")
+                if req_cnt:
+                    lines.append(f"• درخواست عضویت ارسال‌شده: <b>{req_cnt}</b>")
+                if skipped_cnt:
+                    lines.append(f"• ردشده/منقضی: <b>{skipped_cnt}</b>")
+                if verify_status:
+                    lines.append(f"• {verify_status}")
+                if verify_answer:
+                    lines.append(f"• 💬 پاسخ دکمه تایید: \u2068{html.escape(verify_answer)}\u2069")
+                if scheduled_cnt > 0:
+                    lines.append(
+                        f"• ⏱ خروج خودکار تا <b>{int(leave_minutes)} دقیقه</b> دیگر برای <b>{scheduled_cnt}</b> چت ثبت شد "
+                        "(لغو: <code>.جوینر لغو</code>)"
+                    )
+                elif leave_minutes is not None and not newly_joined:
+                    lines.append("• خروج خودکار ثبت نشد (عضویت جدیدی انجام نشد).")
+                if auto_save and verify_executed:
+                    if saved_media or skipped_media:
+                        lines.append(
+                            f"• 📥 ذخیره‌ی خودکار محتوا: <b>{saved_media}</b> ذخیره شد"
+                            + (f" ({skipped_media} مورد رد شد)" if skipped_media else "")
+                        )
+                    else:
+                        lines.append("• 📥 ذخیره‌ی خودکار فعال بود؛ مدیایی از ربات دریافت نشد.")
+                if channels_full:
+                    lines.append("• ⚠️ ظرفیت کانال‌های اکانت پر شده است (مابقی متوقف شد).")
+                if flood_wait_sec is not None:
+                    lines.append(
+                        f"• ⏳ محدودیت موقت تلگرام: حدود <b>{_format_wait_duration_fa(flood_wait_sec)}</b> صبر کن."
+                    )
+
+                await self._notify_owner_private("\n".join(lines))
+            finally:
+                await _safe_delete_event()
