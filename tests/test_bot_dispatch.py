@@ -271,7 +271,7 @@ async def main():
     sp_groups = [g for g, hs in app.handlers.items()
                  if any(getattr(getattr(h, "callback", None), "__name__", "")
                         == "route_special_callbacks" for h in hs)]
-    results.append(("دکمه‌های ویژگی‌های ویژه در گروه جدا هستند (ضد بلعیده‌شدن)",
+    results.append(("دکمه‌های قابلیت‌های ویژه در گروه جدا هستند (ضد بلعیده‌شدن)",
                     sp_groups == [1], f"groups={sp_groups}"))
 
     # ۳.۵) هندلرهای AI باید در گروه جدا باشند (نه گروه ۰)
@@ -293,8 +293,13 @@ async def main():
                     all(k in kb for k in ("features", "storage", "ai:menu",
                                           "user_profile", "up:missions", "up:shop", "subscription", "help"))
                     and "disconnect" in pk, kb[:160]))
-    results.append(("دکمه‌ی «ویژگی‌های ویژه» در منو هست",
+    results.append(("دکمه‌ی «قابلیت‌های ویژه» در منو هست",
                     "sp:menu" in kb, kb[:200]))
+    picker_registered = any(
+        getattr(getattr(h, "callback", None), "__name__", "") == "handle_shared_chat_picker"
+        for h in app.handlers.get(0, [])
+    )
+    results.append(("هندلر انتخابگر بومی چت (CHAT_SHARED) ثبت شده", picker_registered, ""))
 
     # ۴) تعداد هندلرهای گروه اصلی تغییری نکرده باشد (ضد حذف ناخواسته)
     n_main = sum(len(app.handlers[g]) for g in app.handlers if g >= 0)

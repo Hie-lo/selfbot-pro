@@ -1,8 +1,8 @@
 """
-تست ⭐ «ویژگی‌های ویژه» — منوی پنل + شناسنامه (کانال/گروه) + دامپ + لیسن.
+تست ⭐ «قابلیت‌های ویژه» — منوی پنل + شناسنامه (کانال/گروه) + دامپ + لیسن.
 
 چه چیزی را تضمین می‌کند:
-  ۱) منوی اصلی دکمه‌ی «⭐ ویژگی‌های ویژه» دارد و مسیرش درست است.
+  ۱) منوی اصلی دکمه‌ی «⭐ قابلیت‌های ویژه» دارد و مسیرش درست است.
   ۲) منوی شناسنامه: دکمه‌های «📢 کانال‌ها»، «👥 گروه‌ها»، «🔙 بازگشت».
   ۳) لیست‌ها فقط کانال‌ها/گروه‌های خودِ کاربر را می‌آورند، با صفحه‌بندی
      (همان منبع و همان تجربه‌ی لیست دامپ).
@@ -218,7 +218,7 @@ async def _client(user_id, client):
 
 async def main():
     print("=" * 68)
-    print("تست ⭐ ویژگی‌های ویژه — شناسنامه/دامپ/لیسن")
+    print("تست ⭐ قابلیت‌های ویژه — شناسنامه/دامپ/لیسن")
     print("=" * 68)
 
     ch1 = make_channel(101, "کانال خبری", username="news_ch")
@@ -279,15 +279,15 @@ async def main():
     from bot.keyboards import main_menu_kb
     kb_main = str(main_menu_kb(has_account=True, is_admin=False, allowed_features=_all_keys))
     flat = kb_main.replace("\u200c", "")          # نیم‌فاصله‌ها را نادیده بگیر
-    check("دکمه‌ی «⭐ ویژگی‌های ویژه» در منوی اصلی هست",
-          "sp:menu" in kb_main and "ویژگی" in flat, kb_main[:120])
+    check("دکمه‌ی «⭐ قابلیت‌های ویژه» در منوی اصلی هست",
+          "sp:menu" in kb_main and "قابلیت" in flat, kb_main[:120])
 
-    # ── ۲) خانه‌ی ویژگی‌های ویژه ──
+    # ── ۲) خانه‌ی قابلیت‌های ویژه ──
     ctx = FakeContext()
     u = FakeUpdate("sp:menu")
     await SP.route_special_callbacks(u, ctx)
     text, kb = u.callback_query.edits[-1]
-    check("منوی ویژگی‌های ویژه باز می‌شود", "ویژگی‌های ویژه" in text, text[:60])
+    check("منوی قابلیت‌های ویژه باز می‌شود", "قابلیت‌های ویژه" in text, text[:60])
     check("دکمه‌ی «🏷 شناسنامه» دارد", "sp:own" in str(kb), str(kb)[:100])
     check("دکمه‌ی بازگشت دارد", "back_main" in str(kb))
 

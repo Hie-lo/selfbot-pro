@@ -312,7 +312,19 @@ _TRANSIENT_FSM_KEYS: tuple[str, ...] = (
     "receipt_plan_title",
     "user_msg_target",
     "user_msg_text",
+    "joiner_picker_open",
 )
+
+
+async def _dismiss_joiner_picker_if_open(
+    context: ContextTypes.DEFAULT_TYPE | None,
+    chat_id: int | None,
+) -> None:
+    ud = getattr(context, "user_data", None)
+    if isinstance(ud, dict) and ud.pop("joiner_picker_open", None):
+        from bot.chat_picker import dismiss_reply_picker
+
+        await dismiss_reply_picker(getattr(context, "bot", None), chat_id)
 
 
 def _clear_user_fsm_state(context: ContextTypes.DEFAULT_TYPE | None) -> None:
@@ -327,6 +339,10 @@ def _clear_user_fsm_state(context: ContextTypes.DEFAULT_TYPE | None) -> None:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _dismiss_joiner_picker_if_open(
+        context,
+        getattr(getattr(update, "effective_chat", None), "id", None),
+    )
     _clear_user_fsm_state(context)
     tg_user = update.effective_user
     clear_stake_prompts_for_user(
@@ -440,6 +456,10 @@ async def cb_back_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
             getattr(getattr(query, "message", None), "chat_id", None),
             update.effective_user.id,
         )
+    await _dismiss_joiner_picker_if_open(
+        context,
+        getattr(getattr(query, "message", None), "chat_id", None),
+    )
     _clear_user_fsm_state(context)
     await query.answer()
     user = await get_or_create_user(update)
@@ -1014,10 +1034,38 @@ async def handle_joiner_dest_input(update: Update, context: ContextTypes.DEFAULT
     ])
 
     raw_text = (getattr(update.message, "text", None) or "").strip()
+    if raw_text in ("❌ انصراف", "انصراف"):
+        context.user_data.pop("awaiting_joiner_dest", None)
+        context.user_data.pop("joiner_picker_open", None)
+        from telegram import ReplyKeyboardRemove
+        from bot.special import _render_joiner_settings
+
+        await update.message.reply_text(
+            "✖️ تعیین مقصد لغو شد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        j_txt, j_kb = await _render_joiner_settings(user["id"])
+        await update.message.reply_text(
+            j_txt,
+            parse_mode="HTML",
+            reply_markup=j_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
     low = raw_text.lower()
     if low in ("me", "saved", "ذخیره", "سیو"):
         context.user_data.pop("awaiting_joiner_dest", None)
+        was_picker = bool(context.user_data.pop("joiner_picker_open", None))
         await db.set_storage_target(user["id"], "joiner", "saved")
+        if was_picker:
+            from bot.chat_picker import dismiss_reply_picker
+
+            await dismiss_reply_picker(
+                getattr(context, "bot", None),
+                getattr(getattr(update, "effective_chat", None), "id", None),
+                text="💾 مقصد انتخاب شد.",
+            )
         await update.message.reply_text(
             "💾 مقصد ذخیره‌ی جوینر روی «<b>پیام‌های ذخیره‌شده</b>» تنظیم شد.",
             parse_mode="HTML",
@@ -1046,6 +1094,14 @@ async def handle_joiner_dest_input(update: Update, context: ContextTypes.DEFAULT
     client = client_manager.active_clients.get(user["id"]) or await client_manager.get_client(user["id"])
     if not client:
         context.user_data.pop("awaiting_joiner_dest", None)
+        was_picker = bool(context.user_data.pop("joiner_picker_open", None))
+        if was_picker:
+            from bot.chat_picker import dismiss_reply_picker
+
+            await dismiss_reply_picker(
+                getattr(context, "bot", None),
+                getattr(getattr(update, "effective_chat", None), "id", None),
+            )
         await update.message.reply_text(
             "⚠️ اکانت سلف‌باتت متصل نیست؛ اول اکانت را وصل کن.",
             reply_markup=back_jn_kb,
@@ -1091,12 +1147,102 @@ async def handle_joiner_dest_input(update: Update, context: ContextTypes.DEFAULT
         str(target_title)[:255],
     )
     context.user_data.pop("awaiting_joiner_dest", None)
+    was_picker = bool(context.user_data.pop("joiner_picker_open", None))
+    if was_picker:
+        from bot.chat_picker import dismiss_reply_picker
+
+        await dismiss_reply_picker(
+            getattr(context, "bot", None),
+            getattr(getattr(update, "effective_chat", None), "id", None),
+            text="✅ مقصد انتخاب شد.",
+        )
     await update.message.reply_text(
         "✅ <b>مقصد ذخیره‌ی جوینر تنظیم شد</b>\n\n"
         f"📂 نام مقصد: <b>{html.escape(str(target_title))}</b>\n"
         f"🔖 آیدی عددی: <code>{int(target_id)}</code>",
         parse_mode="HTML",
         reply_markup=back_jn_kb,
+    )
+
+
+async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دریافت نتیجه انتخابگر بومی چت/کانال/گروه/کاربر تلگرام (CHAT_SHARED)."""
+    msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    chat_shared = getattr(msg, "chat_shared", None) if msg is not None else None
+    if chat_shared is None:
+        return
+
+    from telegram import InlineKeyboardMarkup, ReplyKeyboardRemove
+    from bot.chat_picker import JOINER_PICKER_REQUEST_IDS, resolve_shared_chat_destination
+    from bot.special import _render_joiner_settings
+    from bot.ui_theme import styled_button
+
+    req_id = getattr(chat_shared, "request_id", None)
+    if req_id not in JOINER_PICKER_REQUEST_IDS:
+        return
+
+    user = await get_or_create_user(update)
+    ud = getattr(context, "user_data", None)
+    if not isinstance(ud, dict) or not ud.get("awaiting_joiner_dest"):
+        if isinstance(ud, dict):
+            ud.pop("joiner_picker_open", None)
+        await msg.reply_text(
+            "⏱ این انتخاب منقضی شده است؛ اگر قصد تغییر مقصد جوینر را داری، دوباره از پنل اقدام کن.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+
+    if not await entitlements.is_feature_allowed(user["id"], "joiner"):
+        ud.pop("awaiting_joiner_dest", None)
+        ud.pop("joiner_picker_open", None)
+        session = await db.get_session(user["id"])
+        await msg.reply_text(
+            "⛔ این بخش در دسترس نیست.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await msg.reply_text(
+            "منوی اصلی:",
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, session is not None, db_user_id=user["id"]
+            ),
+        )
+        return
+
+    ok, target_id, target_title, err_msg = await resolve_shared_chat_destination(
+        user["id"], chat_shared
+    )
+    if not ok or target_id is None:
+        await msg.reply_text(
+            f"{err_msg}\n\nمی‌توانی چت دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
+            reply_markup=InlineKeyboardMarkup([
+                [styled_button("❌ انصراف", callback_data="sp:jn:menu", style="danger")]
+            ]),
+        )
+        return
+
+    await db.set_storage_target(
+        user["id"],
+        "joiner",
+        "custom",
+        int(target_id),
+        str(target_title)[:255],
+    )
+    ud.pop("awaiting_joiner_dest", None)
+    ud.pop("joiner_picker_open", None)
+
+    await msg.reply_text(
+        "✅ <b>مقصد ذخیره‌ی جوینر تنظیم شد</b>\n\n"
+        f"📂 نام مقصد: <b>{html.escape(str(target_title))}</b>\n"
+        f"🔖 آیدی عددی: <code>{int(target_id)}</code>",
+        parse_mode="HTML",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    j_txt, j_kb = await _render_joiner_settings(user["id"])
+    await msg.reply_text(
+        j_txt,
+        parse_mode="HTML",
+        reply_markup=j_kb,
+        disable_web_page_preview=True,
     )
 
 
@@ -1685,6 +1831,10 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"ban_gate notice skipped: {e}")
 
     # پاکسازی همه stateها
+    await _dismiss_joiner_picker_if_open(
+        context,
+        getattr(getattr(update, "effective_chat", None), "id", None),
+    )
     _clear_user_fsm_state(context)
     context.user_data.clear()
     clear_stake_prompts_for_user(
@@ -2215,7 +2365,7 @@ async def route_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def route_special_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    مسیریاب callback های «sp:*» (⭐ ویژگی‌های ویژه — شناسنامه/دامپ/لیسن).
+    مسیریاب callback های «sp:*» (⭐ قابلیت‌های ویژه — شناسنامه/دامپ/لیسن).
     مثل AI و پنل کاربر در گروه ۱ ثبت می‌شود تا هیچ هندلری را نبلعد و اگر
     مربوط نبود، سریع رد شود.
     """
@@ -2228,7 +2378,7 @@ async def route_special_callbacks(update: Update, context: ContextTypes.DEFAULT_
     except Exception as e:
         logger.error(f"special panel callback failed: {type(e).__name__}: {e}")
         try:
-            await q.answer("خطا در ویژگی‌های ویژه", show_alert=True)
+            await q.answer("خطا در قابلیت‌های ویژه", show_alert=True)
         except Exception:
             pass
 
@@ -2321,7 +2471,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(route_user_callbacks, pattern=r"^u:"),
                     group=1)
 
-    # ⭐ ویژگی‌های ویژه (شناسنامه/دامپ/لیسن) — گروه ۱، مثل AI و پنل کاربر
+    # ⭐ قابلیت‌های ویژه (شناسنامه/دامپ/لیسن) — گروه ۱، مثل AI و پنل کاربر
     app.add_handler(CallbackQueryHandler(route_special_callbacks,
                                         pattern=r"^sp:"),
                     group=1)
@@ -2458,6 +2608,12 @@ def register_handlers(app: Application):
     app.add_handler(MessageHandler(
         filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND & filters.REPLY,
         handle_dice_group_stake_reply,
+    ))
+
+    # ── ۶.۶ انتخابگر بومی چت/کانال/گروه/کاربر (CHAT_SHARED) ──
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.StatusUpdate.CHAT_SHARED,
+        handle_shared_chat_picker,
     ))
 
     # ── 7. Text Router (state-based) ──

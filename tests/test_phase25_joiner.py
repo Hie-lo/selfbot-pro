@@ -734,3 +734,181 @@ def test_special_panel_joiner_settings_fsm_and_help():
         _assert_ui_clean(save_txt, None, "help_save")
 
     asyncio.run(run())
+
+
+def test_phase25b_real_tl_reply_inline_vs_reply_keyboard_and_no_bidi_info():
+    """ReplyKeyboardMarkup with .rows must NEVER shadow real ReplyInlineMarkup; zero ℹ️ in joiner/chat_picker."""
+    for mod_path in ("plugins/joiner.py", "bot/chat_picker.py", "bot/special.py"):
+        src = open(os.path.join(ROOT, mod_path), "r", encoding="utf-8").read()
+        for bad in _FORBIDDEN_BIDI:
+            assert bad not in src, f"{mod_path} contains forbidden BiDi char {bad!r}"
+
+    real_inline_msg = tl_types.Message(
+        id=101,
+        peer_id=tl_types.PeerUser(777),
+        date=datetime.now(timezone.utc),
+        message="ابتدا در کانال عضو شوید",
+        reply_markup=tl_types.ReplyInlineMarkup(
+            rows=[
+                tl_types.KeyboardButtonRow(buttons=[
+                    tl_types.KeyboardButtonUrl("عضویت", "https://t.me/+yJ7ooOeD0Yg3NmQ8"),
+                ]),
+                tl_types.KeyboardButtonRow(buttons=[
+                    tl_types.KeyboardButtonCallback("تایید عضویت", b"check"),
+                ]),
+            ]
+        ),
+    )
+    links, vbtn = parse_joiner_buttons(real_inline_msg)
+    assert links == [("invite", "yJ7ooOeD0Yg3NmQ8")]
+    assert vbtn == {"kind": "callback", "row": 1, "col": 0, "label": "تایید عضویت"}
+
+    real_reply_kb_msg = tl_types.Message(
+        id=102,
+        peer_id=tl_types.PeerUser(777),
+        date=datetime.now(timezone.utc),
+        message="کیبورد پایین",
+        reply_markup=tl_types.ReplyKeyboardMarkup(
+            rows=[tl_types.KeyboardButtonRow(buttons=[tl_types.KeyboardButton("منو")])]
+        ),
+    )
+    assert parse_joiner_buttons(real_reply_kb_msg) == ([], None)
+
+    async def run():
+        client = SimpleNamespace(
+            get_messages=AsyncMock(return_value=[real_reply_kb_msg, real_inline_msg])
+        )
+        plugin = JoinerPlugin.__new__(JoinerPlugin)
+        plugin.client = client
+        picked = await plugin._find_target_message(777, None)
+        assert picked is real_inline_msg
+
+    asyncio.run(run())
+
+
+def test_phase25b_native_chat_picker_and_special_rename():
+    from telegram import (
+        KeyboardButtonRequestChat,
+        KeyboardButtonRequestUsers,
+        ReplyKeyboardMarkup,
+        ReplyKeyboardRemove,
+    )
+    from bot import chat_picker, keyboards as kb_mod
+
+    kb_main = kb_mod.main_menu_kb(has_account=True, is_admin=False, allowed_features=set(FEATURES.keys()))
+    kb_texts = [btn.text for row in kb_main.inline_keyboard for btn in row]
+    assert any("قابلیت‌های ویژه" in txt for txt in kb_texts)
+    assert not any("ویژگی‌های ویژه" in txt for txt in kb_texts)
+    cmd_adm = hc.section_text_for_user("commands", set(FEATURES.keys()), is_admin=True)
+    assert len(cmd_adm) <= 3600
+
+    # Reusable builder supports channel, group, AND user picker buttons
+    full_picker = chat_picker.build_chat_picker_keyboard(
+        channel_req_id=10, group_req_id=11, user_req_id=12
+    )
+    assert isinstance(full_picker, ReplyKeyboardMarkup)
+    all_btns = [b for row in full_picker.keyboard for b in row]
+    assert any(
+        isinstance(getattr(b, "request_chat", None), KeyboardButtonRequestChat)
+        and b.request_chat.chat_is_channel is True
+        and b.request_chat.request_title is True
+        and b.request_chat.request_username is True
+        for b in all_btns
+    )
+    assert any(
+        isinstance(getattr(b, "request_chat", None), KeyboardButtonRequestChat)
+        and b.request_chat.chat_is_channel is False
+        and b.request_chat.request_title is True
+        and b.request_chat.request_username is True
+        for b in all_btns
+    )
+    assert any(
+        isinstance(getattr(b, "request_users", None), KeyboardButtonRequestUsers)
+        and b.request_users.request_name is True
+        and b.request_users.request_username is True
+        for b in all_btns
+    )
+    assert any(b.text == "❌ انصراف" for b in all_btns)
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8601, "PickerUser", "pku")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+
+        sent_bot_msgs: list[dict] = []
+
+        async def _fake_send_message(chat_id, text="", reply_markup=None, **_kw):
+            sent_bot_msgs.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+            return SimpleNamespace(message_id=700 + len(sent_bot_msgs))
+
+        fake_bot = SimpleNamespace(send_message=_fake_send_message)
+        ctx = SimpleNamespace(user_data={}, bot=fake_bot)
+
+        # 1) Opening sp:jn:dst_custom sends native ReplyKeyboard picker
+        await special_mod.route_special_callbacks(_cb_upd(_FakeQuery("sp:jn:dst_custom", 8601)), ctx)
+        assert ctx.user_data.get("awaiting_joiner_dest") is True
+        assert ctx.user_data.get("joiner_picker_open") is True
+        assert len(sent_bot_msgs) == 1
+        assert isinstance(sent_bot_msgs[0]["reply_markup"], ReplyKeyboardMarkup)
+
+        # 2) Clicking "❌ انصراف" on ReplyKeyboard removes it & re-renders joiner settings
+        m_cancel = _FakeBotMsg("❌ انصراف", 8601)
+        await handlers_mod.handle_text_router(_msg_upd(m_cancel, 8601), ctx)
+        assert "awaiting_joiner_dest" not in ctx.user_data
+        assert "joiner_picker_open" not in ctx.user_data
+        assert isinstance(m_cancel.replies[0][1]["reply_markup"], ReplyKeyboardRemove)
+        assert "sp:jn:dst_custom" in str(m_cancel.replies[1][1]["reply_markup"])
+
+        # 3) CHAT_SHARED when expired -> rejected cleanly without DB write
+        m_exp = _FakeBotMsg("", 8601)
+        m_exp.chat_shared = SimpleNamespace(
+            request_id=chat_picker.PICK_JOINER_CHANNEL_REQ_ID,
+            chat_id=-100777888,
+            title="ExpiredChan",
+            username="expchan",
+        )
+        await handlers_mod.handle_shared_chat_picker(_msg_upd(m_exp, 8601), ctx)
+        assert isinstance(m_exp.replies[-1][1]["reply_markup"], ReplyKeyboardRemove)
+        assert await db.get_storage_target(u["id"], "joiner") is None
+
+        # 4) Inaccessible chat keeps awaiting_joiner_dest active
+        await special_mod.route_special_callbacks(_cb_upd(_FakeQuery("sp:jn:dst_custom", 8601)), ctx)
+        fake_cli = SimpleNamespace(get_entity=AsyncMock(side_effect=ValueError("nope")))
+        with patch.dict(client_manager.active_clients, {u["id"]: fake_cli}, clear=False):
+            m_bad = _FakeBotMsg("", 8601)
+            m_bad.chat_shared = SimpleNamespace(
+                request_id=chat_picker.PICK_JOINER_CHANNEL_REQ_ID,
+                chat_id=-100111222,
+                title="PrivateNoAccess",
+                username="",
+            )
+            await handlers_mod.handle_shared_chat_picker(_msg_upd(m_bad, 8601), ctx)
+        assert ctx.user_data.get("awaiting_joiner_dest") is True
+        assert "عضو نیست" in m_bad.replies[-1][0]
+        assert await db.get_storage_target(u["id"], "joiner") is None
+
+        # 5) Accessible shared channel saves StorageTarget & cleans up ReplyKeyboard + FSM state
+        ch_ent = _mk_channel(555666, "My Target Channel", access_hash=123, left=False)
+        fake_cli_ok = SimpleNamespace(get_entity=AsyncMock(return_value=ch_ent))
+        with patch.dict(client_manager.active_clients, {u["id"]: fake_cli_ok}, clear=False):
+            m_ok = _FakeBotMsg("", 8601)
+            m_ok.chat_shared = SimpleNamespace(
+                request_id=chat_picker.PICK_JOINER_CHANNEL_REQ_ID,
+                chat_id=-100555666,
+                title="My Target Channel",
+                username="mytarget",
+            )
+            await handlers_mod.handle_shared_chat_picker(_msg_upd(m_ok, 8601), ctx)
+
+        assert "awaiting_joiner_dest" not in ctx.user_data
+        assert "joiner_picker_open" not in ctx.user_data
+        assert isinstance(m_ok.replies[0][1]["reply_markup"], ReplyKeyboardRemove)
+        assert "sp:jn:menu" not in str(m_ok.replies[0][1]["reply_markup"])
+        assert "sp:jn:dst_custom" in str(m_ok.replies[1][1]["reply_markup"])
+        tgt = await db.get_storage_target(u["id"], "joiner")
+        assert tgt is not None
+        assert tgt["target_type"] == "custom"
+        assert int(tgt["target_id"]) == -1000000555666
+        assert tgt["target_title"] == "My Target Channel"
+
+    asyncio.run(run())

@@ -191,13 +191,26 @@ def _extract_same_bot_start(url: str, bot_uname_lower: str) -> str | None:
     return None
 
 
+def _has_inline_rows(msg) -> bool:
+    """بررسی وجود دکمه‌های شیشه‌ای (Inline) روی پیام — کیبورد پایین صفحه (`ReplyKeyboardMarkup`) را رد می‌کند."""
+    rm = getattr(msg, "reply_markup", None)
+    if rm is None:
+        return False
+    if isinstance(rm, tl_types.ReplyKeyboardMarkup):
+        return False
+    return bool(getattr(rm, "rows", None))
+
+
 def parse_joiner_buttons(
     msg,
     bot_username: str | None = None,
 ) -> tuple[list[tuple[str, str]], dict | None]:
     """استخراج امن لینک‌های عضویت کانال/گروه و دکمه‌ی تایید از پیام دکمه‌دار."""
     bot_uname_lower = (bot_username or "").strip().lstrip("@").lower()
-    rows = getattr(getattr(msg, "reply_markup", None), "rows", None) or []
+    rm = getattr(msg, "reply_markup", None)
+    if isinstance(rm, tl_types.ReplyKeyboardMarkup):
+        return [], None
+    rows = getattr(rm, "rows", None) or []
 
     join_targets: list[tuple[str, str]] = []
     seen_invites: set[str] = set()
@@ -352,15 +365,14 @@ class JoinerPlugin(BasePlugin):
             self.logger.debug(f"Saved Messages fallback failed: {type(exc).__name__}")
 
     async def _find_target_message(self, chat, reply_msg):
-        """انتخاب دقیق پیام هدف: در حالت ریپلای فقط همان پیام؛ وگرنه آخرین پیام دکمه‌دار ربات."""
+        """انتخاب دقیق پیام هدف: در حالت ریپلای فقط همان پیام؛ وگرنه آخرین پیام اینلاین ربات."""
         if reply_msg is not None:
             if getattr(reply_msg, "out", False):
                 return None
-            rows = getattr(getattr(reply_msg, "reply_markup", None), "rows", None) or []
-            return reply_msg if rows else None
+            return reply_msg if _has_inline_rows(reply_msg) else None
 
         try:
-            recent = await self.client.get_messages(chat, limit=10)
+            recent = await self.client.get_messages(chat, limit=15)
         except Exception:
             recent = []
         if not recent:
@@ -370,10 +382,9 @@ class JoinerPlugin(BasePlugin):
             if m is None or getattr(m, "out", False):
                 continue
             checked += 1
-            rows = getattr(getattr(m, "reply_markup", None), "rows", None) or []
-            if rows:
+            if _has_inline_rows(m):
                 return m
-            if checked >= 5:
+            if checked >= 8:
                 break
         return None
 
@@ -617,7 +628,7 @@ class JoinerPlugin(BasePlugin):
                     f"🛑 <b>لفت خودکار جوینر لغو شد</b>\n<b>{cancelled}</b> خروج زمان‌بندی‌شده کنسل گردید."
                 )
             else:
-                await self._notify_owner_private("ℹ️ خروج زمان‌بندی‌شده‌ی فعالی برای لغو وجود ندارد.")
+                await self._notify_owner_private("🛑 خروج زمان‌بندی‌شده‌ی فعالی برای لغو وجود ندارد.")
             return
 
         if mode == "error":

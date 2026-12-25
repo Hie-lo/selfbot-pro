@@ -54,7 +54,7 @@ def main_menu_kb(
 
         if allowed_features & _SPECIAL_MAIN_MENU_KEYS:
             buttons.append([
-                styled_button("⭐ ویژگی‌های ویژه", callback_data="sp:menu", style="primary"),
+                styled_button("⭐ قابلیت‌های ویژه", callback_data="sp:menu", style="primary"),
             ])
     else:
         buttons.append([

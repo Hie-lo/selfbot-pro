@@ -1,12 +1,12 @@
 """
-⭐ ویژگی‌های ویژه — بخش جدید پنل ربات.
+⭐ قابلیت‌های ویژه — بخش جدید پنل ربات.
 
 این‌جا «قابلیت‌های خاص» جمع می‌شوند. برای شروع، فقط «🏷 شناسنامه‌ی گروه و
 کانال» این‌جاست (همان قابلیت «مالک» که قبلاً فقط با دستور `.مالک` در دسترس
 بود). بعداً هر قابلیت خاص دیگری هم به همین منو اضافه می‌شود.
 
 مسیر حرکت کاربر:
-    منوی اصلی → «⭐ ویژگی‌های ویژه»      (callback: sp:menu)
+    منوی اصلی → «⭐ قابلیت‌های ویژه»      (callback: sp:menu)
       → «🏷 شناسنامه‌ی گروه و کانال»      (callback: sp:own)
         → «📢 کانال‌ها» / «👥 گروه‌ها»     (callback: sp:l:ch:0 / sp:l:gr:0)
           → انتخاب یک چت                  (callback: sp:p:{idx})
@@ -157,7 +157,7 @@ def special_home_kb(
     forward_ok: bool = False,
     cards: list[tuple[str, str, bool]] | None = None,
 ) -> InlineKeyboardMarkup:
-    """منوی خانه‌ی «ویژگی‌های ویژه» — اکشن‌های مستقیم + کارت‌های هوشمند قابلیت‌های غیرسوئیچی."""
+    """منوی خانه‌ی «قابلیت‌های ویژه» — اکشن‌های مستقیم + کارت‌های هوشمند قابلیت‌های غیرسوئیچی."""
     rows: list[list] = []
     if user_info_ok:
         rows.append([styled_button("🏷 شناسنامه‌ی گروه و کانال", callback_data="sp:own", style="primary")])
@@ -301,7 +301,7 @@ async def _resolve_special_home_cards(
     user_id: int,
     allowed: set[str] | frozenset[str],
 ) -> tuple[list[tuple[str, str, bool]], int]:
-    """فهرست کارت‌های قابل نمایش در ویژگی‌های ویژه (فعال یا قفل سکه‌ای؛ مخفی روی سطح/مسدود)."""
+    """فهرست کارت‌های قابل نمایش در قابلیت‌های ویژه (فعال یا قفل سکه‌ای؛ مخفی روی سطح/مسدود)."""
     from core import entitlements
 
     cards: list[tuple[str, str, bool]] = []
@@ -442,7 +442,7 @@ async def _handle_special_card(
         from bot import help_content as H
         if H.is_section_visible(help_sec, allowed, is_admin=is_admin):
             rows.append([styled_button("📖 راهنمای کامل", callback_data=f"hlp:{help_sec}:0")])
-    rows.append([styled_button("🔙 بازگشت به ویژگی‌های ویژه", callback_data="sp:menu")])
+    rows.append([styled_button("🔙 بازگشت به قابلیت‌های ویژه", callback_data="sp:menu")])
 
     await query.answer()
     await _edit(query, card_text, kb=InlineKeyboardMarkup(rows))
@@ -483,7 +483,7 @@ async def _not_ready(
 async def route_special_callbacks(update: Update,
                                   context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    مسیریاب callback های «sp:*» (⭐ ویژگی‌های ویژه).
+    مسیریاب callback های «sp:*» (⭐ قابلیت‌های ویژه).
     مثل u:/ai: در گروه ۱ ثبت می‌شود و اگر مربوط نبود، سریع رد می‌شود.
     """
     q = update.callback_query
@@ -518,6 +518,14 @@ async def route_special_callbacks(update: Update,
     if not (action == "jn" and sub_jn == "dst_custom"):
         if context and getattr(context, "user_data", None) is not None:
             context.user_data.pop("awaiting_joiner_dest", None)
+            if context.user_data.pop("joiner_picker_open", None):
+                from bot.chat_picker import dismiss_reply_picker
+
+                _chat_id = (
+                    getattr(getattr(q, "message", None), "chat_id", None)
+                    or tg_id
+                )
+                await dismiss_reply_picker(getattr(context, "bot", None), _chat_id)
 
     async def _reject_closed() -> None:
         await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
@@ -535,7 +543,7 @@ async def route_special_callbacks(update: Update,
         except Exception:
             pass
 
-    # ── خانه‌ی ویژگی‌های ویژه (`sp:menu` حتی بدون `user_info` باز است اگر قابلیت ویژه دیگری مجاز باشد) ──
+    # ── خانه‌ی قابلیت‌های ویژه (`sp:menu` حتی بدون `user_info` باز است اگر قابلیت ویژه دیگری مجاز باشد) ──
     if action == "menu":
         cards, visible_count = await _resolve_special_home_cards(user["id"], allowed)
         has_acct = False
@@ -603,22 +611,37 @@ async def route_special_callbacks(update: Update,
         if sub == "dst_custom":
             if context and getattr(context, "user_data", None) is not None:
                 context.user_data["awaiting_joiner_dest"] = True
+                context.user_data["joiner_picker_open"] = True
             await q.answer()
             await _edit(
                 q,
                 "📌 <b>تعیین مقصد ذخیره‌ی جوینر</b>\n\n"
-                "آیدی عددی (مثل <code>-1001234567890</code>)، یوزرنیم (<code>@channel</code>) "
-                "یا لینک کانال/گروه مقصد را ارسال کنید.\n"
-                "برای بازگشت به پیام‌های ذخیره‌شده، کلمه <code>ذخیره</code> یا <code>me</code> بفرستید:",
+                "می‌توانی با دکمه‌های پایین مستقیم از لیست کانال‌ها یا گروه‌هایت انتخاب کنی، "
+                "یا آیدی عددی (مثل <code>-1001234567890</code>)، یوزرنیم (<code>@channel</code>) "
+                "یا لینک مقصد را بفرستی.\n"
+                "برای بازگشت به پیام‌های ذخیره‌شده، کلمه <code>ذخیره</code> یا <code>me</code> بفرست:",
                 kb=InlineKeyboardMarkup([
                     [styled_button("❌ انصراف", callback_data="sp:jn:menu", style="danger")]
                 ]),
             )
+            _bot = getattr(context, "bot", None)
+            _chat_id = getattr(getattr(q, "message", None), "chat_id", None) or tg_id
+            if _bot is not None and callable(getattr(_bot, "send_message", None)) and _chat_id:
+                try:
+                    from bot.chat_picker import build_joiner_dest_picker_keyboard
+
+                    await _bot.send_message(
+                        chat_id=int(_chat_id),
+                        text="👇 برای انتخاب سریع از دکمه‌های زیر استفاده کن یا انصراف بزن:",
+                        reply_markup=build_joiner_dest_picker_keyboard(),
+                    )
+                except Exception as exc:
+                    logger.debug(f"joiner reply picker send failed: {exc}")
             return
         if sub == "can":
             pend = await db.count_pending_joiner_leaves(user["id"])
             if pend <= 0:
-                await q.answer("ℹ️ خروج زمان‌بندی‌شده‌ای در انتظار نیست.", show_alert=True)
+                await q.answer("🛑 خروج زمان‌بندی‌شده‌ای در انتظار نیست.", show_alert=True)
                 j_txt, j_kb = await _render_joiner_settings(user["id"])
                 await _edit(q, j_txt, kb=j_kb)
                 return
@@ -903,7 +926,7 @@ async def _enable_listen(user_id: int, src_id, src_title: str, dst_id,
 # ═══════════════════════════════════
 
 SPECIAL_HOME_TEXT = (
-    "⭐ <b>ویژگی‌های ویژه</b>\n\n"
+    "⭐ <b>قابلیت‌های ویژه</b>\n\n"
     "کاربردی‌های خاص این‌جا جمع می‌شوند.\n\n"
     "🏷 <b>شناسنامه‌ی گروه و کانال</b> — با یک کلیک ببین چه گروه‌ها و "
     "کانال‌هایی داری، اطلاعات هرکدام و <b>مالکش</b> را ببین، و همان‌جا "
