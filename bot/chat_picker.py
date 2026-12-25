@@ -22,6 +22,11 @@ from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot
 logger = logging.getLogger("bot.chat_picker")
 
 PICK_CANCEL_TEXT = "❌ انصراف"
+PICK_CANCEL_ALL_TEXTS: frozenset[str] = frozenset({
+    PICK_CANCEL_TEXT,
+    "❌ انصراف",
+    "❌ انصراف از انتخاب",
+})
 
 PICK_JOINER_CHANNEL_REQ_ID = 2501
 PICK_JOINER_GROUP_REQ_ID = 2502
@@ -340,15 +345,17 @@ async def dismiss_reply_picker(
     bot,
     chat_id: int | None,
     text: str = "✖️ انتخاب مقصد بسته شد.",
-) -> None:
-    """بستن امن ReplyKeyboard انتخابگر در صورت باز بودن."""
+) -> bool:
+    """بستن امن ReplyKeyboard انتخابگر با پیام واقعی ReplyKeyboardRemove()."""
     if bot is None or not chat_id or not callable(getattr(bot, "send_message", None)):
-        return
+        return False
     try:
         await bot.send_message(
             chat_id=int(chat_id),
             text=text,
             reply_markup=ReplyKeyboardRemove(),
         )
+        return True
     except Exception as exc:
         logger.debug(f"dismiss_reply_picker skipped: {type(exc).__name__}")
+        return False

@@ -323,18 +323,39 @@ _TRANSIENT_FSM_KEYS: tuple[str, ...] = (
 )
 
 
+def _has_active_picker_or_awaiting(ud: dict | None) -> bool:
+    if not isinstance(ud, dict):
+        return False
+    if any(
+        ud.get(k)
+        for k in (
+            "joiner_picker_open",
+            "mon_picker_open",
+            "fwd_picker_open",
+            "mon_source_ref",
+            "mon_source_title",
+            "mon_source_info",
+            "fwd",
+            "fwd_pending_join",
+        )
+    ):
+        return True
+    return any(isinstance(k, str) and k.startswith("awaiting_") and ud.get(k) for k in ud)
+
+
 async def _dismiss_joiner_picker_if_open(
     context: ContextTypes.DEFAULT_TYPE | None,
     chat_id: int | None,
-) -> None:
+) -> bool:
     ud = getattr(context, "user_data", None)
     if not isinstance(ud, dict):
-        return
+        return False
     was_open = any(ud.pop(k, None) for k in ("joiner_picker_open", "mon_picker_open", "fwd_picker_open"))
     if was_open:
         from bot.chat_picker import dismiss_reply_picker
 
-        await dismiss_reply_picker(getattr(context, "bot", None), chat_id)
+        return await dismiss_reply_picker(getattr(context, "bot", None), chat_id)
+    return False
 
 
 def _clear_user_fsm_state(context: ContextTypes.DEFAULT_TYPE | None) -> None:
@@ -346,14 +367,31 @@ def _clear_user_fsm_state(context: ContextTypes.DEFAULT_TYPE | None) -> None:
         ud.pop(k, None)
     for k in [key for key in list(ud.keys()) if isinstance(key, str) and key.startswith("awaiting_")]:
         ud.pop(k, None)
+    ud.pop("_dismiss_picker_on_cmd", None)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _dismiss_joiner_picker_if_open(
-        context,
-        getattr(getattr(update, "effective_chat", None), "id", None),
+    ud = getattr(context, "user_data", None)
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
+    had_active_flow = bool(
+        isinstance(ud, dict)
+        and (ud.pop("_dismiss_picker_on_cmd", None) or _has_active_picker_or_awaiting(ud))
     )
     _clear_user_fsm_state(context)
+    if had_active_flow:
+        from telegram import ReplyKeyboardRemove
+        from bot.chat_picker import dismiss_reply_picker
+
+        dismissed = await dismiss_reply_picker(
+            getattr(context, "bot", None),
+            chat_id,
+            text="✖️ انتخابگر بسته شد.",
+        )
+        if not dismissed and getattr(update, "message", None) is not None:
+            await update.message.reply_text(
+                "✖️ انتخابگر بسته شد.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
     tg_user = update.effective_user
     clear_stake_prompts_for_user(
         getattr(getattr(update, "effective_chat", None), "id", None),
@@ -1697,6 +1735,63 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     Router واحد برای همه پیام‌های متنی PV
     بر اساس state در user_data تصمیم می‌گیره
     """
+    from telegram import ReplyKeyboardRemove
+    from bot.chat_picker import PICK_CANCEL_ALL_TEXTS
+
+    raw_msg_text = (getattr(getattr(update, "message", None), "text", None) or "").strip()
+    if raw_msg_text in PICK_CANCEL_ALL_TEXTS:
+        ud = getattr(context, "user_data", None)
+        had_joiner_wait = bool(isinstance(ud, dict) and ud.get("awaiting_joiner_dest"))
+        had_mon_wait = bool(
+            isinstance(ud, dict) and (ud.get("awaiting_mon_source") or ud.get("awaiting_mon_dest"))
+        )
+        mon_back = _monitor_back_cb(context) if had_mon_wait else "storage"
+
+        user = await get_or_create_user(update)
+        try:
+            await client_manager.cleanup_pending(user["id"])
+        except Exception as exc:
+            logger.debug(f"cancel cleanup_pending skipped: {exc}")
+        if update.effective_user is not None:
+            clear_stake_prompts_for_user(
+                getattr(getattr(update, "effective_chat", None), "id", None),
+                update.effective_user.id,
+            )
+        _clear_user_fsm_state(context)
+
+        if getattr(update, "message", None) is not None:
+            await update.message.reply_text(
+                "✅ عملیات لغو شد.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            if had_joiner_wait and await entitlements.is_feature_allowed(user["id"], "joiner"):
+                from bot.special import _render_joiner_settings
+
+                j_txt, j_kb = await _render_joiner_settings(user["id"])
+                await update.message.reply_text(
+                    j_txt,
+                    parse_mode="HTML",
+                    reply_markup=j_kb,
+                    disable_web_page_preview=True,
+                )
+                return
+            if had_mon_wait and await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+                routes = await db.get_all_channel_routes(user["id"])
+                await update.message.reply_text(
+                    "📡 <b>مانیتور کانال و ربات</b>",
+                    reply_markup=monitor_menu_kb(routes, back_cb=mon_back),
+                    parse_mode="HTML",
+                )
+                return
+            menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+            await update.message.reply_text(
+                menu_text,
+                parse_mode="HTML",
+                reply_markup=menu_kb,
+                disable_web_page_preview=True,
+            )
+        return
+
     if await try_handle_dice_stake_reply(update, context):
         return
 
@@ -2024,34 +2119,39 @@ async def cb_confirm_disconnect(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """لغو هر عملیاتی + پاکسازی کامل state"""
+    """لغو هر عملیاتی + بستن حتمی کیبورد انتخابگر + بازگشت به منوی اصلی"""
+    from telegram import ReplyKeyboardRemove
+
     user = await get_or_create_user(update)
 
     # پاکسازی pending login
     try:
         await client_manager.cleanup_pending(user["id"])
     except Exception as e:
-        logger.debug(f"ban_gate notice skipped: {e}")
+        logger.debug(f"cancel cleanup_pending skipped: {e}")
 
     # پاکسازی همه stateها
-    await _dismiss_joiner_picker_if_open(
-        context,
-        getattr(getattr(update, "effective_chat", None), "id", None),
-    )
     _clear_user_fsm_state(context)
-    context.user_data.clear()
-    clear_stake_prompts_for_user(
-        getattr(getattr(update, "effective_chat", None), "id", None),
-        update.effective_user.id,
-    )
+    if getattr(context, "user_data", None) is not None:
+        context.user_data.clear()
+    if update.effective_user is not None:
+        clear_stake_prompts_for_user(
+            getattr(getattr(update, "effective_chat", None), "id", None),
+            update.effective_user.id,
+        )
 
-    session = await db.get_session(user["id"])
-    await update.message.reply_text(
-        "❌ عملیات لغو شد.",
-        reply_markup=await main_kb_for_user(
-            update.effective_user.id, session is not None, db_user_id=user["id"]
-        ),
-    )
+    if getattr(update, "message", None) is not None:
+        await update.message.reply_text(
+            "✅ عملیات لغو شد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+        await update.message.reply_text(
+            menu_text,
+            parse_mode="HTML",
+            reply_markup=menu_kb,
+            disable_web_page_preview=True,
+        )
 
 # ═══════════════════════════════════
 # ادمین
@@ -2717,7 +2817,19 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = update.message
         is_slash = bool(msg and (msg.text or "").lstrip().startswith("/"))
         if is_slash:
+            had_picker_or_awaiting = _has_active_picker_or_awaiting(context.user_data)
             _clear_user_fsm_state(context)
+            if had_picker_or_awaiting:
+                cmd_word = (msg.text or "").lstrip().split(None, 1)[0].split("@", 1)[0].lower()
+                if cmd_word in ("/start", "/cancel"):
+                    context.user_data["_dismiss_picker_on_cmd"] = True
+                else:
+                    from bot.chat_picker import dismiss_reply_picker
+
+                    await dismiss_reply_picker(
+                        getattr(context, "bot", None),
+                        getattr(getattr(update, "effective_chat", None), "id", None),
+                    )
         else:
             if context.user_data.get("ae_input") and (cb and not (cb.data or "").startswith("ae:")):
                 context.user_data.pop("ae_input", None)

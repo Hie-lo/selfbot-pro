@@ -111,7 +111,8 @@ async def _safe_edit(
     *,
     disable_web_page_preview: bool = True,
     context: ContextTypes.DEFAULT_TYPE | None = None,
-) -> None:
+    answer_not_modified: str | None = None,
+) -> bool:
     try:
         await query.edit_message_text(
             text,
@@ -119,10 +120,18 @@ async def _safe_edit(
             reply_markup=reply_markup,
             disable_web_page_preview=disable_web_page_preview,
         )
+        return True
     except BadRequest as exc:
         low = str(exc).lower()
-        if "not modified" in low or "message to edit not found" in low:
-            return
+        if "not modified" in low:
+            if answer_not_modified:
+                try:
+                    await query.answer(answer_not_modified)
+                except Exception:
+                    pass
+            return False
+        if "message to edit not found" in low:
+            return False
         if "no text in the message" in low or "there is no text" in low or "message can't be edited" in low:
             msg = getattr(query, "message", None)
             chat_id = getattr(msg, "chat_id", None) or getattr(getattr(query, "from_user", None), "id", None)
@@ -142,7 +151,7 @@ async def _safe_edit(
                     reply_markup=reply_markup,
                     disable_web_page_preview=disable_web_page_preview,
                 )
-                return
+                return True
             if msg is not None and hasattr(msg, "reply_text"):
                 await msg.reply_text(
                     text,
@@ -150,7 +159,7 @@ async def _safe_edit(
                     reply_markup=reply_markup,
                     disable_web_page_preview=disable_web_page_preview,
                 )
-                return
+                return True
         raise
 
 
@@ -653,8 +662,15 @@ async def cb_user_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with get_session_lock(f"up_ui:{tg_user.id}"):
         text, markup = await render_user_profile_for_user(tg_user, user)
-        await query.answer()
-        await _safe_edit(query, text, markup, context=context)
+        edited = await _safe_edit(
+            query,
+            text,
+            markup,
+            context=context,
+            answer_not_modified="✅ اطلاعات به‌روز است.",
+        )
+        if edited:
+            await query.answer()
 
 
 async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -683,16 +699,30 @@ async def cb_user_profile_actions(update: Update, context: ContextTypes.DEFAULT_
     if action == "home":
         async with get_session_lock(f"up_ui:{tg_user.id}"):
             text, markup = await render_user_profile_for_user(tg_user, user)
-            await query.answer()
-            await _safe_edit(query, text, markup, context=context)
+            edited = await _safe_edit(
+                query,
+                text,
+                markup,
+                context=context,
+                answer_not_modified="✅ اطلاعات به‌روز است.",
+            )
+            if edited:
+                await query.answer()
         return
 
     # ── ماموریت‌ها و دستاوردها ──
     if action == "missions":
         async with get_session_lock(f"up_ui:{tg_user.id}"):
-            await query.answer()
             text, kb = await render_missions_view(tg_user.id)
-            await _safe_edit(query, text, kb, context=context)
+            edited = await _safe_edit(
+                query,
+                text,
+                kb,
+                context=context,
+                answer_not_modified="✅ اطلاعات به‌روز است.",
+            )
+            if edited:
+                await query.answer()
         return
 
     if action == "mis_checkin":

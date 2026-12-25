@@ -454,14 +454,18 @@ async def cb_admin_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await query.answer("❌ شناسه نامعتبر", show_alert=True)
         return
-    await query.answer()
-    await render_admin_user(query, db_user_id)
+    await render_admin_user(query, db_user_id, answer_query=True)
 
 
-async def render_admin_user(query, db_user_id: int):
-    """نمایش کارت یک مشتری (بدون answer مجدد)"""
+async def render_admin_user(query, db_user_id: int, *, answer_query: bool = False):
+    """نمایش کارت یک مشتری (با مدیریت امن BadRequest: Message is not modified)"""
     user = await db.get_user_by_db_id(db_user_id)
     if not user:
+        if answer_query:
+            try:
+                await query.answer()
+            except Exception:
+                pass
         await query.edit_message_text(
             "❌ کاربر پیدا نشد", reply_markup=back_kb("admin_users_0")
         )
@@ -510,18 +514,32 @@ async def render_admin_user(query, db_user_id: int):
     ai_reply_on = await entitlements.is_feature_allowed(user["id"], "ai_reply")
     ai_prompt_on = await entitlements.is_feature_allowed(user["id"], "ai_prompt")
 
-    await query.edit_message_text(
-        base_text,
-        reply_markup=admin_user_kb(
-            user["telegram_id"],
-            bool(user.get("is_banned")),
-            PLANS,
-            has_ai_access=ai_reply_on,
-            user_id=user["id"],
-            has_ai_prompt_access=ai_prompt_on,
-        ),
-        parse_mode="HTML",
-    )
+    try:
+        await query.edit_message_text(
+            base_text,
+            reply_markup=admin_user_kb(
+                user["telegram_id"],
+                bool(user.get("is_banned")),
+                PLANS,
+                has_ai_access=ai_reply_on,
+                user_id=user["id"],
+                has_ai_prompt_access=ai_prompt_on,
+            ),
+            parse_mode="HTML",
+        )
+        if answer_query:
+            try:
+                await query.answer()
+            except Exception:
+                pass
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            try:
+                await query.answer("✅ اطلاعات به‌روز است.")
+            except Exception:
+                pass
+            return
+        raise
 
 
 async def cb_admin_grant(update: Update, context: ContextTypes.DEFAULT_TYPE):

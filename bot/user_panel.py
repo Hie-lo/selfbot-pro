@@ -16,6 +16,7 @@ import html
 import logging
 
 from telegram import InlineKeyboardMarkup
+from telegram.error import BadRequest
 from bot.ui_theme import styled_button
 from core.error_messages import humanize_error, humanize_toast
 
@@ -266,6 +267,18 @@ async def _edit(q, text: str, kb=None) -> None:
     try:
         await q.edit_message_text(text, reply_markup=kb, parse_mode="HTML",
                                   disable_web_page_preview=True)
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            try:
+                await q.answer("✅ اطلاعات به‌روز است.")
+            except Exception:
+                pass
+            return
+        logger.debug(f"edit failed: {e}")
+        try:
+            await q.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
     except Exception as e:                      # noqa: BLE001
         logger.debug(f"edit failed: {e}")
         try:

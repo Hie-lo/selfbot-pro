@@ -581,3 +581,156 @@ def test_phase26b_monitor_in_special_panel(monkeypatch):
 
     asyncio.run(run())
 
+
+def test_phase26c_hotfix_refresh_cancel_escape():
+    from telegram import InlineKeyboardMarkup, ReplyKeyboardRemove
+    from telegram.error import BadRequest
+    import bot.admin as admin_mod
+    import bot.handlers as handlers_mod
+    import bot.profile_editor as pf_mod
+    import bot.special as special_mod
+    import bot.user_panel as upnl_mod
+    import bot.user_profile as uprof_mod
+    from config import ADMIN_TELEGRAM_ID
+
+    class _NotModifiedQuery(_FakeQuery):
+        def __init__(self, data: str, uid: int = 1001):
+            super().__init__(data, uid)
+            self.edit_calls = 0
+
+        async def edit_message_text(self, text: str, **kwargs):
+            self.edit_calls += 1
+            if self.edit_calls >= 2:
+                raise BadRequest("Message is not modified")
+            self.edits.append((text, kwargs))
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(7301, "HotfixUser", "hf26c")
+        admin_u = await db.create_user(ADMIN_TELEGRAM_ID or 99999, "Adm", "adm")
+
+        sent_bot_msgs: list[dict] = []
+
+        async def _send_msg(chat_id, text="", reply_markup=None, **_kw):
+            sent_bot_msgs.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+            return SimpleNamespace(message_id=1000 + len(sent_bot_msgs))
+
+        fake_bot = SimpleNamespace(send_message=_send_msg, edit_message_text=AsyncMock())
+
+        # 1) Refreshing user_profile, up:missions, pf:open, admin_user_<id>, sp._edit, user_panel._edit:
+        #    succeeds on first load, and handles BadRequest("Message is not modified") without crashing!
+        q_up = _NotModifiedQuery("user_profile", 7301)
+        ctx = SimpleNamespace(user_data={}, bot=fake_bot)
+        await uprof_mod.cb_user_profile(SimpleNamespace(callback_query=q_up, effective_user=q_up.from_user), ctx)
+        await uprof_mod.cb_user_profile(SimpleNamespace(callback_query=q_up, effective_user=q_up.from_user), ctx)
+        assert q_up.answers[-1] == ("✅ اطلاعات به‌روز است.", False)
+
+        q_mis = _NotModifiedQuery("up:missions", 7301)
+        await uprof_mod.cb_user_profile_actions(SimpleNamespace(callback_query=q_mis, effective_user=q_mis.from_user), ctx)
+        await uprof_mod.cb_user_profile_actions(SimpleNamespace(callback_query=q_mis, effective_user=q_mis.from_user), ctx)
+        assert q_mis.answers[-1] == ("✅ اطلاعات به‌روز است.", False)
+
+        q_pf = _NotModifiedQuery("pf:open", 7301)
+        await pf_mod.cb_profile_editor(SimpleNamespace(callback_query=q_pf, effective_user=q_pf.from_user), ctx)
+        await pf_mod.cb_profile_editor(SimpleNamespace(callback_query=q_pf, effective_user=q_pf.from_user), ctx)
+        assert q_pf.answers[-1] == ("✅ اطلاعات به‌روز است.", False)
+
+        q_adm = _NotModifiedQuery(f"admin_user_{u['id']}", int(admin_u["telegram_id"]))
+        await admin_mod.cb_admin_user(SimpleNamespace(callback_query=q_adm, effective_user=q_adm.from_user), ctx)
+        await admin_mod.cb_admin_user(SimpleNamespace(callback_query=q_adm, effective_user=q_adm.from_user), ctx)
+        assert q_adm.answers[-1] == ("✅ اطلاعات به‌روز است.", False)
+
+        # special._edit & user_panel._edit do NOT send duplicate fallback message on Message is not modified
+        class _AlwaysSameQ(_FakeQuery):
+            async def edit_message_text(self, text: str, **kwargs):
+                raise BadRequest("Message is not modified")
+
+        q_sp_same = _AlwaysSameQ("sp:own", 7301)
+        q_sp_same.message.reply_text = AsyncMock()
+        await special_mod._edit(q_sp_same, "same text")
+        assert q_sp_same.answers[-1] == ("✅ اطلاعات به‌روز است.", False)
+        q_sp_same.message.reply_text.assert_not_awaited()
+
+        q_upnl_same = _AlwaysSameQ("u:card:1", 7301)
+        q_upnl_same.message.reply_text = AsyncMock()
+        await upnl_mod._edit(q_upnl_same, "same text")
+        assert q_upnl_same.answers[-1] == ("✅ اطلاعات به‌روز است.", False)
+        q_upnl_same.message.reply_text.assert_not_awaited()
+
+        # 2) Global ❌ انصراف & ❌ انصراف از انتخاب intercept even with NO awaiting_* keys!
+        for cancel_txt in (chat_picker.PICK_CANCEL_TEXT, "❌ انصراف از انتخاب"):
+            ctx_empty = SimpleNamespace(user_data={"keep_me": 1}, bot=fake_bot)
+            m_cancel = _FakeBotMsg(cancel_txt, 7301)
+            upd_c = SimpleNamespace(
+                message=m_cancel,
+                effective_message=m_cancel,
+                effective_user=SimpleNamespace(id=7301, first_name="HotfixUser", username="hf26c"),
+                effective_chat=SimpleNamespace(id=7301, type="private"),
+                callback_query=None,
+                inline_query=None,
+            )
+            with patch.object(handlers_mod.client_manager, "cleanup_pending", new=AsyncMock()):
+                await handlers_mod.handle_text_router(upd_c, ctx_empty)
+            assert len(m_cancel.replies) == 2
+            assert isinstance(m_cancel.replies[0][1]["reply_markup"], ReplyKeyboardRemove)
+            assert isinstance(m_cancel.replies[1][1]["reply_markup"], InlineKeyboardMarkup)
+            assert ctx_empty.user_data.get("keep_me") == 1
+
+        # 3) dismiss_reply_picker sends real ReplyKeyboardRemove() and tolerates errors
+        sent_before = len(sent_bot_msgs)
+        assert await chat_picker.dismiss_reply_picker(fake_bot, 7301) is True
+        assert isinstance(sent_bot_msgs[-1]["reply_markup"], ReplyKeyboardRemove)
+        assert len(sent_bot_msgs) == sent_before + 1
+
+        bad_bot = SimpleNamespace(send_message=AsyncMock(side_effect=RuntimeError("net err")))
+        assert await chat_picker.dismiss_reply_picker(bad_bot, 7301) is False
+
+        # 4) /cancel and ban_gate + /start escape hatches from active awaiting_*/picker state
+        ctx_c = SimpleNamespace(
+            user_data={"awaiting_mon_source": True, "mon_picker_open": True, "ae_input": {"k": 1}},
+            bot=fake_bot,
+        )
+        m_slash_c = _FakeBotMsg("/cancel", 7301)
+        upd_sc = SimpleNamespace(
+            message=m_slash_c,
+            effective_message=m_slash_c,
+            effective_user=SimpleNamespace(id=7301, first_name="HotfixUser", username="hf26c"),
+            effective_chat=SimpleNamespace(id=7301, type="private"),
+            callback_query=None,
+            inline_query=None,
+        )
+        with patch.object(handlers_mod.client_manager, "cleanup_pending", new=AsyncMock()):
+            await handlers_mod.ban_gate(upd_sc, ctx_c)
+            await handlers_mod.cmd_cancel(upd_sc, ctx_c)
+        assert ctx_c.user_data == {}
+        assert isinstance(m_slash_c.replies[0][1]["reply_markup"], ReplyKeyboardRemove)
+        assert isinstance(m_slash_c.replies[1][1]["reply_markup"], InlineKeyboardMarkup)
+
+        # ban_gate -> cmd_start dismisses ReplyKeyboardMarkup via dismiss_reply_picker
+        ctx_s = SimpleNamespace(
+            user_data={"awaiting_joiner_dest": True, "joiner_picker_open": True},
+            bot=fake_bot,
+            args=[],
+        )
+        m_slash_s = _FakeBotMsg("/start", 7301)
+        upd_ss = SimpleNamespace(
+            message=m_slash_s,
+            effective_message=m_slash_s,
+            effective_user=SimpleNamespace(id=7301, first_name="HotfixUser", username="hf26c"),
+            effective_chat=SimpleNamespace(id=7301, type="private"),
+            callback_query=None,
+            inline_query=None,
+        )
+        sent_before_s = len(sent_bot_msgs)
+        await handlers_mod.ban_gate(upd_ss, ctx_s)
+        await handlers_mod.cmd_start(upd_ss, ctx_s)
+        assert "awaiting_joiner_dest" not in ctx_s.user_data
+        assert "joiner_picker_open" not in ctx_s.user_data
+        assert "_dismiss_picker_on_cmd" not in ctx_s.user_data
+        assert len(sent_bot_msgs) == sent_before_s + 1
+        assert isinstance(sent_bot_msgs[-1]["reply_markup"], ReplyKeyboardRemove)
+        assert isinstance(m_slash_s.replies[-1][1]["reply_markup"], InlineKeyboardMarkup)
+
+    asyncio.run(run())
+
+

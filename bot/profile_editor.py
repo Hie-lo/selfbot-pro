@@ -373,7 +373,8 @@ async def _safe_edit(
     reply_markup: InlineKeyboardMarkup | None,
     *,
     context: ContextTypes.DEFAULT_TYPE | None = None,
-) -> None:
+    answer_not_modified: str | None = None,
+) -> bool:
     try:
         await query.edit_message_text(
             text,
@@ -381,10 +382,18 @@ async def _safe_edit(
             reply_markup=reply_markup,
             disable_web_page_preview=True,
         )
+        return True
     except BadRequest as exc:
         low = str(exc).lower()
         if "not modified" in low:
-            return
+            if answer_not_modified:
+                try:
+                    await query.answer(answer_not_modified)
+                except Exception:
+                    pass
+            return False
+        if "message to edit not found" in low:
+            return False
         if "no text in the message" in low or "there is no text" in low or "message can't be edited" in low:
             msg = getattr(query, "message", None)
             chat_id = getattr(getattr(msg, "chat", None), "id", None) or getattr(getattr(query, "from_user", None), "id", None)
@@ -409,7 +418,7 @@ async def _safe_edit(
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
-            return
+            return True
         raise
 
 
@@ -550,8 +559,15 @@ async def cb_profile_editor(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         user = await ensure_seeded_nickname(from_user, user)
         banner, u_fresh = await _maybe_claim_bonus_banner(uid, bot=getattr(context, "bot", None))
         txt, kb = await _render_live_profile_editor(u_fresh or user, bonus_banner=banner)
-        await query.answer()
-        await _safe_edit(query, txt, kb, context=context)
+        edited = await _safe_edit(
+            query,
+            txt,
+            kb,
+            context=context,
+            answer_not_modified="✅ اطلاعات به‌روز است.",
+        )
+        if edited:
+            await query.answer()
         return
 
     # ── انتخاب جنسیت سریع پس از /start (`pf:sg:m|f|skip`) ──

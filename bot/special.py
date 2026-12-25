@@ -28,6 +28,7 @@ import html
 import logging
 
 from telegram import InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from bot.ui_theme import styled_button
@@ -274,6 +275,19 @@ async def _edit(query, text: str, kb=None) -> None:
         await query.edit_message_text(text, reply_markup=kb,
                                       parse_mode="HTML",
                                       disable_web_page_preview=True)
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            try:
+                await query.answer("✅ اطلاعات به‌روز است.")
+            except Exception:
+                pass
+            return
+        logger.debug(f"sp edit failed: {e}")
+        try:
+            await query.message.reply_text(text, reply_markup=kb,
+                                           parse_mode="HTML")
+        except Exception:
+            pass
     except Exception as e:                          # noqa: BLE001
         logger.debug(f"sp edit failed: {e}")
         try:
