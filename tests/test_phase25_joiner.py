@@ -341,6 +341,7 @@ def test_joiner_plugin_execution_fresh_cache_and_timeouts():
             patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
             patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
             patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod, "POST_VERIFY_CHECK_SECONDS", 0.0),
             patch.object(runtime, "notify_user", side_effect=_fake_notify),
         ):
             # 1) Non-bot chat rejected cleanly without setting cooldown
@@ -416,7 +417,7 @@ def test_joiner_plugin_execution_fresh_cache_and_timeouts():
                 if isinstance(req, CheckChatInviteRequest):
                     raise AssertionError("CheckChatInviteRequest must NOT be called")
                 if isinstance(req, ImportChatInviteRequest) and req.hash == "OkBeforeFW11":
-                    return SimpleNamespace(chats=[_mk_channel(701, "OK1", access_hash=7010)])
+                    return SimpleNamespace(chats=[_mk_channel(701, "OK1", access_hash=7010, left=False)])
                 if isinstance(req, ImportChatInviteRequest) and req.hash == "HitsFloodWait":
                     fl_count[0] += 1
                     raise FloodWaitError(request=req, capture=900)
@@ -1017,6 +1018,7 @@ def test_phase25c_invite_already_left_true_titles_and_callback_answer():
             patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
             patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
             patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod, "POST_VERIFY_CHECK_SECONDS", 0.0),
             patch.object(runtime, "notify_user", side_effect=_fake_notify),
         ):
             await cmd_fn(ev)
@@ -1166,6 +1168,7 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
             patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
             patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
             patch.object(joiner_mod, "CAPTURE_WINDOW_SECONDS", 0.0),
+            patch.object(joiner_mod, "POST_VERIFY_CHECK_SECONDS", 0.0),
             patch.object(plugin, "_wait_or_cancel", side_effect=_fake_sleep),
             patch.object(runtime, "notify_user", side_effect=_fake_notify),
         ):
@@ -1403,6 +1406,7 @@ def test_phase25e_5min_flood_auto_wait_cancel_and_report_blocklist():
             patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
             patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
             patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod, "POST_VERIFY_CHECK_SECONDS", 0.0),
             patch.object(plugin, "_wait_or_cancel", side_effect=_fake_wait),
             patch.object(db, "create_joiner_scheduled_leaves", side_effect=_spy_create),
             patch.object(runtime, "notify_user", side_effect=_fake_notify),
@@ -1498,5 +1502,295 @@ def test_phase25e_5min_flood_auto_wait_cancel_and_report_blocklist():
         ev_can_live.delete.assert_awaited_once()
         assert await db.count_pending_joiner_leaves(u["id"]) == 0
         assert any("عملیات در حال انتظار جوینر لغو شد" in n for n in notices)
+
+    asyncio.run(run())
+
+
+def test_phase25f_stale_leave_cancel_multi_round_antiloop_dedup_and_entities():
+    """
+    Phase 25F:
+      1) Stale pending leaves for same source_bot_id / peer_ids are cancelled on run start.
+      2) Multi-round edited message recovery: Round 1 hits FloodWait(300) + incomplete answer + edits message to 2 remaining links;
+         Round 2 edits status, joins 2 remaining links, clicks verify, receives & auto-saves video, schedules all unique leaves AFTER Round 2.
+      3) Zero-progress anti-loop guard stops cleanly without spinning past MAX_VERIFY_ROUNDS.
+      4) Strict newly_joined dedup, left=True / ChannelForbidden exclusion, and '> 5' title overflow ('و 2 مورد دیگر').
+      5) Merges URL buttons + MessageEntityTextUrl / MessageEntityUrl join links in text.
+    """
+    from telethon.tl.types.messages import BotCallbackAnswer
+
+    # --- 5) Merge button + text entity links ---
+    txt_ent = "عضو کانال دوم هم شوید: https://t.me/EntityPubTwo"
+    ent_msg = SimpleNamespace(
+        message=txt_ent,
+        entities=[
+            tl_types.MessageEntityTextUrl(offset=0, length=4, url="https://t.me/+EntityInvHash1"),
+            tl_types.MessageEntityUrl(offset=txt_ent.index("https://"), length=len("https://t.me/EntityPubTwo")),
+        ],
+        reply_markup=_mk_markup(
+            [_mk_url_btn("دکمه اول", "https://t.me/BtnChanOne")],
+            [_mk_cb_btn("تایید", b"ok")],
+        ),
+    )
+    merged_links, merged_verify = parse_joiner_buttons(ent_msg)
+    assert merged_links == [
+        ("public", "BtnChanOne"),
+        ("invite", "EntityInvHash1"),
+        ("public", "EntityPubTwo"),
+    ]
+    assert merged_verify == {"kind": "callback", "row": 1, "col": 0, "label": "تایید"}
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8951, "MultiRoundUser", "mru")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        await db.set_feature(u["id"], "joiner", True, {"auto_save": True})
+
+        bot_chat = SimpleNamespace(id=2020, bot=True, username="MultiBot", first_name="MultiBot")
+        notices: list[str] = []
+
+        async def _fake_notify(_tg, txt, **_kw):
+            notices.append(txt)
+            return True
+
+        # --- 1) Seed stale pending leaves for bot 2020 + unrelated bot 9999 ---
+        past_due = datetime.now(timezone.utc) - timedelta(minutes=1)
+        await db.create_joiner_scheduled_leaves(
+            u["id"],
+            8951,
+            [{"peer_id": 2001, "access_hash": 1, "peer_type": "channel", "title": "StaleFromBot2020"}],
+            past_due,
+            source_bot_id=2020,
+        )
+        await db.create_joiner_scheduled_leaves(
+            u["id"],
+            8951,
+            [{"peer_id": 9998, "access_hash": 9, "peer_type": "channel", "title": "OtherBotChan"}],
+            past_due,
+            source_bot_id=9999,
+        )
+
+        # --- 2) Multi-round run: Round 1 (5 joined + FloodWait 300), Verify edits target_msg down to 2 links; Round 2 joins 2 + saves video ---
+        r1_links = [
+            _mk_url_btn(f"C{i}", f"https://t.me/+R1Hash00{i}") if i != 5 else _mk_url_btn("C5", "https://t.me/+R1Flood5")
+            for i in range(1, 8)
+        ]
+        r2_markup = _mk_markup(
+            [_mk_url_btn("Rem1", "https://t.me/+R2Hash008"), _mk_url_btn("Rem2", "https://t.me/+R2Hash009")],
+            [_mk_cb_btn("تایید نهایی", b"v2")],
+        )
+        edited_target_ref = tl_types.Message(
+            id=700,
+            peer_id=tl_types.PeerUser(2020),
+            date=datetime.now(timezone.utc),
+            message="هنوز عضو ۲ کانال زیر نشده‌اید",
+            reply_markup=r2_markup,
+        )
+
+        flood_seen = [False]
+        click_round = [0]
+        handlers_attached: list = []
+
+        class _MultiClient:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8951)
+
+            def add_event_handler(self, fn, ev):
+                if getattr(ev, "outgoing", False):
+                    self._h = (fn, ev)
+                else:
+                    handlers_attached.append(fn)
+
+            def remove_event_handler(self, fn):
+                if fn in handlers_attached:
+                    handlers_attached.remove(fn)
+
+            async def get_messages(self, _chat, ids=None):
+                if ids == 700 and click_round[0] >= 1:
+                    return edited_target_ref
+                return None
+
+            async def __call__(self, req):
+                if isinstance(req, ImportChatInviteRequest):
+                    h = req.hash
+                    if h == "R1Flood5" and not flood_seen[0]:
+                        flood_seen[0] = True
+                        # Prove stale leaves for bot 2020 were ALREADY cancelled BEFORE waiting!
+                        assert await db.count_pending_joiner_leaves(u["id"]) == 1  # only bot 9999 remains
+                        raise FloodWaitError(request=req, capture=300)
+                    if h == "R1Flood5":
+                        # Include duplicate + forbidden + left=True chats to test strict filtering & dedup!
+                        return SimpleNamespace(chats=[
+                            tl_types.ChannelForbidden(id=2005, access_hash=5, title="Forb"),
+                            _mk_channel(2005, "LeftStub", access_hash=5, left=True),
+                            _mk_channel(2005, "Chan5", access_hash=5, left=False),
+                        ])
+                    num = int(h[-1])
+                    return SimpleNamespace(
+                        chats=[_mk_channel(2000 + num, f"Chan{num}", access_hash=num, left=False)]
+                    )
+                raise AssertionError(f"Unexpected request: {req!r}")
+
+        async def _verify_multi(*_a, **_kw):
+            click_round[0] += 1
+            if click_round[0] == 1:
+                return BotCallbackAnswer(cache_time=0, message="هنوز عضو همهٔ کانال‌های لازم نشده‌اید")
+            # Round 2 verify triggers video delivery!
+            vid_msg = SimpleNamespace(
+                id=705,
+                media=tl_types.MessageMediaDocument(
+                    document=tl_types.Document(
+                        id=77, access_hash=88, file_reference=b"r", date=datetime.now(timezone.utc),
+                        mime_type="video/mp4", size=1024, dc_id=1, attributes=[],
+                    )
+                ),
+                sticker=None,
+                text="فیلم ارسالی ربات",
+            )
+            for fn in list(handlers_attached):
+                await fn(SimpleNamespace(message=vid_msg))
+            return BotCallbackAnswer(cache_time=0, message="✅ فایل ارسال شد")
+
+        msg_multi = SimpleNamespace(
+            id=700,
+            out=False,
+            reply_markup=_mk_markup(r1_links, [_mk_cb_btn("تایید", b"v1")]),
+            click=AsyncMock(side_effect=_verify_multi),
+        )
+        ev_multi = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=701,
+            chat_id=2020,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت 6"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=msg_multi),
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+        # Attach click handler on edited_target_ref too (since Round 2 switches current_target_msg = edited_target_ref!)
+        edited_wrap = SimpleNamespace(
+            id=edited_target_ref.id,
+            out=False,
+            message=edited_target_ref.message,
+            reply_markup=edited_target_ref.reply_markup,
+            click=msg_multi.click,
+        )
+
+        cli_m = _MultiClient()
+        cli_m.get_messages = AsyncMock(side_effect=lambda _c, ids=None: edited_wrap if (ids == 700 and click_round[0] >= 1) else None)
+        pl_m = JoinerPlugin(cli_m, u["id"])
+        await pl_m.start()
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod, "CAPTURE_WINDOW_SECONDS", 0.05),
+            patch.object(joiner_mod, "CAPTURE_IDLE_SECONDS", 0.01),
+            patch.object(joiner_mod, "POST_VERIFY_CHECK_SECONDS", 0.05),
+            patch.object(pl_m, "_wait_or_cancel", new=AsyncMock(return_value=False)),
+            patch.object(pl_m, "_save_captured_media", new=AsyncMock(return_value=(1, 0))) as save_mock,
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            await cli_m._h[0](ev_multi)
+
+        assert click_round[0] == 2
+        save_mock.assert_awaited_once()
+        ev_multi.delete.assert_awaited_once()
+        edits_m = [c.args[0] for c in ev_multi.edit.await_args_list]
+        assert any("🔄 2 لینک باقی‌مانده پیدا شد؛ ادامه عضویت (مرحله 2)" in txt for txt in edits_m)
+
+        rep_m = notices[-1]
+        #Wait: 7 links in Round 1 + 2 links in Round 2 = 9 unique channels -> 5 shown + "و 4 مورد دیگر"!
+        assert "عضویت جدید: <b>9</b>" in rep_m
+        assert "و 4 مورد دیگر" in rep_m
+        assert "🔄 تکمیل عضویت در 2 مرحله انجام شد." in rep_m
+        assert "<b>1</b> ذخیره شد" in rep_m
+        _assert_ui_clean(rep_m, None, "phase25f_multi_report")
+
+        # Verify all 9 from bot 2020 (+ 1 from unrelated bot 9999) are pending
+        async with db._session() as s:
+            rows_m = list(
+                (await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"], JoinerScheduledLeave.status == "pending")))
+                .scalars()
+                .all()
+            )
+        assert {int(r.peer_id) for r in rows_m if r.source_bot_id == 2020} == {2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009}
+
+        # --- 3) Zero-progress anti-loop guard + dedup of duplicate peer_id + >5 title cap check ---
+        notices.clear()
+        await db.cancel_pending_joiner_leaves(u["id"])
+        spin_clicks = [0]
+
+        class _SpinClient:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8951)
+
+            def add_event_handler(self, fn, ev):
+                if getattr(ev, "outgoing", False):
+                    self._h = (fn, ev)
+
+            async def get_messages(self, _c, ids=None):
+                return spin_msg
+
+            async def __call__(self, req):
+                if isinstance(req, ImportChatInviteRequest):
+                    raise UserAlreadyParticipantError(request=req)
+                raise AssertionError(req)
+
+        spin_msg = SimpleNamespace(
+            id=800,
+            out=False,
+            reply_markup=_mk_markup(
+                [_mk_url_btn("S1", "https://t.me/+SpinHash111")],
+                [_mk_cb_btn("تایید", b"ok")],
+            ),
+            click=AsyncMock(side_effect=lambda *_a, **_k: (spin_clicks.__setitem__(0, spin_clicks[0] + 1) or BotCallbackAnswer(cache_time=0, message="هنوز عضو نشده‌اید"))),
+        )
+        ev_spin = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=801,
+            chat_id=2020,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=spin_msg),
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+        cli_sp = _SpinClient()
+        pl_sp = JoinerPlugin(cli_sp, u["id"])
+        await pl_sp.start()
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(joiner_mod, "POST_VERIFY_CHECK_SECONDS", 0.0),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            await cli_sp._h[0](ev_spin)
+
+        # Breaks cleanly after round 2 (zero progress with identical links!) -> never hits round 3!
+        assert spin_clicks[0] == 2
+
+        # Direct _join_targets_safely dedup test
+        dup_links = [("invite", "DupA"), ("invite", "DupB")]
+        pl_sp.client = AsyncMock(
+            return_value=SimpleNamespace(chats=[_mk_channel(3001, "DupCh", access_hash=1, left=False)])
+        )
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+        ):
+            dup_res = await pl_sp._join_targets_safely(dup_links)
+        assert len(dup_res["newly_joined"]) == 1
 
     asyncio.run(run())

@@ -59,6 +59,8 @@ JOIN_DELAY_MAX: float = 4.5
 MAX_AUTO_WAIT_FLOOD_SECONDS: int = 600
 MAX_TOTAL_FLOOD_WAIT_SECONDS: int = 900
 MAX_FLOOD_RETRIES_PER_TARGET: int = 3
+MAX_VERIFY_ROUNDS: int = 3
+POST_VERIFY_CHECK_SECONDS: float = 4.0
 MAX_JOIN_LINKS_PER_RUN: int = 10
 DEFAULT_LEAVE_MINUTES: int = 4
 MIN_LEAVE_MINUTES: int = 1
@@ -148,6 +150,18 @@ def _is_non_verify_label(label: str) -> bool:
     norm = " ".join(str(label or "").lower().split())
     return any(kw in norm for kw in _NON_VERIFY_KEYWORDS)
 
+
+_INCOMPLETE_ANSWER_KWS: tuple[str, ...] = (
+    "هنوز",
+    "عضو",
+    "نشده",
+    "باقی",
+    "کامل",
+    "not joined",
+    "must join",
+    "subscribe",
+)
+
 _USAGE_HINT = (
     "💡 <b>راهنمای جوینر خودکار:</b>\n"
     "• <code>.جوینر</code> — عضویت و زدن دکمه تایید در پی‌وی ربات\n"
@@ -226,11 +240,38 @@ def _has_inline_rows(msg) -> bool:
     return bool(getattr(rm, "rows", None))
 
 
+def _classify_join_url(url: str, bot_uname_lower: str = "") -> tuple[str, str] | None:
+    """طبقه‌بندی لینک تلگرام به `invite` / `start` / `public` یا `None` در صورت غیرمجازبودن."""
+    u = str(url or "").strip()
+    if not u:
+        return None
+    if u.lower().startswith(("t.me/", "telegram.me/")):
+        u = "https://" + u
+
+    m_inv = _INVITE_URL_RE.match(u) or _TG_INVITE_RE.match(u)
+    if m_inv:
+        return ("invite", m_inv.group(1))
+
+    same_start = _extract_same_bot_start(u, bot_uname_lower)
+    if same_start is not None:
+        return ("start", same_start)
+
+    m_pub = _PUBLIC_URL_RE.match(u) or _TG_RESOLVE_RE.match(u)
+    if m_pub:
+        uname = m_pub.group(1)
+        low = uname.lower()
+        if low in _RESERVED_TG_PATHS or (bot_uname_lower and low == bot_uname_lower):
+            return None
+        return ("public", uname)
+
+    return None
+
+
 def parse_joiner_buttons(
     msg,
     bot_username: str | None = None,
 ) -> tuple[list[tuple[str, str]], dict | None]:
-    """استخراج امن لینک‌های عضویت کانال/گروه و دکمه‌ی تایید از پیام دکمه‌دار."""
+    """استخراج امن لینک‌های عضویت (دکمه‌ها + لینک‌های متنی پیام) و دکمه‌ی تایید."""
     bot_uname_lower = (bot_username or "").strip().lstrip("@").lower()
     rm = getattr(msg, "reply_markup", None)
     if isinstance(rm, tl_types.ReplyKeyboardMarkup):
@@ -242,6 +283,19 @@ def parse_joiner_buttons(
     seen_public: set[str] = set()
     verify_candidates: list[dict] = []
 
+    def _append_join_target(kind: str, ref: str) -> None:
+        if len(join_targets) >= MAX_JOIN_LINKS_PER_RUN:
+            return
+        if kind == "invite":
+            if ref not in seen_invites:
+                seen_invites.add(ref)
+                join_targets.append(("invite", ref))
+        elif kind == "public":
+            low = ref.lower()
+            if low not in seen_public:
+                seen_public.add(low)
+                join_targets.append(("public", ref))
+
     for r_idx, row in enumerate(rows):
         btns = getattr(row, "buttons", None) or []
         for b_idx, btn in enumerate(btns):
@@ -250,36 +304,20 @@ def parse_joiner_buttons(
             data = getattr(btn, "data", None)
 
             if isinstance(url, str) and url.strip():
-                u = url.strip()
-                m_inv = _INVITE_URL_RE.match(u) or _TG_INVITE_RE.match(u)
-                if m_inv:
-                    inv_hash = m_inv.group(1)
-                    if inv_hash not in seen_invites and len(join_targets) < MAX_JOIN_LINKS_PER_RUN:
-                        seen_invites.add(inv_hash)
-                        join_targets.append(("invite", inv_hash))
+                classified = _classify_join_url(url, bot_uname_lower)
+                if classified is None:
                     continue
-
-                same_start = _extract_same_bot_start(u, bot_uname_lower)
-                if same_start is not None:
+                ckind, cval = classified
+                if ckind == "start":
                     verify_candidates.append({
                         "kind": "start",
                         "row": r_idx,
                         "col": b_idx,
                         "label": label,
-                        "payload": same_start,
+                        "payload": cval,
                     })
-                    continue
-
-                m_pub = _PUBLIC_URL_RE.match(u) or _TG_RESOLVE_RE.match(u)
-                if m_pub:
-                    uname = m_pub.group(1)
-                    low = uname.lower()
-                    if low in _RESERVED_TG_PATHS or (bot_uname_lower and low == bot_uname_lower):
-                        continue
-                    if low not in seen_public and len(join_targets) < MAX_JOIN_LINKS_PER_RUN:
-                        seen_public.add(low)
-                        join_targets.append(("public", uname))
-                    continue
+                else:
+                    _append_join_target(ckind, cval)
 
             elif data is not None:
                 verify_candidates.append({
@@ -288,6 +326,32 @@ def parse_joiner_buttons(
                     "col": b_idx,
                     "label": label,
                 })
+
+    # استخراج مکمل از لینک‌های داخل متن پیام (MessageEntityTextUrl / MessageEntityUrl)
+    entities = getattr(msg, "entities", None) or []
+    if entities and len(join_targets) < MAX_JOIN_LINKS_PER_RUN:
+        msg_text = str(
+            getattr(msg, "message", None)
+            or getattr(msg, "raw_text", None)
+            or getattr(msg, "text", None)
+            or ""
+        )
+        raw_u16 = msg_text.encode("utf-16-le") if msg_text else b""
+        for ent in entities:
+            if len(join_targets) >= MAX_JOIN_LINKS_PER_RUN:
+                break
+            ent_url = getattr(ent, "url", None)
+            if not isinstance(ent_url, str) or not ent_url.strip():
+                if isinstance(ent, tl_types.MessageEntityUrl) and raw_u16:
+                    off = int(getattr(ent, "offset", 0) or 0)
+                    ln = int(getattr(ent, "length", 0) or 0)
+                    if off >= 0 and ln > 0:
+                        ent_url = raw_u16[off * 2 : (off + ln) * 2].decode("utf-16-le", errors="ignore").strip()
+            if not isinstance(ent_url, str) or not ent_url.strip():
+                continue
+            classified = _classify_join_url(ent_url, bot_uname_lower)
+            if classified and classified[0] in ("invite", "public"):
+                _append_join_target(classified[0], classified[1])
 
     filtered_candidates = [
         cand for cand in verify_candidates if not _is_non_verify_label(cand["label"])
@@ -430,23 +494,45 @@ class JoinerPlugin(BasePlugin):
         self,
         join_targets: list[tuple[str, str]],
         status_cb=None,
+        *,
+        initial_flood_slept: int = 0,
     ) -> dict:
         """اجرای عضویت‌ها با تاخیر انسانی، صبر خودکار قابل‌لغو در FloodWait و ضدتکرار."""
         newly_joined: list[dict] = []
+        seen_joined_ids: set[int] = set()
         already_member_count = 0
         already_titles: list[str] = []
+        already_peer_ids: list[int] = []
         requested_count = 0
         skipped_count = 0
         flood_wait_sec: int | None = None
-        total_flood_slept = 0
+        total_flood_slept = int(initial_flood_slept)
         channels_full = False
         cancelled_by_user = False
 
-        def _record_already_title(obj) -> None:
-            if len(already_titles) >= 5 or obj is None:
+        def _append_newly_joined(item: dict) -> bool:
+            pid = abs(int(item.get("peer_id") or 0))
+            if pid <= 0 or pid in seen_joined_ids:
+                return False
+            seen_joined_ids.add(pid)
+            newly_joined.append(item)
+            return True
+
+        def _record_already(obj) -> None:
+            if obj is None:
+                return
+            raw_id = getattr(obj, "id", None)
+            if raw_id is not None:
+                try:
+                    pid = abs(int(raw_id))
+                    if pid > 0 and pid not in already_peer_ids:
+                        already_peer_ids.append(pid)
+                except Exception:
+                    pass
+            if len(already_titles) >= 5:
                 return
             t_raw = str(getattr(obj, "title", None) or "").strip()
-            if t_raw:
+            if t_raw and t_raw[:48] not in already_titles:
                 already_titles.append(t_raw[:48])
 
         for idx, (kind, ref) in enumerate(join_targets):
@@ -475,19 +561,15 @@ class JoinerPlugin(BasePlugin):
                             ch for ch in chats
                             if not isinstance(ch, (tl_types.ChannelForbidden, tl_types.ChatForbidden))
                             and getattr(ch, "id", None) is not None
+                            and getattr(ch, "left", None) is not True
                         ]
-                        picked = next(
-                            (ch for ch in valid_chats if getattr(ch, "left", None) is not True),
-                            None,
-                        )
-                        if picked is None and valid_chats:
-                            picked = valid_chats[0]
+                        picked = valid_chats[0] if valid_chats else None
 
                         if picked is not None:
                             ah = getattr(picked, "access_hash", None)
                             ptype = "channel" if ah is not None else "chat"
                             picked_title = str(getattr(picked, "title", "") or "")[:128]
-                            newly_joined.append({
+                            added = _append_newly_joined({
                                 "peer_id": abs(int(picked.id)),
                                 "access_hash": int(ah) if ah is not None else None,
                                 "peer_type": ptype,
@@ -495,11 +577,12 @@ class JoinerPlugin(BasePlugin):
                             })
                             self.logger.info(
                                 f"Joiner target kind={kind} chat_id={getattr(picked, 'id', None)} "
-                                f"title={picked_title[:48]!r} left={getattr(picked, 'left', None)} outcome=joined"
+                                f"title={picked_title[:48]!r} left={getattr(picked, 'left', None)} "
+                                f"outcome={'joined' if added else 'joined_dup'}"
                             )
                         else:
                             self.logger.info(
-                                f"Joiner target kind={kind} chat_id=None title='' left=None outcome=joined_no_chat"
+                                f"Joiner target kind={kind} chat_id=None title='' left=None outcome=joined_no_valid_chat"
                             )
                         break
 
@@ -541,13 +624,13 @@ class JoinerPlugin(BasePlugin):
                             f"Joiner target kind={kind} chat_id={getattr(fresh, 'id', None)} "
                             f"title={fresh_title!r} left={fresh_left} outcome=already_member"
                         )
-                        _record_already_title(fresh)
+                        _record_already(fresh)
                         already_member_count += 1
                         break
 
                     await self.client(JoinChannelRequest(fresh))
                     fresh_ah = getattr(fresh, "access_hash", None)
-                    newly_joined.append({
+                    _append_newly_joined({
                         "peer_id": abs(int(fresh.id)),
                         "access_hash": int(fresh_ah) if fresh_ah is not None else None,
                         "peer_type": "channel",
@@ -560,7 +643,7 @@ class JoinerPlugin(BasePlugin):
                     break
 
                 except UserAlreadyParticipantError:
-                    _record_already_title(cur_chat)
+                    _record_already(cur_chat)
                     self.logger.info(
                         f"Joiner target kind={kind} chat_id={getattr(cur_chat, 'id', None)} "
                         f"title={str(getattr(cur_chat, 'title', '') or '')[:48]!r} "
@@ -626,9 +709,13 @@ class JoinerPlugin(BasePlugin):
                         if status_cb is not None:
                             await status_cb("⏳ در حال ادامه عملیات جوینر...")
                         continue
-                    self.logger.info(
-                        f"Joiner target kind={kind} wait={wait_sec}s total_slept={total_flood_slept}s "
-                        f"retries={retries_for_target} outcome=flood_abort"
+                    self.logger.warning(
+                        "joiner flood_abort user_id=%s kind=%s wait=%ss total_slept=%ss retries=%s",
+                        self.user_id,
+                        kind,
+                        wait_sec,
+                        total_flood_slept,
+                        retries_for_target,
                     )
                     flood_wait_sec = wait_sec
                     abort_outer = True
@@ -647,6 +734,7 @@ class JoinerPlugin(BasePlugin):
             "newly_joined": newly_joined,
             "already_member_count": already_member_count,
             "already_titles": already_titles,
+            "already_peer_ids": already_peer_ids,
             "requested_count": requested_count,
             "skipped_count": skipped_count,
             "flood_wait_sec": flood_wait_sec,
@@ -857,37 +945,96 @@ class JoinerPlugin(BasePlugin):
                     pass
 
             try:
-                await _set_status_msg(f"⏳ در حال انجام عملیات جوینر ({len(join_targets)} لینک)...")
-
-                join_res = await self._join_targets_safely(join_targets, status_cb=_set_status_msg)
-                newly_joined = join_res["newly_joined"]
-                already_cnt = join_res["already_member_count"]
-                already_titles = join_res.get("already_titles") or []
-                req_cnt = join_res["requested_count"]
-                skipped_cnt = join_res["skipped_count"]
-                flood_wait_sec = join_res["flood_wait_sec"]
-                total_flood_slept = int(join_res.get("total_flood_slept") or 0)
-                channels_full = join_res["channels_full"]
-                cancelled_by_user = bool(join_res.get("cancelled_by_user", False))
-
-                if cancelled_by_user:
-                    await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
-                    return
-
                 bot_chat_id = int(getattr(chat, "id", 0) or getattr(event, "chat_id", 0) or 0)
                 owner_tg = await self._resolve_owner_tg()
+                if bot_chat_id:
+                    try:
+                        cancelled_stale = await db.cancel_pending_joiner_leaves_for_bot(
+                            self.user_id, bot_chat_id
+                        )
+                        if cancelled_stale:
+                            self.logger.warning(
+                                "joiner cancelled_stale_leaves user_id=%s bot_id=%s count=%s",
+                                self.user_id,
+                                bot_chat_id,
+                                cancelled_stale,
+                            )
+                    except Exception:
+                        pass
 
-                # بررسی auto_save و اجرای دکمه‌ی تایید
                 feat_entry = await db.get_feature_entry(self.user_id, "joiner")
                 auto_save = bool(((feat_entry or {}).get("config_json") or {}).get("auto_save", False))
+
+                all_newly_joined: list[dict] = []
+                seen_all_pids: set[int] = set()
+                all_already_cnt = 0
+                all_already_titles: list[str] = []
+                all_req_cnt = 0
+                all_skipped_cnt = 0
+                total_flood_slept = 0
+                flood_wait_sec: int | None = None
+                channels_full = False
+                cancelled_by_user = False
 
                 verify_status = ""
                 verify_answer = ""
                 verify_executed = False
+                captured_media: list = []
                 saved_media = 0
                 skipped_media = 0
+                rounds_completed = 0
 
-                if flood_wait_sec is None and verify_btn is not None:
+                current_links = list(join_targets)
+                current_verify = verify_btn
+                current_target_msg = target_msg
+                prev_links_key: tuple[tuple[str, str], ...] | None = None
+                round_num = 1
+
+                await _set_status_msg(f"⏳ در حال انجام عملیات جوینر ({len(current_links)} لینک)...")
+
+                while True:
+                    rounds_completed = round_num
+                    round_newly_count = 0
+
+                    if current_links:
+                        join_res = await self._join_targets_safely(
+                            current_links,
+                            status_cb=_set_status_msg,
+                            initial_flood_slept=total_flood_slept,
+                        )
+                        for item in join_res["newly_joined"]:
+                            pid = abs(int(item.get("peer_id") or 0))
+                            if pid > 0 and pid not in seen_all_pids:
+                                seen_all_pids.add(pid)
+                                all_newly_joined.append(item)
+                                round_newly_count += 1
+                        all_already_cnt += int(join_res["already_member_count"] or 0)
+                        for t_item in (join_res.get("already_titles") or []):
+                            if len(all_already_titles) < 5 and t_item not in all_already_titles:
+                                all_already_titles.append(t_item)
+                        all_req_cnt += int(join_res["requested_count"] or 0)
+                        all_skipped_cnt += int(join_res["skipped_count"] or 0)
+                        flood_wait_sec = join_res["flood_wait_sec"]
+                        total_flood_slept = int(join_res.get("total_flood_slept") or total_flood_slept)
+                        channels_full = channels_full or bool(join_res["channels_full"])
+                        cancelled_by_user = bool(join_res.get("cancelled_by_user", False))
+
+                        known_pids = [item["peer_id"] for item in join_res["newly_joined"]] + list(
+                            join_res.get("already_peer_ids") or []
+                        )
+                        if known_pids:
+                            try:
+                                await db.cancel_pending_joiner_leaves_for_peers(self.user_id, known_pids)
+                            except Exception:
+                                pass
+
+                    if cancelled_by_user:
+                        await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
+                        return
+
+                    if flood_wait_sec is not None or current_verify is None:
+                        break
+
                     if JOIN_DELAY_MAX > 0:
                         lo = max(0.0, min(float(JOIN_DELAY_MIN), float(JOIN_DELAY_MAX)))
                         hi = max(lo, float(JOIN_DELAY_MAX))
@@ -895,56 +1042,64 @@ class JoinerPlugin(BasePlugin):
                             await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
                             return
 
-                    after_msg_id = max(cmd_msg_id, int(getattr(target_msg, "id", 0) or 0))
-                    captured: list = []
+                    after_msg_id = max(cmd_msg_id, int(getattr(current_target_msg, "id", 0) or 0))
+                    round_media: list = []
+                    round_new_inline_msgs: list = []
                     last_arrival = [time.monotonic()]
                     listener = None
 
-                    if auto_save:
-                        async def _on_bot_media(ev_in) -> None:
-                            m_in = getattr(ev_in, "message", None)
-                            if m_in is None:
-                                return
-                            if int(getattr(m_in, "id", 0) or 0) <= after_msg_id:
-                                return
-                            if len(captured) >= CAPTURE_MAX_MEDIA:
-                                return
-                            if _is_valid_capturable_media(m_in):
-                                captured.append(m_in)
-                                last_arrival[0] = time.monotonic()
+                    async def _on_bot_incoming(ev_in) -> None:
+                        m_in = getattr(ev_in, "message", None)
+                        if m_in is None:
+                            return
+                        if int(getattr(m_in, "id", 0) or 0) <= after_msg_id:
+                            return
+                        if _has_inline_rows(m_in):
+                            round_new_inline_msgs.append(m_in)
+                        if len(round_media) < CAPTURE_MAX_MEDIA and _is_valid_capturable_media(m_in):
+                            round_media.append(m_in)
+                            last_arrival[0] = time.monotonic()
 
-                        listener = _on_bot_media
+                    if callable(getattr(self.client, "add_event_handler", None)):
+                        listener = _on_bot_incoming
                         self.client.add_event_handler(
                             listener,
                             events.NewMessage(chats=bot_chat_id, incoming=True),
                         )
 
+                    round_verify_ok = False
+                    round_answer = ""
                     try:
                         verify_retried = False
                         while True:
                             try:
-                                if verify_btn["kind"] == "callback":
-                                    click_res = await target_msg.click(verify_btn["row"], verify_btn["col"])
+                                if current_verify["kind"] == "callback":
+                                    click_res = await current_target_msg.click(
+                                        current_verify["row"], current_verify["col"]
+                                    )
                                     verify_status = "✅ دکمه تایید زده شد"
                                     raw_ans = str(getattr(click_res, "message", None) or "").strip()
                                     if raw_ans:
-                                        verify_answer = raw_ans[:180]
+                                        round_answer = raw_ans[:180]
+                                        verify_answer = round_answer
                                 else:
-                                    payload = verify_btn["payload"]
+                                    payload = current_verify["payload"]
                                     await self.client.send_message(chat, f"/start {payload}")
                                     verify_status = "✅ تایید مجدد ارسال شد"
                                 verify_executed = True
+                                round_verify_ok = True
                                 break
                             except (asyncio.TimeoutError, TimeoutError, BotResponseTimeoutError):
                                 verify_status = "✅ دکمه تایید زده شد"
                                 verify_executed = True
+                                round_verify_ok = True
                                 break
                             except FloodWaitError as fw:
                                 wait_sec = int(getattr(fw, "seconds", 0) or 1)
                                 self.logger.warning(
                                     "joiner flood_wait user_id=%s kind=%s seconds=%s total_slept=%s",
                                     self.user_id,
-                                    f"verify_{verify_btn['kind']}",
+                                    f"verify_{current_verify['kind']}",
                                     wait_sec,
                                     total_flood_slept,
                                 )
@@ -955,7 +1110,7 @@ class JoinerPlugin(BasePlugin):
                                 ):
                                     sleep_sec = max(1, wait_sec + 1)
                                     self.logger.info(
-                                        f"Joiner verify kind={verify_btn['kind']} wait={wait_sec}s sleep={sleep_sec}s "
+                                        f"Joiner verify kind={current_verify['kind']} wait={wait_sec}s sleep={sleep_sec}s "
                                         "retry=1/1 outcome=flood_retry"
                                     )
                                     await _set_status_msg(
@@ -971,7 +1126,7 @@ class JoinerPlugin(BasePlugin):
                                 flood_wait_sec = wait_sec
                                 break
                             except Exception as exc:
-                                act = "کلیک دکمه تایید" if verify_btn["kind"] == "callback" else "ارسال تایید"
+                                act = "کلیک دکمه تایید" if current_verify["kind"] == "callback" else "ارسال تایید"
                                 verify_status = f"⚠️ تایید: {html.escape(humanize_error(exc, action=act))}"
                                 break
 
@@ -979,31 +1134,120 @@ class JoinerPlugin(BasePlugin):
                             await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
                             return
 
-                        if auto_save and verify_executed and flood_wait_sec is None:
+                        if round_verify_ok and flood_wait_sec is None:
+                            check_budget = float(POST_VERIFY_CHECK_SECONDS)
+                            if auto_save:
+                                check_budget = max(check_budget, float(CAPTURE_WINDOW_SECONDS))
                             start_wait = time.monotonic()
-                            while (time.monotonic() - start_wait) < CAPTURE_WINDOW_SECONDS:
-                                if len(captured) >= CAPTURE_MAX_MEDIA:
+                            while (time.monotonic() - start_wait) < check_budget:
+                                if len(round_media) >= CAPTURE_MAX_MEDIA:
                                     break
-                                if captured and (time.monotonic() - last_arrival[0]) >= CAPTURE_IDLE_SECONDS:
+                                if round_media:
+                                    if auto_save:
+                                        if (time.monotonic() - last_arrival[0]) >= CAPTURE_IDLE_SECONDS:
+                                            break
+                                    else:
+                                        break
+                                elif (time.monotonic() - start_wait) >= float(POST_VERIFY_CHECK_SECONDS):
+                                    if not auto_save or round_new_inline_msgs:
+                                        break
+                                rem = check_budget - (time.monotonic() - start_wait)
+                                if rem <= 0:
                                     break
-                                await asyncio.sleep(0.25)
+                                await asyncio.sleep(min(0.25, rem))
                     finally:
-                        if listener is not None:
+                        if listener is not None and callable(getattr(self.client, "remove_event_handler", None)):
                             try:
                                 self.client.remove_event_handler(listener)
                             except Exception:
                                 pass
 
-                    if auto_save and verify_executed and captured:
-                        saved_media, skipped_media = await self._save_captured_media(chat, captured)
+                    if round_media:
+                        captured_media.extend(round_media[:CAPTURE_MAX_MEDIA])
+                        if auto_save:
+                            saved_media, skipped_media = await self._save_captured_media(
+                                chat, captured_media
+                            )
+                        break
+
+                    if round_num >= MAX_VERIFY_ROUNDS or not round_verify_ok or flood_wait_sec is not None:
+                        break
+
+                    # بررسی نیاز به مرحله‌ی بعدی (ویرایش پیام دکمه‌دار یا پیام جدید با لینک‌های باقی‌مانده)
+                    fresh_msg = None
+                    cur_mid = int(getattr(current_target_msg, "id", 0) or 0)
+                    if cur_mid > 0 and callable(getattr(self.client, "get_messages", None)):
+                        try:
+                            res_m = await self.client.get_messages(bot_chat_id, ids=cur_mid)
+                            fresh_msg = res_m[0] if isinstance(res_m, list) else res_m
+                        except Exception:
+                            fresh_msg = None
+
+                    picked_msg = None
+                    next_links: list[tuple[str, str]] = []
+                    next_verify: dict | None = None
+                    picked_from_new_inline = False
+
+                    for cand_msg in reversed(round_new_inline_msgs):
+                        nl, nv = parse_joiner_buttons(cand_msg, bot_uname)
+                        if nl:
+                            picked_msg = cand_msg
+                            next_links = nl
+                            next_verify = nv
+                            picked_from_new_inline = True
+                            break
+
+                    if picked_msg is None and fresh_msg is not None:
+                        nl, nv = parse_joiner_buttons(fresh_msg, bot_uname)
+                        if nl:
+                            picked_msg = fresh_msg
+                            next_links = nl
+                            next_verify = nv
+
+                    if picked_msg is None or not next_links:
+                        break
+
+                    links_changed = tuple(next_links) != tuple(current_links)
+                    ans_low = round_answer.lower()
+                    ans_incomplete = any(kw in ans_low for kw in _INCOMPLETE_ANSWER_KWS)
+                    if not (links_changed or picked_from_new_inline or ans_incomplete):
+                        break
+
+                    next_key = tuple(next_links)
+                    cur_key = tuple(current_links)
+                    if round_num >= 2 and round_newly_count == 0 and (
+                        next_key == cur_key or next_key == prev_links_key
+                    ):
+                        self.logger.warning(
+                            "joiner verify_loop_break_no_progress user_id=%s round=%s remaining=%s",
+                            self.user_id,
+                            round_num,
+                            len(next_links),
+                        )
+                        break
+
+                    prev_links_key = cur_key
+                    current_target_msg = picked_msg
+                    current_links = next_links
+                    current_verify = next_verify or current_verify
+                    round_num += 1
+                    self.logger.warning(
+                        "joiner multi_round user_id=%s next_round=%s remaining_links=%s",
+                        self.user_id,
+                        round_num,
+                        len(current_links),
+                    )
+                    await _set_status_msg(
+                        f"🔄 {len(current_links)} لینک باقی‌مانده پیدا شد؛ ادامه عضویت (مرحله {round_num})..."
+                    )
 
                 scheduled_cnt = 0
-                if leave_minutes is not None and newly_joined:
+                if leave_minutes is not None and all_newly_joined and not cancelled_by_user:
                     leave_at = datetime.now(timezone.utc) + timedelta(minutes=int(leave_minutes))
                     created = await db.create_joiner_scheduled_leaves(
                         self.user_id,
                         owner_tg,
-                        newly_joined,
+                        all_newly_joined,
                         leave_at,
                         source_bot_id=bot_chat_id or None,
                     )
@@ -1018,24 +1262,31 @@ class JoinerPlugin(BasePlugin):
                 lines = [f"🔗 <b>گزارش جوینر خودکار</b> — {bot_label}\n"]
                 joined_titles = [
                     str(item.get("title") or "").strip()[:48]
-                    for item in newly_joined
+                    for item in all_newly_joined
                     if str(item.get("title") or "").strip()
-                ][:5]
+                ]
                 if joined_titles:
-                    j_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in joined_titles)
-                    lines.append(f"• عضویت جدید: <b>{len(newly_joined)}</b> ({j_str})")
+                    shown_titles = joined_titles[:5]
+                    j_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in shown_titles)
+                    extra_cnt = len(all_newly_joined) - len(shown_titles)
+                    extra_str = f" و {extra_cnt} مورد دیگر" if extra_cnt > 0 else ""
+                    lines.append(f"• عضویت جدید: <b>{len(all_newly_joined)}</b> ({j_str}{extra_str})")
                 else:
-                    lines.append(f"• عضویت جدید: <b>{len(newly_joined)}</b>")
-                if already_cnt:
-                    if already_titles:
-                        titles_str = "، ".join(f"\u2068{html.escape(t)}\u2069" for t in already_titles[:5])
-                        lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b> ({titles_str})")
+                    lines.append(f"• عضویت جدید: <b>{len(all_newly_joined)}</b>")
+                if all_already_cnt:
+                    if all_already_titles:
+                        titles_str = "، ".join(
+                            f"\u2068{html.escape(t)}\u2069" for t in all_already_titles[:5]
+                        )
+                        lines.append(f"• عضو قبلی (دست‌نخورده): <b>{all_already_cnt}</b> ({titles_str})")
                     else:
-                        lines.append(f"• عضو قبلی (دست‌نخورده): <b>{already_cnt}</b>")
-                if req_cnt:
-                    lines.append(f"• درخواست عضویت ارسال‌شده: <b>{req_cnt}</b>")
-                if skipped_cnt:
-                    lines.append(f"• ردشده/منقضی: <b>{skipped_cnt}</b>")
+                        lines.append(f"• عضو قبلی (دست‌نخورده): <b>{all_already_cnt}</b>")
+                if all_req_cnt:
+                    lines.append(f"• درخواست عضویت ارسال‌شده: <b>{all_req_cnt}</b>")
+                if all_skipped_cnt:
+                    lines.append(f"• ردشده/منقضی: <b>{all_skipped_cnt}</b>")
+                if rounds_completed > 1:
+                    lines.append(f"• 🔄 تکمیل عضویت در {rounds_completed} مرحله انجام شد.")
                 if verify_status:
                     lines.append(f"• {verify_status}")
                 if verify_answer:
@@ -1045,7 +1296,7 @@ class JoinerPlugin(BasePlugin):
                         f"• ⏱ خروج خودکار تا <b>{int(leave_minutes)} دقیقه</b> دیگر برای <b>{scheduled_cnt}</b> چت ثبت شد "
                         "(لغو: <code>.جوینر لغو</code>)"
                     )
-                elif leave_minutes is not None and not newly_joined:
+                elif leave_minutes is not None and not all_newly_joined:
                     lines.append("• خروج خودکار ثبت نشد (عضویت جدیدی انجام نشد).")
                 if auto_save and verify_executed:
                     if saved_media or skipped_media:
@@ -1055,6 +1306,8 @@ class JoinerPlugin(BasePlugin):
                         )
                     else:
                         lines.append("• 📥 ذخیره‌ی خودکار فعال بود؛ مدیایی از ربات دریافت نشد.")
+                elif not auto_save and captured_media:
+                    lines.append(f"• 📥 {len(captured_media)} مدیا از ربات دریافت شد.")
                 if channels_full:
                     lines.append("• ⚠️ ظرفیت کانال‌های اکانت پر شده است (مابقی متوقف شد).")
                 if flood_wait_sec is not None:

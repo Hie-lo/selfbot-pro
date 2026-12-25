@@ -6133,6 +6133,45 @@ async def cancel_pending_joiner_leaves(user_id: int) -> int:
         return int(res.rowcount or 0)
 
 
+async def cancel_pending_joiner_leaves_for_bot(user_id: int, source_bot_id: int) -> int:
+    """لغو لفت‌های در انتظار مربوط به یک رباتِ مبدأ مشخص."""
+    if not source_bot_id:
+        return 0
+    async with _session() as s:
+        res = await s.execute(
+            update(JoinerScheduledLeave)
+            .where(
+                JoinerScheduledLeave.user_id == int(user_id),
+                JoinerScheduledLeave.source_bot_id == int(source_bot_id),
+                JoinerScheduledLeave.status == "pending",
+            )
+            .values(status="cancelled")
+        )
+        return int(res.rowcount or 0)
+
+
+async def cancel_pending_joiner_leaves_for_peers(user_id: int, peer_ids: list[int]) -> int:
+    """لغو لفت‌های در انتظار برای فهرستی از شناسه‌های کانال/گروه."""
+    norm_ids = sorted({
+        _normalize_raw_peer_id(int(pid))
+        for pid in (peer_ids or [])
+        if pid is not None and _normalize_raw_peer_id(int(pid)) > 0
+    })
+    if not norm_ids:
+        return 0
+    async with _session() as s:
+        res = await s.execute(
+            update(JoinerScheduledLeave)
+            .where(
+                JoinerScheduledLeave.user_id == int(user_id),
+                JoinerScheduledLeave.peer_id.in_(norm_ids),
+                JoinerScheduledLeave.status == "pending",
+            )
+            .values(status="cancelled")
+        )
+        return int(res.rowcount or 0)
+
+
 async def recover_leaving_joiner_tasks() -> int:
     """بازگردانی ردیف‌های نیمه‌تمام `leaving` به `pending` هنگام راه‌اندازی مجدد."""
     async with _session() as s:
