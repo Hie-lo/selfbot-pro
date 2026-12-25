@@ -13,6 +13,7 @@ from bot.ui_theme import styled_button
 _SPECIAL_MAIN_MENU_KEYS: frozenset[str] = frozenset({
     "user_info",
     "whisper",
+    "joiner",
     "forward_channel",
     "translate",
     "ai_prompt",

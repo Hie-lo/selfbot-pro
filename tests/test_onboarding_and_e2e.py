@@ -457,7 +457,7 @@ async def run_all():
             p.read_text(encoding="utf-8") for p in (ROOT / "plugins").glob("*.py")
         )
         ctrl = list_controllable_features()
-        assert len(ctrl) == 22
+        assert len(ctrl) == 23
         for feat in ctrl:
             assert (
                 f'_is_entitled("{feat.key}")' in plugins_blob

@@ -147,6 +147,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("whisper",),
         help_commands=(".ناشناس",),
     ),
+    "joiner": FeatureMeta(
+        key="joiner",
+        title_fa="جوینر خودکار",
+        category="save",
+        is_core=False,
+        min_default_tier_order=2,
+        plugin_names=("joiner",),
+        help_commands=(".جوینر",),
+    ),
 
     # ── سطح ۳: وفادار (loyal) ──
     "anti_delete": FeatureMeta(

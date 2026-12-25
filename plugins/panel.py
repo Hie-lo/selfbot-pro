@@ -53,6 +53,7 @@ FEATURE_NAMES = {
     "reminder": "⏰ یادآور هوشمند",
     "mute_user": "🔇 سکوت کاربر",
     "whisper": "💌 پیام ناشناس",
+    "joiner": "🔗 جوینر خودکار",
 }
 
 # قابلیت‌های همیشه روشن که به کاربر نمایش داده می‌شوند.
@@ -60,7 +61,7 @@ FEATURE_NAMES = {
 # داده نمی‌شود) — تست tests/test_help_coverage.py این را چک می‌کند.
 ALWAYS_ON = {"dice", "heart_animation", "save_from_link", "sticker_convert",
              "forward_channel", "typing_animation", "user_info", "translate",
-             "spam", "ai_prompt", "emoji_id", "inline_games", "reminder", "mute_user", "whisper"}
+             "spam", "ai_prompt", "emoji_id", "inline_games", "reminder", "mute_user", "whisper", "joiner"}
 
 # نام‌های دستی برای .روشن / .خاموش
 _MANUAL_NAMES = {
@@ -95,6 +96,7 @@ _MANUAL_NAMES = {
     "سکوت": "mute_user",
     "ناشناس": "whisper",
     "مخفی": "whisper",
+    "جوینر": "joiner",
 }
 
 

@@ -66,6 +66,7 @@ from database.models import (
     ForwardCache,
     ForwardJob,
     GlobalFeatureFlag,
+    JoinerScheduledLeave,
     LoyaltyTier,
     LoyaltyUpgradeRequest,
     MutedUser,
@@ -969,6 +970,40 @@ async def _seed_defaults_and_migrate_legacy() -> None:
                 .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
             )
 
+        # ۱۷) مهاجرت یک‌باره‌ی Phase 25 (قابلیت جوینر خودکار .جوینر: قفل سکه‌ای ۴۵۰ در سطح ۲ به بالا)
+        migrated_v12_joiner = await s.scalar(
+            select(SystemSetting.value).where(
+                SystemSetting.key == "migration_v12_joiner"
+            )
+        )
+        if migrated_v12_joiner != "1":
+            joiner_cost = int(DEFAULT_FEATURE_POINT_LOCKS.get("joiner", 450))
+            await s.execute(
+                sqlite_insert(GlobalFeatureFlag)
+                .values(
+                    feature_key="joiner",
+                    enabled=True,
+                    is_point_locked=True,
+                    unlock_point_cost=joiner_cost,
+                )
+                .on_conflict_do_nothing(index_elements=["feature_key"])
+            )
+            tiers_jn = list(
+                (await s.execute(select(LoyaltyTier).order_by(LoyaltyTier.sort_order.asc())))
+                .scalars()
+                .all()
+            )
+            for tr in tiers_jn:
+                feats = _parse_tier_features(tr.features_json)
+                if "joiner" not in feats:
+                    feats["joiner"] = int(tr.sort_order) >= 2
+                    tr.features_json = json.dumps(feats, sort_keys=True, ensure_ascii=False)
+            await s.execute(
+                sqlite_insert(SystemSetting)
+                .values(key="migration_v12_joiner", value="1")
+                .on_conflict_do_update(index_elements=["key"], set_={"value": "1"})
+            )
+
 
 async def close_db() -> None:
     """Dispose SQLAlchemy engine cleanly."""
@@ -1826,9 +1861,11 @@ async def set_storage_target(
     user_id: int,
     feature_name: str,
     target_type: str,
-    target_id: int,
+    target_id: int | None = None,
     target_title: str = "",
 ) -> None:
+    if target_type == "saved" and not target_title:
+        target_title = "Saved Messages"
     now = utcnow()
     async with _session() as s:
         stmt = (
@@ -5968,3 +6005,232 @@ async def increment_whisper_read_count(token: str) -> int:
             .returning(WhisperMessage.read_count)
         )
         return int(res.scalar_one_or_none() or 0)
+
+
+# ═══════ Auto-Joiner Scheduled Leaves (Phase 25) ═══════
+
+
+def _normalize_raw_peer_id(raw_id: int) -> int:
+    """نرمال‌سازی آیدی کانال/گروه به شناسه مثبت بدون پیشوند علامت‌دار (-100 یا -)."""
+    val = int(raw_id)
+    s = str(val)
+    if s.startswith("-100") and len(s) > 4:
+        return int(s[4:])
+    return abs(val)
+
+
+def _as_utc_dt(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+async def create_joiner_scheduled_leaves(
+    user_id: int,
+    telegram_id: int,
+    entries: list[dict],
+    leave_at: datetime,
+    source_bot_id: int | None = None,
+) -> list[JoinerScheduledLeave]:
+    """ثبت زمان‌بندی لفت خودکار کانال‌ها/گروه‌های تازه‌عضوشده همراه deduplication ردیف pending."""
+    if not entries:
+        return []
+    leave_utc = _as_utc_dt(leave_at)
+    now = utcnow()
+    saved_ids: list[int] = []
+
+    async with _session() as s:
+        for ent in entries:
+            raw_pid = ent.get("peer_id")
+            if raw_pid is None:
+                continue
+            canon_pid = _normalize_raw_peer_id(int(raw_pid))
+            if canon_pid <= 0:
+                continue
+            ah_raw = ent.get("access_hash")
+            ah = int(ah_raw) if ah_raw is not None else None
+            ptype = "chat" if str(ent.get("peer_type") or "") == "chat" else "channel"
+            title = str(ent.get("title") or "")[:128]
+            src_bot = int(source_bot_id) if source_bot_id is not None else None
+
+            existing = await s.scalar(
+                select(JoinerScheduledLeave)
+                .where(
+                    JoinerScheduledLeave.user_id == int(user_id),
+                    JoinerScheduledLeave.peer_id == canon_pid,
+                    JoinerScheduledLeave.status == "pending",
+                )
+                .order_by(JoinerScheduledLeave.id.desc())
+                .limit(1)
+            )
+            if existing is not None:
+                if _as_utc_dt(existing.leave_at) < leave_utc:
+                    existing.leave_at = leave_utc
+                if ah is not None:
+                    existing.access_hash = ah
+                existing.peer_type = ptype
+                if title:
+                    existing.chat_title = title
+                if src_bot is not None:
+                    existing.source_bot_id = src_bot
+                await s.flush()
+                saved_ids.append(int(existing.id))
+            else:
+                obj = JoinerScheduledLeave(
+                    user_id=int(user_id),
+                    telegram_id=int(telegram_id),
+                    peer_id=canon_pid,
+                    access_hash=ah,
+                    peer_type=ptype,
+                    chat_title=title,
+                    source_bot_id=src_bot,
+                    leave_at=leave_utc,
+                    status="pending",
+                    attempts=0,
+                    last_error=None,
+                    created_at=now,
+                )
+                s.add(obj)
+                await s.flush()
+                saved_ids.append(int(obj.id))
+
+        if not saved_ids:
+            return []
+        res = await s.execute(
+            select(JoinerScheduledLeave)
+            .where(JoinerScheduledLeave.id.in_(saved_ids))
+            .order_by(JoinerScheduledLeave.id.asc())
+        )
+        rows = list(res.scalars().all())
+        for r in rows:
+            s.expunge(r)
+        return rows
+
+
+async def count_pending_joiner_leaves(user_id: int) -> int:
+    """تعداد لفت‌های در انتظار برای یک کاربر."""
+    async with _session() as s:
+        cnt = await s.scalar(
+            select(func.count(JoinerScheduledLeave.id)).where(
+                JoinerScheduledLeave.user_id == int(user_id),
+                JoinerScheduledLeave.status == "pending",
+            )
+        )
+        return int(cnt or 0)
+
+
+async def cancel_pending_joiner_leaves(user_id: int) -> int:
+    """لغو همه‌ی لفت‌های زمان‌بندی‌شده‌ی در انتظار یک کاربر."""
+    async with _session() as s:
+        res = await s.execute(
+            update(JoinerScheduledLeave)
+            .where(
+                JoinerScheduledLeave.user_id == int(user_id),
+                JoinerScheduledLeave.status == "pending",
+            )
+            .values(status="cancelled")
+        )
+        return int(res.rowcount or 0)
+
+
+async def recover_leaving_joiner_tasks() -> int:
+    """بازگردانی ردیف‌های نیمه‌تمام `leaving` به `pending` هنگام راه‌اندازی مجدد."""
+    async with _session() as s:
+        res = await s.execute(
+            update(JoinerScheduledLeave)
+            .where(JoinerScheduledLeave.status == "leaving")
+            .values(status="pending")
+        )
+        return int(res.rowcount or 0)
+
+
+async def claim_due_joiner_leaves(
+    now_utc: datetime | None = None,
+    *,
+    limit: int = 15,
+) -> list[JoinerScheduledLeave]:
+    """انتخاب و قفل دسته‌ای ردیف‌های سررسید شده (`pending` -> `leaving`)."""
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    lim = max(1, min(int(limit), 100))
+
+    async with _session() as s:
+        res = await s.execute(
+            select(JoinerScheduledLeave)
+            .where(
+                JoinerScheduledLeave.status == "pending",
+                JoinerScheduledLeave.leave_at <= now,
+            )
+            .order_by(JoinerScheduledLeave.leave_at.asc(), JoinerScheduledLeave.id.asc())
+            .limit(lim)
+        )
+        rows = list(res.scalars().all())
+        if not rows:
+            return []
+        ids = [int(r.id) for r in rows]
+        await s.execute(
+            update(JoinerScheduledLeave)
+            .where(
+                JoinerScheduledLeave.id.in_(ids),
+                JoinerScheduledLeave.status == "pending",
+            )
+            .values(status="leaving")
+        )
+        await s.flush()
+        for r in rows:
+            r.status = "leaving"
+            s.expunge(r)
+        return rows
+
+
+async def mark_joiner_leave_result(
+    leave_id: int,
+    status: str,
+    *,
+    leave_at: datetime | None = None,
+    last_error: str | None = None,
+    increment_attempts: bool = False,
+) -> None:
+    """به‌روزرسانی وضعیت پس از اجرای لفت خودکار (همراه پشتیبانی از تاخیر FloodWait)."""
+    vals: dict = {"status": str(status)}
+    if leave_at is not None:
+        vals["leave_at"] = _as_utc_dt(leave_at)
+    if last_error is not None:
+        vals["last_error"] = str(last_error)[:256]
+    if increment_attempts:
+        vals["attempts"] = JoinerScheduledLeave.attempts + 1
+    async with _session() as s:
+        await s.execute(
+            update(JoinerScheduledLeave)
+            .where(JoinerScheduledLeave.id == int(leave_id))
+            .values(**vals)
+        )
+
+
+async def purge_old_joiner_leaves(
+    days: int = 7,
+    *,
+    now_utc: datetime | None = None,
+) -> int:
+    """پاک‌سازی ردیف‌های پایانی (`left`/`cancelled`/`failed`) قدیمی‌تر از `days` روز."""
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    cutoff = now - timedelta(days=max(1, int(days)))
+    async with _session() as s:
+        res = await s.execute(
+            delete(JoinerScheduledLeave).where(
+                JoinerScheduledLeave.status.in_(("left", "cancelled", "failed")),
+                JoinerScheduledLeave.created_at < cutoff,
+            )
+        )
+        return int(res.rowcount or 0)
+
+
+async def list_user_storage_target_ids(user_id: int) -> set[int]:
+    """فهرست شناسه‌های عددی غیرخالی مسیرهای ذخیره‌سازی کاربر برای محافظت در برابر خروج اشتباهی."""
+    async with _session() as s:
+        res = await s.execute(
+            select(StorageTarget.target_id).where(
+                StorageTarget.user_id == int(user_id),
+                StorageTarget.target_id.isnot(None),
+            )
+        )
+        return {int(tid) for tid in res.scalars().all() if tid is not None}

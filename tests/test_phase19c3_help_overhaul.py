@@ -112,7 +112,7 @@ def test_help_content_architecture_brand_and_no_ai_leaks():
     for rows in H.CHILDREN.values():
         layout_keys |= {k for row in rows for k in row}
     assert layout_keys == set(H.SECTIONS)
-    assert H._SECTION_REQUIREMENTS["save"] == ("save_from_link", "sticker_convert", "translate")
+    assert H._SECTION_REQUIREMENTS["save"] == ("save_from_link", "sticker_convert", "translate", "joiner")
 
     # ۳) برند جدید و نبود رشته‌های قدیمی یا نشت ادمین در AI
     hp_src = (ROOT / "bot" / "help_panel.py").read_text(encoding="utf-8")

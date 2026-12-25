@@ -175,6 +175,7 @@ DATA = {
     "callback:sp:p:5": "sp:p:5",
     "callback:sp:f:5": "sp:f:5",
     "callback:sp:mg:5:saved": "sp:mg:5:saved",
+    "callback:sp:jn:menu": "sp:jn:menu",
 }
 
 

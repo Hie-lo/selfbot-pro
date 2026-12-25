@@ -48,6 +48,7 @@ _PLUGIN_IMPORTS = {
     "ReminderPlugin": ("plugins.reminder", "ReminderPlugin"),
     "MuteUserPlugin": ("plugins.mute_user", "MuteUserPlugin"),
     "WhisperPlugin": ("plugins.whisper", "WhisperPlugin"),
+    "JoinerPlugin": ("plugins.joiner", "JoinerPlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -70,6 +71,7 @@ ALWAYS_ON_PLUGINS = {
     "reminder": ReminderPlugin,
     "mute_user": MuteUserPlugin,
     "whisper": WhisperPlugin,
+    "joiner": JoinerPlugin,
 }
 
 

@@ -383,11 +383,20 @@ SECTIONS: dict[str, dict] = {
         "text": "",  # رندر پویا
     },
     "save": {
-        "title": "🔗 ذخیره از لینک / استیکر",
+        "title": "🔗 ذخیره از لینک / استیکر / جوینر",
         "parent": "main",
         "text": (
-            "🔗 <b>ذخیره، ترجمه و یادآور</b>\n\n"
-            "<code>.ذخیره ‹لینک›</code> · <code>.استیکر</code> · <code>.ترجمه</code> · <code>.یادم بیار</code>"
+            "🔗 <b>ذخیره، جوینر، ترجمه و یادآور</b>\n\n"
+            "• <code>.ذخیره ‹لینک›</code> — دانلود و ذخیره پست/آلبوم (حتی کانال با فوروارد بسته)\n"
+            "• <code>.استیکر</code> — تبدیل استیکر به عکس/گیف\n"
+            "• <code>.ترجمه</code> / <code>.tr</code> — ترجمه فوری با انتخاب زبان\n"
+            "• <code>.یادم بیار ‹زمان و متن›</code> — یادآور هوشمند\n\n"
+            "🔗 <b>جوینر خودکار (در پی‌وی ربات‌ها):</b>\n"
+            "• <code>.جوینر</code> — عضویت خودکار در کانال‌های قفل ربات + زدن دکمه تایید\n"
+            "• <code>.جوینر لفت</code> — عضویت + خروج خودکار بعد از ۴ دقیقه\n"
+            "• <code>.جوینر لفت ‹۱-۹۹۹›</code> — خروج خودکار پس از دقیقه‌ی دلخواه\n"
+            "• <code>.جوینر لغو</code> — لغو تمام خروج‌های زمان‌بندی‌شده\n"
+            "💡 تنظیم ذخیره خودکار فایل‌های دریافتی ربات: «⭐ ویژگی‌های ویژه ← 🔗 جوینر خودکار»"
         ),
     },
     "monitor": {
@@ -520,6 +529,7 @@ COMMANDS: list[tuple[str, str]] = [
     (".فوروارد حذف", "حذف کامل"),
     ("ذخیره، ترجمه و یادآور", ""),
     (".ذخیره ‹لینک پیام›", "ذخیره پیام/آلبوم"),
+    (".جوینر ‹لفت›", "عضویت خودکار کانال‌های ربات"),
     (".استیکر", "استیکر ← عکس/گیف"),
     (".ترجمه / .tr ‹متن|ریپلای›", "ترجمه دکمه‌ای"),
     (".یادم بیار ‹زمان و موضوع›", "یادآور (رجکس/تقویم/AI)"),
@@ -650,6 +660,7 @@ ALIASES: dict[str, str] = {
     "سکوت": "mute", "سایلنت": "mute", "mute": "mute",
     "ذخیره‌سازی": "storage", "ذخیره سازی": "storage", "مقصد": "storage",
     "ذخیره": "save", "لینک": "save", "استیکر": "save", "ترجمه": "save", "یادآور": "save",
+    "جوینر": "save", "joiner": "save",
     "مانیتور": "monitor",
     "بنر": "banner",
     "ساعت": "clock", "ساعت کنار اسم": "clock",
@@ -752,7 +763,7 @@ _SECTION_REQUIREMENTS: dict[str, tuple[str, ...] | None] = {
     "timed": ("timed_saver",),
     "mute": ("mute_user",),
     "storage": ("anti_delete", "anti_edit", "timed_saver", "save_from_link", "channel_monitor"),
-    "save": ("save_from_link", "sticker_convert", "translate"),
+    "save": ("save_from_link", "sticker_convert", "translate", "joiner"),
     "monitor": ("channel_monitor",),
     "banner": ("banner",),
     "clock": ("name_clock",),
@@ -773,6 +784,8 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".فوروارد بستن": "forward_channel",
     ".فوروارد حذف": "forward_channel",
     ".ذخیره ‹لینک پیام›": "save_from_link",
+    ".جوینر ‹لفت›": "joiner",
+    ".جوینر": "joiner",
     ".استیکر": "sticker_convert",
     ".ترجمه / .tr ‹متن|ریپلای›": "translate",
     ".یادم بیار ‹زمان و موضوع›": "panel",
@@ -985,6 +998,14 @@ def _render_save_section(allowed_features: AbstractSet[str]) -> str:
             "🌐 <b>ترجمه هوشمند</b>\n"
             "<code>.ترجمه Hello world</code> یا ریپلای با <code>.ترجمه</code> / <code>.tr</code> برای انتخاب زبان."
         )
+    if "joiner" in allowed_features:
+        blocks.append(
+            "🔗 <b>جوینر خودکار (در پی‌وی ربات‌ها)</b>\n"
+            "• <code>.جوینر</code> — عضویت خودکار در کانال‌های قفل ربات + زدن دکمه تایید\n"
+            "• <code>.جوینر لفت</code> / <code>.جوینر لفت ‹۱-۹۹۹›</code> — خروج خودکار پس از ۴ دقیقه یا دقیقه‌ی دلخواه\n"
+            "• <code>.جوینر لغو</code> — لغو تمام خروج‌های زمان‌بندی‌شده\n"
+            "💡 ذخیره خودکار محتوای ربات ← «⭐ ویژگی‌های ویژه ← 🔗 جوینر خودکار»"
+        )
     blocks.append(
         "⏰ <b>یادآور هوشمند</b>\n"
         "• <code>.یادم بیار ۳۰ دقیقه دیگه تماس</code> یا <code>.یادم بیار فردا ساعت ۱۰ جلسه</code>\n"
@@ -1092,6 +1113,7 @@ def _render_mgmt_section(allowed_features: AbstractSet[str], *, is_admin: bool) 
             ("mute_user", "🔇 سکوت کاربر"),
             ("spam", "🔁 اسپم"),
             ("inline_games", "🎮 بازی‌ها"),
+            ("joiner", "🔗 جوینر"),
         )
         if _is_feat_visible(key, allowed_features, is_admin)
     ]
@@ -1193,7 +1215,7 @@ def _populate_static_sections() -> None:
         {"anti_delete", "anti_edit", "timed_saver", "save_from_link", "channel_monitor"}
     )
     SECTIONS["save"]["text"] = _render_save_section(
-        {"save_from_link", "sticker_convert", "translate"}
+        {"save_from_link", "sticker_convert", "translate", "joiner"}
     )
     SECTIONS["ai"]["text"] = _render_ai_section({"ai_reply", "ai_prompt"})
     SECTIONS["commands"] = {

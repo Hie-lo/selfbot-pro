@@ -1,0 +1,736 @@
+"""
+Phase 25 — .جوینر Auto-Joiner Suite:
+  1. Registry, Economy lock (L2+, 450 coins), and idempotent migration_v12_joiner
+  2. Strict inline button & argument parsing (invites, public channels, reserved/start/boost exclusions, Persian digits, caps)
+  3. Zero-mistake already-member guard (fresh GetChannelsRequest overriding stale entity cache), per-link error recovery,
+     reply-only target isolation, immediate delete, FloodWait break, and click() TimeoutError resilience
+  4. Persistent SQLite auto-leave scheduler (JoinerScheduledLeave CRUD, canonical peer ID, StorageTarget marked & unmarked guard,
+     creator guard, DeleteChatUserRequest(InputUserSelf()), FloodWait & unexpected error rollback with ZERO stranded 'leaving' rows)
+  5. Auto-save media capture (excludes text/webpage/stickers, clean forward first, noforwards disk/size guards + cleanup)
+  6. Special panel sp:card:joiner & sp:jn:* settings (no user_info required, auto_save preserves is_enabled=True,
+     awaiting_joiner_dest FSM + cleanup, 2-step cancel leaves, Phase 17 HTML/RTL + <=3600 help headroom)
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import os
+import re
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+_TMP = tempfile.TemporaryDirectory()
+_DB_FILE = os.path.join(_TMP.name, "test_phase25_joiner.db")
+
+os.environ.setdefault("BOT_TOKEN", "1:x")
+os.environ.setdefault("ADMIN_TELEGRAM_ID", "42")
+os.environ.setdefault("TELEGRAM_API_ID", "1")
+os.environ.setdefault("TELEGRAM_API_HASH", "x")
+os.environ.setdefault("ENCRYPTION_KEY", "pX3q1n2ZfJm6c0Yw4tY9sQk0gk8e3m3yF6Qe9m0sV1A=")
+os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB_FILE.replace(os.sep, '/')}"
+
+from sqlalchemy import delete as sa_delete, select  # noqa: E402
+from telethon.errors import (  # noqa: E402
+    ChannelPrivateError,
+    ChatForwardsRestrictedError,
+    FloodWaitError,
+    InviteHashExpiredError,
+    InviteRequestSentError,
+    UserAlreadyParticipantError,
+    UserNotParticipantError,
+)
+from telethon.tl import types as tl_types  # noqa: E402
+from telethon.tl.functions.channels import GetChannelsRequest, JoinChannelRequest, LeaveChannelRequest  # noqa: E402
+from telethon.tl.functions.messages import CheckChatInviteRequest, DeleteChatUserRequest, ImportChatInviteRequest  # noqa: E402
+
+from bot import handlers as handlers_mod  # noqa: E402
+from bot import help_content as hc  # noqa: E402
+from bot import special as special_mod  # noqa: E402
+from core import client_manager, entitlements, economy_config as eco, joiner_scheduler, loyalty, runtime  # noqa: E402
+from core.feature_registry import FEATURES, get_feature  # noqa: E402
+from database import db  # noqa: E402
+from database.models import GlobalFeatureFlag, JoinerScheduledLeave, LoyaltyTier, SystemSetting  # noqa: E402
+import plugins.joiner as joiner_mod  # noqa: E402
+from plugins.joiner import JoinerPlugin, parse_joiner_args, parse_joiner_buttons  # noqa: E402
+
+_FORBIDDEN_BIDI = ("ℹ️", "ℹ", "🆔", "🆘", "🆓", "🅰️", "🅰")
+
+
+async def _reset_db() -> None:
+    await db.close_db()
+    if os.path.exists(_DB_FILE):
+        os.remove(_DB_FILE)
+    await db.init_db()
+    entitlements.invalidate_all()
+
+
+def _assert_ui_clean(text: str, kb=None, label: str = "") -> None:
+    for em in _FORBIDDEN_BIDI:
+        assert em not in (text or ""), f"{label}: forbidden BiDi emoji {em!r}"
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        assert not re.match(r"^(?:https?://|[A-Za-z])", stripped), f"{label}: Latin/URL start line: {stripped!r}"
+    if kb:
+        for row in kb.inline_keyboard:
+            for btn in row:
+                for em in _FORBIDDEN_BIDI:
+                    assert em not in (btn.text or ""), f"{label}: button emoji {em!r}"
+                if btn.callback_data is not None:
+                    assert len(btn.callback_data.encode("utf-8")) <= 64
+
+
+class _FakeQuery:
+    def __init__(self, data: str, tg_user_id: int):
+        self.data = data
+        self.from_user = SimpleNamespace(id=tg_user_id, first_name="U", username="u")
+        self.message = SimpleNamespace(message_id=77, chat_id=tg_user_id, text_html="old", reply_text=AsyncMock())
+        self.answers: list[tuple] = []
+        self.edits: list[dict] = []
+
+    async def answer(self, text=None, show_alert=False):
+        self.answers.append((text, show_alert))
+
+    async def edit_message_text(self, text, reply_markup=None, parse_mode=None, **_kw):
+        self.edits.append({"text": text, "reply_markup": reply_markup, "parse_mode": parse_mode})
+
+
+class _FakeBotMsg:
+    def __init__(self, text: str, tg_user_id: int):
+        self.text = text
+        self.chat_id = tg_user_id
+        self.replies: list[tuple[str, dict]] = []
+
+    async def reply_text(self, text: str, **kwargs):
+        self.replies.append((text, kwargs))
+        return SimpleNamespace(message_id=900 + len(self.replies))
+
+
+def _cb_upd(q: _FakeQuery) -> SimpleNamespace:
+    return SimpleNamespace(
+        callback_query=q,
+        effective_user=q.from_user,
+        effective_chat=SimpleNamespace(id=q.message.chat_id, type="private"),
+        effective_message=q.message,
+        message=None,
+    )
+
+
+def _msg_upd(m: _FakeBotMsg, tg_id: int) -> SimpleNamespace:
+    u = SimpleNamespace(id=tg_id, first_name="U", username="u")
+    return SimpleNamespace(
+        message=m,
+        effective_message=m,
+        effective_user=u,
+        effective_chat=SimpleNamespace(id=m.chat_id, type="private"),
+        callback_query=None,
+    )
+
+
+def _ctx(user_data=None):
+    return SimpleNamespace(user_data={} if user_data is None else user_data, bot=SimpleNamespace())
+
+
+def _mk_url_btn(text: str, url: str):
+    return SimpleNamespace(text=text, url=url, data=None)
+
+
+def _mk_cb_btn(text: str, data: bytes = b"verify"):
+    return SimpleNamespace(text=text, url=None, data=data)
+
+
+def _mk_markup(*rows_btns):
+    return SimpleNamespace(rows=[SimpleNamespace(buttons=list(r)) for r in rows_btns])
+
+
+def _mk_channel(cid: int, title: str, access_hash: int = 999, *, left=True, creator=False, admin_rights=None):
+    return tl_types.Channel(
+        id=cid,
+        title=title,
+        photo=None,
+        date=None,
+        left=left,
+        creator=creator,
+        admin_rights=admin_rights,
+        access_hash=access_hash,
+    )
+
+
+def test_registry_shop_and_idempotent_migration():
+    async def run():
+        await _reset_db()
+        meta = get_feature("joiner")
+        assert meta is not None
+        assert meta.min_default_tier_order == 2
+        assert eco.DEFAULT_FEATURE_POINT_LOCKS["joiner"] == 450
+
+        u1 = await db.create_user(8101, "Starter", "s1")
+        u2 = await db.create_user(8102, "Active", "a2")
+        await loyalty.set_user_tier_manual(u2["id"], "active")
+
+        d1 = await entitlements.get_feature_resolution_detail(u1["id"], "joiner")
+        d2 = await entitlements.get_feature_resolution_detail(u2["id"], "joiner")
+        assert d1["allowed"] is False and d1["source"] == "tier"
+        assert d2["allowed"] is False and d2["source"] == "point_locked"
+        assert d2["unlock_point_cost"] == 450
+
+        # Simulate legacy pre-Phase-25 DB without joiner flag/tier entry -> migration_v12_joiner backfills idempotently
+        async with db._session() as s:
+            await s.execute(sa_delete(SystemSetting).where(SystemSetting.key == "migration_v12_joiner"))
+            await s.execute(sa_delete(GlobalFeatureFlag).where(GlobalFeatureFlag.feature_key == "joiner"))
+            for tr in (await s.execute(select(LoyaltyTier))).scalars().all():
+                import json
+                f = json.loads(tr.features_json or "{}")
+                f.pop("joiner", None)
+                tr.features_json = json.dumps(f)
+        await db.init_db()
+        await db.init_db()  # second call idempotent
+        assert (await entitlements.get_feature_resolution_detail(u2["id"], "joiner"))["source"] == "point_locked"
+        assert (await entitlements.get_feature_resolution_detail(u1["id"], "joiner"))["source"] == "tier"
+
+    asyncio.run(run())
+
+
+def test_button_and_arg_parsing():
+    # Args parsing
+    assert parse_joiner_args("") == ("join", None, None)
+    assert parse_joiner_args("لفت") == ("join", 4, None)
+    assert parse_joiner_args("لفت ۱۰") == ("join", 10, None)
+    assert parse_joiner_args("لغو") == ("cancel", None, None)
+    for bad in ("لفت 0", "لفت -5", "لفت 1000", "لفت 9999", "لفت abc", "لفت 1.5"):
+        mode, lm, err = parse_joiner_args(bad)
+        assert mode == "error" and lm is None and "1 تا 999" in (err or "")
+
+    # Buttons parsing (12 links -> cap at 10, dedup case-insensitively on public, case-sensitively on invite)
+    msg = SimpleNamespace(
+        reply_markup=_mk_markup(
+            [
+                _mk_url_btn("خصوصی ۱", "https://t.me/+AbCdEfGh11"),
+                _mk_url_btn("خصوصی ۱ متفاوت", "https://t.me/+abcdefgh11"),  # different case -> distinct
+                _mk_url_btn("خصوصی تکراری", "https://t.me/joinchat/AbCdEfGh11"),  # exact dup -> skipped
+            ],
+            [
+                _mk_url_btn("عمومی ۱", "https://t.me/PubChanA"),
+                _mk_url_btn("عمومی تکراری", "https://t.me/pubchana"),  # case-insensitive dup -> skipped
+                _mk_url_btn("لینک پست", "https://t.me/PubChanA/12"),  # excluded
+                _mk_url_btn("اسپانسر", "https://t.me/OtherBot?start=ref99"),  # excluded
+                _mk_url_btn("بوست", "https://t.me/boost/PubChanB"),  # excluded
+                _mk_url_btn("بوست ۲", "https://t.me/PubChanC?boost"),  # excluded
+                _mk_url_btn("استیکر", "https://t.me/addstickers/MyPack"),  # excluded
+                _mk_url_btn("سایت", "https://example.com"),  # excluded
+                _mk_url_btn("ربات فعلی", "https://t.me/UploaderBot"),  # same bot without ?start excluded
+            ],
+            [
+                _mk_url_btn("tg join", "tg://join?invite=TgInviteHash99"),
+                _mk_url_btn("tg resolve", "tg://resolve?domain=PubChanD"),
+                _mk_url_btn("c5", "https://t.me/PubChanE"),
+                _mk_url_btn("c6", "https://t.me/PubChanF"),
+                _mk_url_btn("c7", "https://t.me/PubChanG"),
+                _mk_url_btn("c8", "https://t.me/PubChanH"),
+                _mk_url_btn("c9", "https://t.me/PubChanI"),  # 11th -> dropped at cap 10
+            ],
+            [_mk_cb_btn("✅ عضو شدم", b"chk")],
+        )
+    )
+    targets, verify = parse_joiner_buttons(msg, bot_username="uploaderbot")
+    assert len(targets) == 10
+    assert ("invite", "AbCdEfGh11") in targets
+    assert ("invite", "abcdefgh11") in targets
+    assert ("public", "PubChanA") in targets
+    assert ("invite", "TgInviteHash99") in targets
+    assert ("public", "PubChanD") in targets
+    assert all(ref.lower() not in ("otherbot", "addstickers", "uploaderbot") for _, ref in targets)
+    assert verify == {"kind": "callback", "row": 3, "col": 0, "label": "✅ عضو شدم"}
+
+    # Fallback verify to same-bot ?start= deep-link as last button
+    msg_dl = SimpleNamespace(
+        reply_markup=_mk_markup(
+            [_mk_url_btn("کانال", "https://t.me/ChanOne")],
+            [_mk_url_btn("ادامه", "https://t.me/TargetBot?start=file_77")],
+        )
+    )
+    t_dl, v_dl = parse_joiner_buttons(msg_dl, bot_username="@TargetBot")
+    assert t_dl == [("public", "ChanOne")]
+    assert v_dl == {"kind": "start", "row": 1, "col": 0, "label": "ادامه", "payload": "file_77"}
+
+
+def test_joiner_plugin_execution_fresh_cache_and_timeouts():
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8201, "JoinUser", "ju")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        await db.set_feature(u["id"], "joiner", True, {"auto_save": False})
+
+        notices: list[str] = []
+
+        async def _fake_notify(tg_id, text, **_kw):
+            notices.append(text)
+            return True
+
+        class _FakeClient:
+            def __init__(self):
+                self.calls = []
+                self.deleted_events = 0
+                self.messages = []
+
+            async def get_me(self):
+                return SimpleNamespace(id=8201)
+
+            def add_event_handler(self, fn, ev):
+                self._h = (fn, ev)
+
+            def remove_event_handler(self, fn):
+                pass
+
+            async def get_messages(self, chat, limit=10):
+                return self.messages
+
+            async def send_message(self, target, text, **_kw):
+                self.calls.append(("send", target, text))
+
+            async def __call__(self, req):
+                if getattr(self, "_custom_call", None) is not None:
+                    return await self._custom_call(req)
+                self.calls.append(type(req).__name__)
+                if isinstance(req, CheckChatInviteRequest):
+                    if req.hash == "AlreadyInvHash":
+                        return tl_types.ChatInviteAlready(chat=_mk_channel(501, "AlreadyPriv", left=False))
+                    if req.hash == "ExpiredInvHash":
+                        raise InviteHashExpiredError(request=req)
+                    return tl_types.ChatInvite(
+                        title="NewPriv", participants_count=10, photo=tl_types.ChatPhotoEmpty(), color=0
+                    )
+                if isinstance(req, ImportChatInviteRequest):
+                    return SimpleNamespace(chats=[_mk_channel(502, "NewPriv", access_hash=222, left=False)])
+                if isinstance(req, GetChannelsRequest):
+                    cid = req.id[0].channel_id
+                    if cid == 601:
+                        # Cached was left=False, fresh server says left=True -> MUST join!
+                        return SimpleNamespace(chats=[_mk_channel(601, "StaleLeftTrue", access_hash=333, left=True)])
+                    if cid == 602:
+                        # Cached was left=True, fresh server says left=False -> ALREADY MEMBER, DO NOT join!
+                        return SimpleNamespace(chats=[_mk_channel(602, "FreshAlready", access_hash=444, left=False)])
+                    if cid == 603:
+                        return SimpleNamespace(chats=[_mk_channel(603, "ReqJoin", access_hash=555, left=True)])
+                if isinstance(req, JoinChannelRequest):
+                    cid = int(req.channel.id)
+                    if cid == 603:
+                        raise InviteRequestSentError(request=req)
+                    return SimpleNamespace(chats=[req.channel])
+                raise AssertionError(f"Unexpected request: {req!r}")
+
+            async def get_entity(self, ref):
+                if ref == "StaleCachedLeftFalse":
+                    return _mk_channel(601, "StaleLeftTrue", access_hash=333, left=False)
+                if ref == "FreshAlreadyMember":
+                    return _mk_channel(602, "FreshAlready", access_hash=444, left=True)
+                if ref == "ReqChan":
+                    return _mk_channel(603, "ReqJoin", access_hash=555, left=True)
+                raise AssertionError(f"Unknown ref {ref}")
+
+        client = _FakeClient()
+        plugin = JoinerPlugin(client, u["id"])
+        await plugin.start()
+        cmd_fn = client._h[0]
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            # 1) Non-bot chat rejected cleanly without setting cooldown
+            ev_grp = SimpleNamespace(
+                out=True,
+                is_private=False,
+                is_reply=False,
+                id=10,
+                chat_id=-100999,
+                pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر"),
+                get_chat=AsyncMock(return_value=SimpleNamespace(id=-100999, bot=False)),
+                get_reply_message=AsyncMock(return_value=None),
+                delete=AsyncMock(),
+            )
+            await cmd_fn(ev_grp)
+            ev_grp.delete.assert_awaited_once()
+            assert "فقط در پی‌وی ربات" in notices[-1]
+
+            # 2) Explicit reply ignores newer promo msg & handles already-member, stale cache, expired invite, req-sent & click TimeoutError!
+            target_reply_msg = SimpleNamespace(
+                id=50,
+                out=False,
+                reply_markup=_mk_markup(
+                    [_mk_url_btn("1", "https://t.me/+AlreadyInvHash")],
+                    [_mk_url_btn("2", "https://t.me/+ExpiredInvHash")],
+                    [_mk_url_btn("3", "https://t.me/+NewInvHash123")],
+                    [_mk_url_btn("4", "https://t.me/StaleCachedLeftFalse")],
+                    [_mk_url_btn("5", "https://t.me/FreshAlreadyMember")],
+                    [_mk_url_btn("6", "https://t.me/ReqChan")],
+                    [_mk_cb_btn("✅ عضو شدم", b"chk")],
+                ),
+                click=AsyncMock(side_effect=asyncio.TimeoutError()),
+            )
+            promo_msg = SimpleNamespace(
+                id=51,
+                out=False,
+                reply_markup=_mk_markup([_mk_url_btn("promo", "https://t.me/NeverShouldJoin")]),
+            )
+            client.messages = [promo_msg, target_reply_msg]
+
+            bot_chat = SimpleNamespace(id=777, bot=True, username="MyFileBot", first_name="MyFileBot")
+            ev_ok = SimpleNamespace(
+                out=True,
+                is_private=True,
+                is_reply=True,
+                id=52,
+                chat_id=777,
+                pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت ۱۰"),
+                get_chat=AsyncMock(return_value=bot_chat),
+                get_reply_message=AsyncMock(return_value=target_reply_msg),
+                delete=AsyncMock(),
+            )
+            await cmd_fn(ev_ok)
+            ev_ok.delete.assert_awaited_once()
+            target_reply_msg.click.assert_awaited_once_with(6, 0)
+
+            assert "عضویت جدید: <b>2</b>" in notices[-1]
+            assert "عضو قبلی (دست‌نخورده): <b>2</b>" in notices[-1]
+            assert "درخواست عضویت ارسال‌شده: <b>1</b>" in notices[-1]
+            assert "ردشده/منقضی: <b>1</b>" in notices[-1]
+            assert "دکمه تایید زده شد" in notices[-1]
+
+            # ONLY newly joined chats (502, 601) scheduled for leave!
+            async with db._session() as s:
+                rows = list((await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"]))).scalars().all())
+            assert {int(r.peer_id) for r in rows} == {502, 601}
+
+            # 3) FloodWait midway stops further joins, still schedules already joined ones
+            await db.cancel_pending_joiner_leaves(u["id"])
+            fl_count = [0]
+
+            async def _fw_call(req):
+                if isinstance(req, CheckChatInviteRequest) and req.hash == "OkBeforeFW11":
+                    return tl_types.ChatInvite(title="OK1", participants_count=1, photo=tl_types.ChatPhotoEmpty(), color=0)
+                if isinstance(req, ImportChatInviteRequest) and req.hash == "OkBeforeFW11":
+                    return SimpleNamespace(chats=[_mk_channel(701, "OK1", access_hash=7010)])
+                if isinstance(req, CheckChatInviteRequest) and req.hash == "HitsFloodWait":
+                    fl_count[0] += 1
+                    raise FloodWaitError(request=req, capture=120)
+                raise AssertionError("Must not continue after FloodWait")
+
+            client._custom_call = _fw_call
+            msg_fw = SimpleNamespace(
+                id=60,
+                out=False,
+                reply_markup=_mk_markup(
+                    [_mk_url_btn("1", "https://t.me/+OkBeforeFW11")],
+                    [_mk_url_btn("2", "https://t.me/+HitsFloodWait")],
+                    [_mk_url_btn("3", "https://t.me/+MustNotReach3")],
+                    [_mk_cb_btn("✅ تایید", b"ok")],
+                ),
+                click=AsyncMock(),
+            )
+            ev_fw = SimpleNamespace(
+                out=True,
+                is_private=True,
+                is_reply=True,
+                id=61,
+                chat_id=777,
+                pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت"),
+                get_chat=AsyncMock(return_value=bot_chat),
+                get_reply_message=AsyncMock(return_value=msg_fw),
+                delete=AsyncMock(),
+            )
+            await cmd_fn(ev_fw)
+            msg_fw.click.assert_not_awaited()
+            assert "محدودیت موقت تلگرام" in notices[-1] and "2 دقیقه" in notices[-1]
+            async with db._session() as s:
+                pend_fw = list((await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"], JoinerScheduledLeave.status == "pending"))).scalars().all())
+            assert [int(r.peer_id) for r in pend_fw] == [701]
+
+            # 4) .جوینر لغو works anywhere & cancels pending leaves
+            ev_can = SimpleNamespace(
+                out=True,
+                is_private=False,
+                is_reply=False,
+                id=62,
+                chat_id=-100111,
+                pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لغو"),
+                delete=AsyncMock(),
+            )
+            await cmd_fn(ev_can)
+            assert await db.count_pending_joiner_leaves(u["id"]) == 0
+            assert "لغو شد" in notices[-1]
+
+    asyncio.run(run())
+
+
+def test_auto_leave_scheduler_guards_and_rollbacks():
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8301, "SchUser", "su")
+        await db.set_storage_target(u["id"], "anti_delete", "custom", -1009001, "Marked Archive")
+        await db.set_storage_target(u["id"], "timed_saver", "custom", 9002, "Unmarked Archive")
+
+        past = datetime.now(timezone.utc) - timedelta(minutes=2)
+        await db.create_joiner_scheduled_leaves(
+            u["id"],
+            8301,
+            [
+                {"peer_id": 9001, "access_hash": 11, "peer_type": "channel", "title": "Protected1"},
+                {"peer_id": 9002, "access_hash": 22, "peer_type": "channel", "title": "Protected2"},
+                {"peer_id": 9003, "access_hash": 33, "peer_type": "channel", "title": "OwnerCh"},
+                {"peer_id": 9004, "access_hash": 44, "peer_type": "channel", "title": "LeaveCh"},
+                {"peer_id": 9005, "access_hash": None, "peer_type": "chat", "title": "BasicGrp"},
+            ],
+            past,
+        )
+
+        executed_reqs: list = []
+
+        class _LeaveClient:
+            def is_connected(self):
+                return True
+
+            async def __call__(self, req):
+                executed_reqs.append(req)
+                if isinstance(req, GetChannelsRequest):
+                    cid = int(req.id[0].channel_id)
+                    return SimpleNamespace(chats=[_mk_channel(cid, f"C{cid}", creator=(cid == 9003))])
+                return True
+
+        with (
+            patch.object(joiner_scheduler, "LEAVE_DELAY_MIN", 0.0),
+            patch.object(joiner_scheduler, "LEAVE_DELAY_MAX", 0.0),
+            patch.object(runtime, "notify_user", new=AsyncMock(return_value=True)),
+        ):
+            await joiner_scheduler.tick_once(active_clients={u["id"]: _LeaveClient()})
+
+        async with db._session() as s:
+            rows = {
+                int(r.peer_id): r.status
+                for r in (await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"]))).scalars().all()
+            }
+        assert rows == {
+            9001: "cancelled",  # -1009001 StorageTarget match
+            9002: "cancelled",  # 9002 StorageTarget match
+            9003: "cancelled",  # creator=True guard
+            9004: "left",       # LeaveChannelRequest executed
+            9005: "left",       # DeleteChatUserRequest(InputUserSelf()) executed
+        }
+        del_reqs = [r for r in executed_reqs if isinstance(r, DeleteChatUserRequest)]
+        assert len(del_reqs) == 1 and isinstance(del_reqs[0].user_id, tl_types.InputUserSelf)
+
+        # FloodWait rollback: remaining claimed rows for same user revert to 'pending' with ZERO 'leaving' rows!
+        await db.create_joiner_scheduled_leaves(
+            u["id"],
+            8301,
+            [
+                {"peer_id": 9101, "access_hash": 1, "peer_type": "channel", "title": "FW1"},
+                {"peer_id": 9102, "access_hash": 2, "peer_type": "channel", "title": "FW2"},
+            ],
+            past,
+        )
+
+        class _FWLeaveClient:
+            def is_connected(self):
+                return True
+
+            async def __call__(self, req):
+                if isinstance(req, GetChannelsRequest):
+                    return SimpleNamespace(chats=[])
+                if isinstance(req, LeaveChannelRequest):
+                    raise FloodWaitError(request=req, capture=90)
+                return True
+
+        with (
+            patch.object(joiner_scheduler, "LEAVE_DELAY_MIN", 0.0),
+            patch.object(joiner_scheduler, "LEAVE_DELAY_MAX", 0.0),
+            patch.object(runtime, "notify_user", new=AsyncMock(return_value=True)),
+        ):
+            now_ref = datetime.now(timezone.utc)
+            await joiner_scheduler.tick_once(now_utc=now_ref, active_clients={u["id"]: _FWLeaveClient()})
+
+        async with db._session() as s:
+            fw_rows = list(
+                (await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.peer_id.in_([9101, 9102])))).scalars().all()
+            )
+        assert all(r.status == "pending" for r in fw_rows)
+        assert all(r.leave_at >= now_ref + timedelta(seconds=95) for r in fw_rows)
+
+        # Purge old terminal rows
+        async with db._session() as s:
+            old_row = JoinerScheduledLeave(
+                user_id=u["id"],
+                telegram_id=8301,
+                peer_id=9999,
+                access_hash=1,
+                peer_type="channel",
+                chat_title="Old",
+                leave_at=past - timedelta(days=10),
+                status="left",
+                attempts=0,
+                created_at=past - timedelta(days=10),
+            )
+            s.add(old_row)
+        purged = await db.purge_old_joiner_leaves(days=7)
+        assert purged >= 1
+
+    asyncio.run(run())
+
+
+def test_auto_save_media_and_noforwards_guards():
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8401, "MediaUser", "mu")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        await db.update_feature_config(u["id"], "joiner", {"auto_save": True}, is_enabled=True)
+
+        class _DlClient:
+            def __init__(self):
+                self.handlers = []
+                self.sent_files = []
+                self.sent_clean = []
+
+            async def get_me(self):
+                return SimpleNamespace(id=8401)
+
+            def add_event_handler(self, fn, ev):
+                self.handlers.append((fn, ev))
+
+            def remove_event_handler(self, fn):
+                self.handlers = [(f, e) for f, e in self.handlers if f is not fn]
+
+            async def send_file(self, dest, file_arg, **kw):
+                self.sent_files.append((dest, file_arg))
+                return SimpleNamespace(media=None)
+
+        client = _DlClient()
+        plugin = JoinerPlugin(client, u["id"])
+        await plugin.start()
+
+        # Sticker and webpage filtered; 1 protected media + 1 oversized media (>200MB) tested
+        doc_ok = tl_types.Document(
+            id=1, access_hash=1, file_reference=b"x", date=None, mime_type="video/mp4", size=1024, dc_id=1, attributes=[]
+        )
+        doc_huge = tl_types.Document(
+            id=2, access_hash=2, file_reference=b"y", date=None, mime_type="video/mp4",
+            size=joiner_mod.JOINER_MAX_FILE_BYTES + 1024, dc_id=1, attributes=[]
+        )
+        doc_sticker = tl_types.Document(
+            id=3, access_hash=3, file_reference=b"z", date=None, mime_type="image/webp", size=500, dc_id=1,
+            attributes=[tl_types.DocumentAttributeSticker(alt="😀", stickerset=tl_types.InputStickerSetEmpty())],
+        )
+
+        m_sticker = SimpleNamespace(id=10, sticker=True, media=tl_types.MessageMediaDocument(document=doc_sticker), text="")
+        m_web = SimpleNamespace(id=11, sticker=None, media=tl_types.MessageMediaWebPage(webpage=tl_types.WebPageEmpty(id=1)), text="")
+        m_ok = SimpleNamespace(id=12, sticker=None, media=tl_types.MessageMediaDocument(document=doc_ok), text="فایل خوب")
+        m_huge = SimpleNamespace(id=13, sticker=None, media=tl_types.MessageMediaDocument(document=doc_huge), text="فایل بزرگ")
+
+        assert not joiner_mod._is_valid_capturable_media(m_sticker)
+        assert not joiner_mod._is_valid_capturable_media(m_web)
+        assert joiner_mod._is_valid_capturable_media(m_ok)
+
+        bot_chat = SimpleNamespace(id=778, bot=True, username="BotMedia")
+        tmp_dl_file = os.path.join(_TMP.name, "dl_sample.mp4")
+        with open(tmp_dl_file, "wb") as fh:
+            fh.write(b"0" * 64)
+
+        async def _fake_dl(_cli, _m, _dir):
+            # copy to temp_dir so we prove cleanup removes temp file!
+            p = os.path.join(_dir, "dl_copy.mp4")
+            shutil.copyfile(tmp_dl_file, p)
+            return p
+
+        async def _fake_send(_cli, dest, fp, **_kw):
+            client.sent_files.append((dest, fp))
+            return SimpleNamespace(media=None)
+
+        with (
+            patch.object(joiner_mod, "send_media_clean", new=AsyncMock(side_effect=ChatForwardsRestrictedError(request=None))),
+            patch.object(joiner_mod, "fast_download_media", side_effect=_fake_dl) as dl_mock,
+            patch.object(joiner_mod, "fast_send_file", side_effect=_fake_send),
+            patch.object(joiner_mod, "cleanup_recents", new=AsyncMock()),
+            patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=joiner_mod.JOINER_MIN_FREE_DISK_BYTES + 100)),
+        ):
+            saved, skipped = await plugin._save_captured_media(bot_chat, [m_ok, m_huge])
+
+        assert saved == 1 and skipped == 1
+        assert dl_mock.call_count == 1  # oversized m_huge never triggered download!
+        assert not os.path.exists(client.sent_files[0][1])  # temp file deleted in finally!
+
+    asyncio.run(run())
+
+
+def test_special_panel_joiner_settings_fsm_and_help():
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8501, "SpecUser", "spu")
+        # Grant joiner WITHOUT user_info -> sp:card:joiner and sp:jn:* MUST still work!
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        await db.set_user_feature_override(u["id"], "user_info", "deny")
+        await db.set_feature(u["id"], "joiner", True, {"auto_save": False})
+
+        # 1) sp:card:joiner + sp:jn:menu + sp:jn:tog (preserves FeatureToggle.is_enabled=True!)
+        q_card = _FakeQuery("sp:card:joiner", 8501)
+        await special_mod.route_special_callbacks(_cb_upd(q_card), _ctx())
+        assert "sp:jn:menu" in str(q_card.edits[-1]["reply_markup"])
+        _assert_ui_clean(q_card.edits[-1]["text"], q_card.edits[-1]["reply_markup"], "sp:card:joiner")
+
+        q_tog = _FakeQuery("sp:jn:tog", 8501)
+        await special_mod.route_special_callbacks(_cb_upd(q_tog), _ctx())
+        ent_on = await db.get_feature_entry(u["id"], "joiner")
+        assert ent_on["is_enabled"] is True and ent_on["config_json"]["auto_save"] is True
+
+        q_tog2 = _FakeQuery("sp:jn:tog", 8501)
+        await special_mod.route_special_callbacks(_cb_upd(q_tog2), _ctx())
+        ent_off = await db.get_feature_entry(u["id"], "joiner")
+        assert ent_off["is_enabled"] is True and ent_off["config_json"]["auto_save"] is False
+
+        # 2) sp:jn:dst_custom sets awaiting_joiner_dest, sp:jn:menu clears it
+        ctx = _ctx()
+        await special_mod.route_special_callbacks(_cb_upd(_FakeQuery("sp:jn:dst_custom", 8501)), ctx)
+        assert ctx.user_data.get("awaiting_joiner_dest") is True
+
+        await special_mod.route_special_callbacks(_cb_upd(_FakeQuery("sp:jn:menu", 8501)), ctx)
+        assert "awaiting_joiner_dest" not in ctx.user_data
+
+        # Valid text input via handle_text_router ("ذخیره" -> saved)
+        await special_mod.route_special_callbacks(_cb_upd(_FakeQuery("sp:jn:dst_custom", 8501)), ctx)
+        m_saved = _FakeBotMsg("ذخیره", 8501)
+        await handlers_mod.handle_text_router(_msg_upd(m_saved, 8501), ctx)
+        assert "awaiting_joiner_dest" not in ctx.user_data
+        tgt = await db.get_storage_target(u["id"], "joiner")
+        assert tgt is not None and tgt["target_type"] == "saved"
+
+        # 3) 2-step cancel pending leaves sp:jn:can -> sp:jn:canc
+        await db.create_joiner_scheduled_leaves(
+            u["id"], 8501, [{"peer_id": 9911, "access_hash": 1, "peer_type": "channel", "title": "T"}],
+            datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        q_can = _FakeQuery("sp:jn:can", 8501)
+        await special_mod.route_special_callbacks(_cb_upd(q_can), ctx)
+        assert "sp:jn:canc" in str(q_can.edits[-1]["reply_markup"])
+        assert await db.count_pending_joiner_leaves(u["id"]) == 1
+        _assert_ui_clean(q_can.edits[-1]["text"], q_can.edits[-1]["reply_markup"], "sp:jn:can")
+
+        q_canc = _FakeQuery("sp:jn:canc", 8501)
+        await special_mod.route_special_callbacks(_cb_upd(q_canc), ctx)
+        assert await db.count_pending_joiner_leaves(u["id"]) == 0
+
+        # 4) Help headroom & visibility checks
+        all_keys = set(FEATURES.keys())
+        cmd_adm = hc.section_text_for_user("commands", all_keys, is_admin=True)
+        cmd_usr = hc.section_text_for_user("commands", all_keys, is_admin=False)
+        assert len(cmd_adm) <= 3600 and len(cmd_usr) <= 3600
+        save_txt = hc.section_text_for_user("save", all_keys, is_admin=False)
+        assert ".جوینر" in save_txt
+        _assert_ui_clean(save_txt, None, "help_save")
+
+    asyncio.run(run())

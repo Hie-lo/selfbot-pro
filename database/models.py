@@ -953,3 +953,37 @@ class WhisperMessage(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, index=True, nullable=False
     )
+
+
+class JoinerScheduledLeave(Base):
+    __tablename__ = "joiner_scheduled_leaves"
+    __table_args__ = (
+        Index("idx_joiner_leaves_status_at", "status", "leave_at"),
+        Index("idx_joiner_leaves_user_peer", "user_id", "peer_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    peer_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    access_hash: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    peer_type: Mapped[str] = mapped_column(
+        String(16), default="channel", server_default="channel", nullable=False
+    )
+    chat_title: Mapped[str] = mapped_column(
+        String(128), default="", server_default="", nullable=False
+    )
+    source_bot_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    leave_at: Mapped[datetime] = mapped_column(TZDateTime, index=True, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending", index=True, nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )

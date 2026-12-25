@@ -989,6 +989,117 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
     )
 
 
+async def handle_joiner_dest_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """دریافت و تنظیم مقصد ذخیره‌ی جوینر از پی‌وی ربات (`awaiting_joiner_dest`)."""
+    user = await get_or_create_user(update)
+    if not await entitlements.is_feature_allowed(user["id"], "joiner"):
+        context.user_data.pop("awaiting_joiner_dest", None)
+        session = await db.get_session(user["id"])
+        await update.message.reply_text(
+            "⛔ این بخش در دسترس نیست.",
+            reply_markup=await main_kb_for_user(
+                update.effective_user.id, session is not None, db_user_id=user["id"]
+            ),
+        )
+        return
+
+    from bot.ui_theme import styled_button
+    from telegram import InlineKeyboardMarkup
+
+    cancel_kb = InlineKeyboardMarkup([
+        [styled_button("❌ انصراف", callback_data="sp:jn:menu", style="danger")]
+    ])
+    back_jn_kb = InlineKeyboardMarkup([
+        [styled_button("⚙️ بازگشت به تنظیمات جوینر", callback_data="sp:jn:menu", style="primary")]
+    ])
+
+    raw_text = (getattr(update.message, "text", None) or "").strip()
+    low = raw_text.lower()
+    if low in ("me", "saved", "ذخیره", "سیو"):
+        context.user_data.pop("awaiting_joiner_dest", None)
+        await db.set_storage_target(user["id"], "joiner", "saved")
+        await update.message.reply_text(
+            "💾 مقصد ذخیره‌ی جوینر روی «<b>پیام‌های ذخیره‌شده</b>» تنظیم شد.",
+            parse_mode="HTML",
+            reply_markup=back_jn_kb,
+        )
+        return
+
+    # پشتیبانی از لینک t.me/<username> علاوه بر @username و آیدی عددی
+    ref_text = raw_text
+    m_link = re.match(r"^(?:https?://)?(?:t|telegram)\.me/([A-Za-z][A-Za-z0-9_]{3,31})/?$", raw_text, re.IGNORECASE)
+    if m_link:
+        ref_text = f"@{m_link.group(1)}"
+
+    is_username = ref_text.startswith("@") and len(ref_text) > 1
+    is_numeric = ref_text.lstrip("-").isdigit()
+    if not (is_username or is_numeric):
+        await update.message.reply_text(
+            "❌ <b>فرمت نامعتبر است.</b>\n\n"
+            "لطفاً آیدی عددی (مثل <code>-1001234567890</code>)، یوزرنیم (<code>@channel</code>) "
+            "یا لینک کانال را بفرستید:",
+            parse_mode="HTML",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    client = client_manager.active_clients.get(user["id"]) or await client_manager.get_client(user["id"])
+    if not client:
+        context.user_data.pop("awaiting_joiner_dest", None)
+        await update.message.reply_text(
+            "⚠️ اکانت سلف‌باتت متصل نیست؛ اول اکانت را وصل کن.",
+            reply_markup=back_jn_kb,
+        )
+        return
+
+    try:
+        from telethon import utils
+        from plugins.base import resolve_entity_safe
+
+        ref = int(ref_text) if is_numeric else ref_text
+        entity = await resolve_entity_safe(client, ref, logger)
+        if not entity:
+            raise ValueError("Entity not found")
+        target_id = utils.get_peer_id(entity)
+        target_title = (
+            getattr(entity, "title", None)
+            or getattr(entity, "first_name", None)
+            or str(target_id)
+        )
+    except Exception as exc:
+        logger.debug(f"Joiner dest resolve failed ({raw_text}): {type(exc).__name__}")
+        await update.message.reply_text(
+            f"❌ کانال یا گروه «<b>{html.escape(raw_text[:80])}</b>» پیدا نشد یا عضو نیستی.\n\n"
+            "لطفاً دوباره بفرست یا «انصراف» بزن:",
+            parse_mode="HTML",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    if not target_id:
+        await update.message.reply_text(
+            "❌ آیدی مقصد نامعتبر است. لطفاً دوباره بفرست:",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    await db.set_storage_target(
+        user["id"],
+        "joiner",
+        "custom",
+        int(target_id),
+        str(target_title)[:255],
+    )
+    context.user_data.pop("awaiting_joiner_dest", None)
+    await update.message.reply_text(
+        "✅ <b>مقصد ذخیره‌ی جوینر تنظیم شد</b>\n\n"
+        f"📂 نام مقصد: <b>{html.escape(str(target_title))}</b>\n"
+        f"🔖 آیدی عددی: <code>{int(target_id)}</code>",
+        parse_mode="HTML",
+        reply_markup=back_jn_kb,
+    )
+
+
 # ═══════════════════════════════════
 # لاگین — کیبورد مجازی
 # ═══════════════════════════════════
@@ -1271,6 +1382,11 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # اولویت ۳: storage target
     if context.user_data.get("awaiting_storage_target"):
         await handle_storage_target_input(update, context)
+        return
+
+    # اولویت ۳.۵: مقصد ذخیره‌سازی جوینر خودکار
+    if context.user_data.get("awaiting_joiner_dest"):
+        await handle_joiner_dest_input(update, context)
         return
 
     # اولویت ۲: monitor source

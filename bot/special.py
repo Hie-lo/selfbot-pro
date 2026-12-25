@@ -128,6 +128,13 @@ _SPECIAL_CARD_SPECS: dict[str, tuple[str, str, str, str, str]] = {
         "نمونه: <code>.بازی</code>\n• بازی‌های عادی: <code>.جاسوس</code> · <code>.جرات</code> · <code>.دوز</code> · <code>.سنگ</code> · <code>.اسم فامیل</code>",
         "🎮 بازی‌های گروهی و شرطی",
     ),
+    "joiner": (
+        "🔗 جوینر خودکار (.جوینر)",
+        "save",
+        "عضویت خودکار در کانال‌ها و گروه‌های قفل جوین ربات‌ها، کلیک دکمه تایید، لفت زمان‌بندی‌شده و ذخیره‌ی اختیاری محتوا.",
+        "نمونه: <code>.جوینر</code> · <code>.جوینر لفت ۱۰</code> · <code>.جوینر لغو</code>",
+        "🔗 جوینر خودکار (.جوینر)",
+    ),
 }
 
 _SPECIAL_CARD_ORDER: tuple[str, ...] = (
@@ -135,6 +142,7 @@ _SPECIAL_CARD_ORDER: tuple[str, ...] = (
     "ai_prompt",
     "mute_user",
     "whisper",
+    "joiner",
     "reminder",
     "user_info",
     "save_from_link",
@@ -318,6 +326,51 @@ async def _resolve_special_home_cards(
     return cards, visible_total
 
 
+async def _render_joiner_settings(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """رندر کارت تنظیمات جوینر خودکار (ذخیره خودکار، مقصد ذخیره، لفت‌های در انتظار)."""
+    from database import db
+
+    entry = await db.get_feature_entry(int(user_id), "joiner")
+    cfg = (entry or {}).get("config_json") if isinstance((entry or {}).get("config_json"), dict) else {}
+    auto_save = bool(cfg.get("auto_save", False))
+
+    tgt = await db.get_storage_target(int(user_id), "joiner")
+    if not tgt or tgt.get("target_type") == "saved":
+        dest_label = "💾 پیام‌های ذخیره‌شده"
+    else:
+        raw_title = str(tgt.get("target_title") or "").strip()
+        raw_id = tgt.get("target_id")
+        dest_label = f"📢 {raw_title}" if raw_title else f"📢 {raw_id}"
+
+    pending = await db.count_pending_joiner_leaves(int(user_id))
+    auto_lbl = "✅ روشن" if auto_save else "❌ خاموش"
+
+    text = (
+        "⚙️ <b>تنظیمات جوینر خودکار</b>\n\n"
+        f"• 📤 <b>ذخیره خودکار محتوا:</b> {auto_lbl}\n"
+        f"• 📂 <b>مقصد ذخیره:</b> {_esc(dest_label)}\n"
+        f"• ⏳ <b>لفت‌های در انتظار:</b> <code>{pending}</code>\n\n"
+        "<i>با روشن کردن ذخیره خودکار، فایل/ویدیوی دریافت‌شده از ربات پس از تایید، خودکار (حتی در ربات‌های با فوروارد بسته) به مقصد ذخیره ارسال می‌شود.</i>"
+    )
+    rows: list[list] = [
+        [styled_button(
+            f"📤 ذخیره خودکار: {auto_lbl}",
+            callback_data="sp:jn:tog",
+            style="success" if auto_save else None,
+        )],
+        [
+            styled_button("💾 پیام‌های ذخیره‌شده", callback_data="sp:jn:dst_saved"),
+            styled_button("📌 تعیین مقصد دلخواه", callback_data="sp:jn:dst_custom"),
+        ],
+    ]
+    if pending > 0:
+        rows.append([
+            styled_button(f"🛑 لغو لفت‌های خودکار ({pending})", callback_data="sp:jn:can", style="danger")
+        ])
+    rows.append([styled_button("🔙 بازگشت به جوینر", callback_data="sp:card:joiner")])
+    return text, InlineKeyboardMarkup(rows)
+
+
 async def _handle_special_card(
     query,
     user_id: int,
@@ -352,11 +405,28 @@ async def _handle_special_card(
         if is_active
         else f"🔒 <b>وضعیت:</b> قفل در فروشگاه (🪙 <code>{cost:,}</code> سکه)"
     )
+    extra_lines = ""
+    if card_key == "joiner" and is_active:
+        from database import db
+        j_entry = await db.get_feature_entry(int(user_id), "joiner")
+        j_cfg = (j_entry or {}).get("config_json") if isinstance((j_entry or {}).get("config_json"), dict) else {}
+        j_auto = "✅ روشن" if bool(j_cfg.get("auto_save", False)) else "❌ خاموش"
+        j_tgt = await db.get_storage_target(int(user_id), "joiner")
+        if not j_tgt or j_tgt.get("target_type") == "saved":
+            j_dest = "پیام‌های ذخیره‌شده"
+        else:
+            j_dest = str(j_tgt.get("target_title") or j_tgt.get("target_id") or "سفارشی")
+        j_pend = await db.count_pending_joiner_leaves(int(user_id))
+        extra_lines = (
+            f"\n\n• ذخیره خودکار: <b>{j_auto}</b>"
+            f"\n• مقصد: <b>{_esc(j_dest)}</b>"
+            f"\n• لفت‌های در انتظار: <code>{j_pend}</code>"
+        )
     card_text = (
         f"<b>{_esc(title)}</b>\n"
         f"{status_line}\n\n"
         f"{_esc(desc)}\n\n"
-        f"📌 {example_txt}"
+        f"📌 {example_txt}{extra_lines}"
     )
 
     rows: list[list] = []
@@ -367,6 +437,8 @@ async def _handle_special_card(
     else:
         if card_key == "inline_games":
             rows.append([styled_button("🎮 باز کردن هاب بازی‌ها", callback_data="gm:hub", style="primary")])
+        elif card_key == "joiner":
+            rows.append([styled_button("⚙️ تنظیمات جوینر", callback_data="sp:jn:menu", style="primary")])
         from bot import help_content as H
         if H.is_section_visible(help_sec, allowed, is_admin=is_admin):
             rows.append([styled_button("📖 راهنمای کامل", callback_data=f"hlp:{help_sec}:0")])
@@ -442,6 +514,11 @@ async def route_special_callbacks(update: Update,
     tg_id = update.effective_user.id if update.effective_user else 0
     is_adm = is_admin(tg_id)
 
+    sub_jn = parts[2] if (action == "jn" and len(parts) > 2) else ""
+    if not (action == "jn" and sub_jn == "dst_custom"):
+        if context and getattr(context, "user_data", None) is not None:
+            context.user_data.pop("awaiting_joiner_dest", None)
+
     async def _reject_closed() -> None:
         await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
         try:
@@ -486,6 +563,86 @@ async def route_special_callbacks(update: Update,
     if action == "card":
         card_key = parts[2] if len(parts) > 2 else ""
         await _handle_special_card(q, user["id"], card_key, allowed, is_admin=is_adm)
+        return
+
+    # ── تنظیمات جوینر خودکار (`sp:jn:*`) ──
+    if action == "jn":
+        if "joiner" not in allowed:
+            await q.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
+            return
+        sub = parts[2] if len(parts) > 2 else "menu"
+        if sub == "menu":
+            await q.answer()
+            j_txt, j_kb = await _render_joiner_settings(user["id"])
+            await _edit(q, j_txt, kb=j_kb)
+            return
+        if sub == "tog":
+            cur_entry = await db.get_feature_entry(user["id"], "joiner")
+            cur_cfg = (cur_entry or {}).get("config_json") if isinstance((cur_entry or {}).get("config_json"), dict) else {}
+            new_auto = not bool(cur_cfg.get("auto_save", False))
+            await db.update_feature_config(
+                user["id"],
+                "joiner",
+                {"auto_save": new_auto},
+                is_enabled=True,
+            )
+            await q.answer(
+                "📤 ذخیره‌ی خودکار محتوا روشن شد."
+                if new_auto
+                else "📤 ذخیره‌ی خودکار محتوا خاموش شد."
+            )
+            j_txt, j_kb = await _render_joiner_settings(user["id"])
+            await _edit(q, j_txt, kb=j_kb)
+            return
+        if sub == "dst_saved":
+            await db.set_storage_target(user["id"], "joiner", "saved")
+            await q.answer("💾 مقصد روی پیام‌های ذخیره‌شده تنظیم شد.")
+            j_txt, j_kb = await _render_joiner_settings(user["id"])
+            await _edit(q, j_txt, kb=j_kb)
+            return
+        if sub == "dst_custom":
+            if context and getattr(context, "user_data", None) is not None:
+                context.user_data["awaiting_joiner_dest"] = True
+            await q.answer()
+            await _edit(
+                q,
+                "📌 <b>تعیین مقصد ذخیره‌ی جوینر</b>\n\n"
+                "آیدی عددی (مثل <code>-1001234567890</code>)، یوزرنیم (<code>@channel</code>) "
+                "یا لینک کانال/گروه مقصد را ارسال کنید.\n"
+                "برای بازگشت به پیام‌های ذخیره‌شده، کلمه <code>ذخیره</code> یا <code>me</code> بفرستید:",
+                kb=InlineKeyboardMarkup([
+                    [styled_button("❌ انصراف", callback_data="sp:jn:menu", style="danger")]
+                ]),
+            )
+            return
+        if sub == "can":
+            pend = await db.count_pending_joiner_leaves(user["id"])
+            if pend <= 0:
+                await q.answer("ℹ️ خروج زمان‌بندی‌شده‌ای در انتظار نیست.", show_alert=True)
+                j_txt, j_kb = await _render_joiner_settings(user["id"])
+                await _edit(q, j_txt, kb=j_kb)
+                return
+            await q.answer()
+            await _edit(
+                q,
+                "⚠️ <b>تایید لغو لفت‌های خودکار</b>\n\n"
+                f"هم‌اکنون <b>{pend}</b> خروج زمان‌بندی‌شده در صف است.\n"
+                "آیا مطمئن هستید که می‌خواهید همگی لغو شوند؟",
+                kb=InlineKeyboardMarkup([
+                    [
+                        styled_button("✅ تایید لغو", callback_data="sp:jn:canc", style="danger"),
+                        styled_button("❌ انصراف", callback_data="sp:jn:menu", style="primary"),
+                    ]
+                ]),
+            )
+            return
+        if sub == "canc":
+            cancelled = await db.cancel_pending_joiner_leaves(user["id"])
+            await q.answer(f"🛑 {cancelled} خروج زمان‌بندی‌شده لغو شد.")
+            j_txt, j_kb = await _render_joiner_settings(user["id"])
+            await _edit(q, j_txt, kb=j_kb)
+            return
+        await q.answer("❌ دستور نامعتبر", show_alert=True)
         return
 
     if "user_info" not in allowed:
