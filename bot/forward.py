@@ -35,7 +35,7 @@ from core import cache_forward
 from core import forwarder
 from core.pacing import describe, label, legacy_warning, next_speed
 from core.client_manager import get_client
-from core.security import check_rate_limit
+from core.security import OWN_BOT_LOOP_ERROR_FA, check_rate_limit, is_own_management_bot
 from database import db
 from bot.subscription import check_subscription
 
@@ -94,10 +94,40 @@ async def _is_fwd_allowed(user: dict) -> bool:
     return await entitlements.is_feature_allowed(int(user["id"]), "forward_channel")
 
 
+def _same_peer(ent_a, ent_b) -> bool:
+    """مقایسه همسان‌بودن مبدأ و مقصد در فوروارد (شامل Saved Messages)."""
+    if ent_a is None or ent_b is None:
+        return False
+    if ent_a == "me" and ent_b == "me":
+        return True
+    try:
+        ref_a = forwarder.peer_ref(ent_a)
+        ref_b = forwarder.peer_ref(ent_b)
+        return (
+            ref_a.get("kind") == ref_b.get("kind")
+            and int(ref_a.get("id") or 0) == int(ref_b.get("id") or 0)
+        )
+    except Exception:
+        return False
+
+
+def _clear_fwd_picker_state(context: ContextTypes.DEFAULT_TYPE | None) -> bool:
+    ud = getattr(context, "user_data", None)
+    if not isinstance(ud, dict):
+        return False
+    ud.pop("awaiting_fwd_search", None)
+    ud.pop("awaiting_fwd_manual", None)
+    return bool(ud.pop("fwd_picker_open", None))
+
+
 async def _deny_fwd_cb(query, update: Update, context: ContextTypes.DEFAULT_TYPE, user: dict) -> None:
-    if context and getattr(context, "user_data", None) is not None:
-        context.user_data.pop("awaiting_fwd_search", None)
-        context.user_data.pop("awaiting_fwd_manual", None)
+    if _clear_fwd_picker_state(context):
+        from bot.chat_picker import dismiss_reply_picker
+
+        _cid = getattr(getattr(query, "message", None), "chat_id", None) or (
+            update.effective_user.id if update.effective_user else None
+        )
+        await dismiss_reply_picker(getattr(context, "bot", None), _cid)
     await query.answer("⛔ این بخش در دسترس نیست.", show_alert=True)
     try:
         from bot.handlers import main_kb_for_user
@@ -309,6 +339,11 @@ async def cb_fwd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
 
+    if _clear_fwd_picker_state(context):
+        from bot.chat_picker import dismiss_reply_picker
+
+        await dismiss_reply_picker(getattr(context, "bot", None), query.message.chat_id)
+
     st = _state(context)
     st.update({
         "src": None, "dst": None, "src_page": 0,
@@ -340,6 +375,11 @@ async def cb_fwd_nav(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("اول چت مبدأ را انتخاب کنید", show_alert=True)
         return
     await query.answer()
+
+    if _clear_fwd_picker_state(context):
+        from bot.chat_picker import dismiss_reply_picker
+
+        await dismiss_reply_picker(getattr(context, "bot", None), query.message.chat_id)
 
     st["chat_id"] = query.message.chat_id
     st["msg_id"] = query.message.message_id
@@ -384,6 +424,12 @@ async def cb_fwd_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer(
             "لیست قدیمی شده؛ دوباره باز کنید", show_alert=True
         )
+        return
+    if is_own_management_bot(item.get("entity")):
+        await query.answer(OWN_BOT_LOOP_ERROR_FA, show_alert=True)
+        return
+    if target == "dst" and st.get("src") and _same_peer(st["src"].get("entity"), item.get("entity")):
+        await query.answer("❌ مبدأ و مقصد نمی‌توانند یکسان باشند.", show_alert=True)
         return
     await query.answer()
 
@@ -512,13 +558,45 @@ async def cb_fwd_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("اول چت مبدأ را انتخاب کنید", show_alert=True)
         return
 
+    await query.answer()
     context.user_data["awaiting_fwd_manual"] = target
+    context.user_data["fwd_picker_open"] = True
 
     await query.edit_message_text(
-        t("fwd_src_manual_note") if target == "src" else t("fwd_manual_prompt"),
+        (
+            "✍️ <b>مبدأ را انتخاب یا وارد کنید</b>\n\n"
+            "از دکمه‌های پایین مستقیم 📢 کانال، 👥 گروه یا 🤖 ربات را انتخاب کن، "
+            "یا یوزرنیم (<code>@Bot</code> / <code>@channel</code>)، آیدی عددی یا لینک را بفرست:"
+            if target == "src"
+            else
+            "✍️ <b>مقصد را انتخاب یا وارد کنید</b>\n\n"
+            "از دکمه‌های پایین مستقیم 📢 کانال یا 👥 گروه را انتخاب کن، "
+            "یا یوزرنیم، آیدی عددی، لینک یا <code>me</code> (Saved Messages) را بفرست:"
+        ),
         reply_markup=back_kb("fwd_start"),
-        parse_mode="HTML" if target == "src" else None,
+        parse_mode="HTML",
     )
+    _bot = getattr(context, "bot", None)
+    _chat_id = query.message.chat_id
+    if _bot is not None and callable(getattr(_bot, "send_message", None)) and _chat_id:
+        try:
+            from bot.chat_picker import (
+                build_forward_dest_picker_keyboard,
+                build_forward_source_picker_keyboard,
+            )
+
+            kb_pick = (
+                build_forward_source_picker_keyboard()
+                if target == "src"
+                else build_forward_dest_picker_keyboard()
+            )
+            await _bot.send_message(
+                chat_id=_chat_id,
+                text="👇 از دکمه‌های زیر انتخاب کن یا روی «❌ انصراف» بزن:",
+                reply_markup=kb_pick,
+            )
+        except Exception as exc:
+            logger.debug(f"forward picker send failed: {exc}")
 
 
 async def cb_fwd_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -659,6 +737,14 @@ async def cb_fwd_go(update: Update, context: ContextTypes.DEFAULT_TYPE):
     src, dst = st.get("src"), st.get("dst")
     if not src or not dst:
         await query.answer("مبدأ و مقصد را انتخاب کنید", show_alert=True)
+        return
+
+    if is_own_management_bot(src.get("entity")) or is_own_management_bot(dst.get("entity")):
+        await query.answer(OWN_BOT_LOOP_ERROR_FA, show_alert=True)
+        return
+
+    if _same_peer(src.get("entity"), dst.get("entity")):
+        await query.answer("❌ مبدأ و مقصد نمی‌توانند یکسان باشند.", show_alert=True)
         return
 
     if not check_rate_limit(user["telegram_id"], "forward", 6, 600):
@@ -1173,18 +1259,102 @@ async def handle_fwd_search_input(update: Update, context: ContextTypes.DEFAULT_
     await _render_dialogs(context, user, target)
 
 
+async def apply_picked_forward_entity(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: dict,
+    target: str,
+    entity,
+    name: str,
+    *,
+    remove_reply_kb: bool = False,
+) -> None:
+    """اعمال مبدأ/مقصد انتخاب‌شده (از ورود دستی یا انتخابگر بومی) و نمایش مرحله‌ی بعدی."""
+    from telegram import ReplyKeyboardRemove
+
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    st = _state(context)
+    picked = {"name": str(name), "entity": entity}
+
+    context.user_data.pop("awaiting_fwd_manual", None)
+    was_picker = bool(context.user_data.pop("fwd_picker_open", None))
+    need_rm = remove_reply_kb or was_picker
+
+    if target == "src":
+        st["src"] = picked
+        st["dst"] = None
+        st["dst_page"] = 0
+        if need_rm and chat_id:
+            await context.bot.send_message(
+                chat_id,
+                f"✅ مبدأ تنظیم شد: <b>{html.escape(str(name))}</b>",
+                parse_mode="HTML",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+        elif chat_id:
+            await context.bot.send_message(
+                chat_id,
+                f"✅ مبدأ: <b>{html.escape(str(name))}</b>",
+                parse_mode="HTML",
+            )
+        if chat_id:
+            ph = await context.bot.send_message(chat_id, "⏳ در حال بارگذاری لیست مقصد...")
+            st["chat_id"] = chat_id
+            st["msg_id"] = getattr(ph, "message_id", None)
+            if st["msg_id"]:
+                await _render_dialogs(context, user, "dst")
+        return
+
+    if need_rm and chat_id:
+        await context.bot.send_message(
+            chat_id,
+            f"✅ مقصد تنظیم شد: <b>{html.escape(str(name))}</b>",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+    if (not st.get("chat_id") or not st.get("msg_id")) and chat_id:
+        ph = await context.bot.send_message(chat_id, "⏳ در حال آماده‌سازی تایید فوروارد...")
+        st["chat_id"] = chat_id
+        st["msg_id"] = getattr(ph, "message_id", None)
+
+    if st.get("chat_id") and st.get("msg_id"):
+        await _render_confirm(context, user, dst=picked)
+    elif chat_id:
+        await context.bot.send_message(
+            chat_id,
+            f"✅ مقصد: <b>{html.escape(str(name))}</b>",
+            parse_mode="HTML",
+            reply_markup=back_kb("fwd_start"),
+        )
+
+
 async def handle_fwd_manual_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """ورود دستی مبدأ/مقصد: لینک، یوزرنیم، آیدی یا لینک دعوت"""
-    target = context.user_data.pop("awaiting_fwd_manual", "dst")
+    target = context.user_data.get("awaiting_fwd_manual", "dst")
 
     from bot.handlers import get_or_create_user
+    from bot.chat_picker import PICK_CANCEL_TEXT
+    from telegram import ReplyKeyboardRemove
+
     user = await get_or_create_user(update)
     if not await _is_fwd_allowed(user):
+        _clear_fwd_picker_state(context)
         if update.message:
-            await update.message.reply_text("⛔ این بخش در دسترس نیست.")
+            await update.message.reply_text("⛔ این بخش در دسترس نیست.", reply_markup=ReplyKeyboardRemove())
         return
 
     text = (update.message.text or "").strip()
+    if text in (PICK_CANCEL_TEXT, "انصراف"):
+        _clear_fwd_picker_state(context)
+        await update.message.reply_text(
+            "✖️ ورود دستی فوروارد لغو شد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await update.message.reply_text(
+            "برای شروع دوباره یا بازگشت از دکمه‌ی زیر استفاده کن:",
+            reply_markup=back_kb("fwd_start"),
+        )
+        return
 
     try:
         await update.message.delete()
@@ -1193,74 +1363,82 @@ async def handle_fwd_manual_input(update: Update, context: ContextTypes.DEFAULT_
 
     st = _state(context)
     if target == "dst" and not st.get("src"):
+        _clear_fwd_picker_state(context)
         await context.bot.send_message(
-            update.effective_chat.id, "❌ اول چت مبدأ را انتخاب کنید."
+            update.effective_chat.id,
+            "❌ اول چت مبدأ را انتخاب کنید.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+
+    if is_own_management_bot(text):
+        await context.bot.send_message(
+            update.effective_chat.id,
+            OWN_BOT_LOOP_ERROR_FA,
         )
         return
 
     client = await get_client(user["id"])
     if not client:
-        await context.bot.send_message(
-            update.effective_chat.id, "❌ اکانت متصل نیست."
-        )
-        return
-
-    try:
-        entity = await forwarder.resolve_reference(client, text)
-    except forwarder.JoinNeeded as join:
-        # لینک دعوت: عضویت باید با تایید کاربر انجام شود
-        context.user_data["fwd_pending_join"] = {"target": target}
-        st["chat_id"] = update.effective_chat.id
-        st["msg_id"] = None
-
+        _clear_fwd_picker_state(context)
         await context.bot.send_message(
             update.effective_chat.id,
-            t("fwd_join_prompt",
-              title=html.escape(join.title) or "گروه خصوصی"),
-            parse_mode="HTML",
-            reply_markup=fwd_join_kb(join.hash),
-        )
-        return
-    except Exception as e:
-        logger.warning(f"Manual {target} resolve failed ({text}): {e}")
-        await context.bot.send_message(
-            update.effective_chat.id, forwarder.resolve_error_message(e)
+            "❌ اکانت متصل نیست.",
+            reply_markup=ReplyKeyboardRemove(),
         )
         return
 
-    name = (
-        getattr(entity, "title", None)
-        or getattr(entity, "first_name", None)
-        or str(getattr(entity, "id", text))
-    )
-
-    picked = {"name": str(name), "entity": entity}
-
-    if target == "src":
-        st["src"] = picked
-        st["dst"] = None
-        st["chat_id"] = update.effective_chat.id
-        st["msg_id"] = None
-        await context.bot.send_message(
-            update.effective_chat.id,
-            f"✅ مبدأ: <b>{html.escape(str(name))}</b>",
-            parse_mode="HTML",
-        )
-        # لیست مقصد (بدون ویرایش پیام قبلی)
-        await context.bot.send_message(
-            update.effective_chat.id,
-            t("fwd_pick_dest", src=html.escape(str(name)), total=0, found=0,
-              page=1, pages=1, filter=t("fwd_filter_on"), query="—"),
-            parse_mode="HTML",
-        )
-        return
-
-    if st.get("chat_id") and st.get("msg_id"):
-        await _render_confirm(context, user, dst=picked)
+    if target == "dst" and text.lower() in ("me", "saved", "ذخیره", "سیو"):
+        entity = "me"
+        name = "💾 Saved Messages"
     else:
+        try:
+            entity = await forwarder.resolve_reference(client, text)
+        except forwarder.JoinNeeded as join:
+            # لینک دعوت: عضویت باید با تایید کاربر انجام شود
+            _clear_fwd_picker_state(context)
+            context.user_data["fwd_pending_join"] = {"target": target}
+            st["chat_id"] = update.effective_chat.id
+            st["msg_id"] = None
+
+            await context.bot.send_message(
+                update.effective_chat.id,
+                "⏳ برای ادامه لازم است عضو گروه شوید:",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            await context.bot.send_message(
+                update.effective_chat.id,
+                t("fwd_join_prompt",
+                  title=html.escape(join.title) or "گروه خصوصی"),
+                parse_mode="HTML",
+                reply_markup=fwd_join_kb(join.hash),
+            )
+            return
+        except Exception as e:
+            logger.warning(f"Manual {target} resolve failed ({text}): {e}")
+            await context.bot.send_message(
+                update.effective_chat.id, forwarder.resolve_error_message(e)
+            )
+            return
+
+        if is_own_management_bot(entity):
+            await context.bot.send_message(update.effective_chat.id, OWN_BOT_LOOP_ERROR_FA)
+            return
+
+        fn = str(getattr(entity, "first_name", None) or "").strip()
+        ln = str(getattr(entity, "last_name", None) or "").strip()
+        uname = getattr(entity, "username", None)
+        name = (
+            getattr(entity, "title", None)
+            or " ".join(p for p in (fn, ln) if p).strip()
+            or (f"@{uname}" if uname else str(getattr(entity, "id", text)))
+        )
+
+    if target == "dst" and st.get("src") and _same_peer(st["src"].get("entity"), entity):
         await context.bot.send_message(
             update.effective_chat.id,
-            f"✅ مقصد: <b>{html.escape(str(name))}</b>",
-            parse_mode="HTML",
-            reply_markup=back_kb("fwd_start"),
+            "❌ مبدأ و مقصد نمی‌توانند یکسان باشند.",
         )
+        return
+
+    await apply_picked_forward_entity(update, context, user, target, entity, str(name))

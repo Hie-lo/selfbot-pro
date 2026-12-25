@@ -279,3 +279,74 @@ def validate_file_size(
         return size <= max_mb * 1024 * 1024
     except Exception:
         return False
+
+
+OWN_BOT_LOOP_ERROR_FA = "⚠️ نمی‌توانی خود ربات Xp را به‌عنوان مبدأ یا مقصد انتخاب کنی."
+
+
+def is_own_management_bot(
+    entity_or_id,
+    *,
+    bot_id: int | None = None,
+    bot_username: str | None = None,
+) -> bool:
+    """تشخیص همسان‌بودن مبدأ/مقصد با ربات مدیریتی (`@selfer_pro_bot`) برای جلوگیری از حلقه."""
+    if entity_or_id is None:
+        return False
+
+    target_bot_id = bot_id
+    if target_bot_id is None:
+        try:
+            from config import BOT_TOKEN
+
+            tok_prefix = str(BOT_TOKEN or "").split(":", 1)[0].strip()
+            if tok_prefix.isdigit():
+                target_bot_id = int(tok_prefix)
+        except Exception:
+            target_bot_id = None
+
+    expected_unames = {"selfer_pro_bot"}
+    if bot_username:
+        cleaned = str(bot_username).strip().lstrip("@").lower()
+        if cleaned:
+            expected_unames.add(cleaned)
+
+    try:
+        from core import runtime
+
+        rt_bot = getattr(runtime, "bot", None)
+        rt_uname = getattr(rt_bot, "username", None)
+        if rt_uname:
+            expected_unames.add(str(rt_uname).strip().lstrip("@").lower())
+        rt_id = getattr(rt_bot, "id", None)
+        if target_bot_id is None and rt_id is not None:
+            target_bot_id = int(rt_id)
+    except Exception:
+        pass
+
+    if isinstance(entity_or_id, int):
+        return bool(target_bot_id is not None and int(entity_or_id) == int(target_bot_id))
+
+    if isinstance(entity_or_id, str):
+        raw = entity_or_id.strip()
+        if not raw:
+            return False
+        if raw.lstrip("-").isdigit():
+            return bool(target_bot_id is not None and int(raw) == int(target_bot_id))
+        uname = raw.lstrip("@").lower()
+        return bool(uname and uname in expected_unames)
+
+    uname = getattr(entity_or_id, "username", None)
+    if uname and str(uname).strip().lstrip("@").lower() in expected_unames:
+        return True
+
+    raw_uid = getattr(entity_or_id, "id", None)
+    if raw_uid is None:
+        raw_uid = getattr(entity_or_id, "user_id", None)
+    if raw_uid is not None and target_bot_id is not None:
+        try:
+            if int(raw_uid) == int(target_bot_id):
+                return True
+        except Exception:
+            pass
+    return False

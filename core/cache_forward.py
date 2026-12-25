@@ -548,12 +548,17 @@ async def _capture(job: CacheForwardJob, client, source) -> bool:
         if not chunk:
             break
 
+        source_is_bot = isinstance(source, types.User) and bool(getattr(source, "bot", False))
         rows = []
         last_id = None
         for m in chunk:
             if job.cancel_requested:
                 break
             if getattr(m, "action", None) is not None:
+                job.skipped += 1
+                last_id = m.id
+                continue
+            if source_is_bot and getattr(m, "out", False):
                 job.skipped += 1
                 last_id = m.id
                 continue

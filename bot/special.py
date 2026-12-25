@@ -894,6 +894,12 @@ async def _enable_listen(user_id: int, src_id, src_title: str, dst_id,
         from database import db
         from core.client_manager import get_client
         from core.plugin_manager import enable_plugin, get_active_plugins
+        from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot
+
+        if is_own_management_bot(src_id) or is_own_management_bot(dst_id):
+            return False, OWN_BOT_LOOP_ERROR_FA
+        if int(src_id) == int(dst_id):
+            return False, "مبدأ و مقصد نمی‌توانند یکسان باشند"
 
         client = await get_client(user_id)
         if not client:

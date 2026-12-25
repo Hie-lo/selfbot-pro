@@ -309,6 +309,12 @@ _TRANSIENT_FSM_KEYS: tuple[str, ...] = (
     "login_phone",
     "login_phone_hash",
     "mon_source_ref",
+    "mon_source_title",
+    "mon_source_info",
+    "mon_picker_open",
+    "fwd",
+    "fwd_pending_join",
+    "fwd_picker_open",
     "receipt_plan_title",
     "user_msg_target",
     "user_msg_text",
@@ -321,7 +327,10 @@ async def _dismiss_joiner_picker_if_open(
     chat_id: int | None,
 ) -> None:
     ud = getattr(context, "user_data", None)
-    if isinstance(ud, dict) and ud.pop("joiner_picker_open", None):
+    if not isinstance(ud, dict):
+        return
+    was_open = any(ud.pop(k, None) for k in ("joiner_picker_open", "mon_picker_open", "fwd_picker_open"))
+    if was_open:
         from bot.chat_picker import dismiss_reply_picker
 
         await dismiss_reply_picker(getattr(context, "bot", None), chat_id)
@@ -1166,84 +1175,274 @@ async def handle_joiner_dest_input(update: Update, context: ContextTypes.DEFAULT
 
 
 async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """دریافت نتیجه انتخابگر بومی چت/کانال/گروه/کاربر تلگرام (CHAT_SHARED)."""
+    """دریافت نتیجه انتخابگر بومی چت/کانال/گروه/ربات/کاربر تلگرام (CHAT_SHARED / USERS_SHARED)."""
     msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
-    chat_shared = getattr(msg, "chat_shared", None) if msg is not None else None
-    if chat_shared is None:
+    if msg is None:
+        return
+
+    chat_shared = getattr(msg, "chat_shared", None)
+    users_shared = getattr(msg, "users_shared", None)
+    if chat_shared is None and users_shared is None:
         return
 
     from telegram import InlineKeyboardMarkup, ReplyKeyboardRemove
-    from bot.chat_picker import JOINER_PICKER_REQUEST_IDS, resolve_shared_chat_destination
+    from bot.chat_picker import (
+        ALL_PICKER_REQUEST_IDS,
+        FWD_DST_PICKER_REQUEST_IDS,
+        FWD_SRC_PICKER_REQUEST_IDS,
+        JOINER_PICKER_REQUEST_IDS,
+        MON_DST_PICKER_REQUEST_IDS,
+        MON_SRC_PICKER_REQUEST_IDS,
+        build_forward_dest_picker_keyboard,
+        build_monitor_dest_picker_keyboard,
+        resolve_shared_chat_destination,
+        resolve_shared_chat_with_entity,
+        resolve_shared_user_destination,
+    )
     from bot.special import _render_joiner_settings
     from bot.ui_theme import styled_button
+    from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot
 
-    req_id = getattr(chat_shared, "request_id", None)
-    if req_id not in JOINER_PICKER_REQUEST_IDS:
+    if chat_shared is not None:
+        req_id = getattr(chat_shared, "request_id", None)
+        shared_user = None
+    else:
+        req_id = getattr(users_shared, "request_id", None)
+        users_seq = getattr(users_shared, "users", None) or []
+        shared_user = users_seq[0] if users_seq else None
+
+    if req_id not in ALL_PICKER_REQUEST_IDS:
         return
 
     user = await get_or_create_user(update)
     ud = getattr(context, "user_data", None)
-    if not isinstance(ud, dict) or not ud.get("awaiting_joiner_dest"):
-        if isinstance(ud, dict):
-            ud.pop("joiner_picker_open", None)
-        await msg.reply_text(
-            "⏱ این انتخاب منقضی شده است؛ اگر قصد تغییر مقصد جوینر را داری، دوباره از پنل اقدام کن.",
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return
+    chat_id = getattr(getattr(update, "effective_chat", None), "id", None) or getattr(msg, "chat_id", None)
 
-    if not await entitlements.is_feature_allowed(user["id"], "joiner"):
+    # ── ۱) مقصد ذخیره‌ی جوینر ──
+    if req_id in JOINER_PICKER_REQUEST_IDS:
+        if not isinstance(ud, dict) or not ud.get("awaiting_joiner_dest"):
+            if isinstance(ud, dict):
+                ud.pop("joiner_picker_open", None)
+            await msg.reply_text(
+                "⏱ این انتخاب منقضی شده است؛ اگر قصد تغییر مقصد جوینر را داری، دوباره از پنل اقدام کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        if not await entitlements.is_feature_allowed(user["id"], "joiner"):
+            ud.pop("awaiting_joiner_dest", None)
+            ud.pop("joiner_picker_open", None)
+            session = await db.get_session(user["id"])
+            await msg.reply_text("⛔ این بخش در دسترس نیست.", reply_markup=ReplyKeyboardRemove())
+            await msg.reply_text(
+                "منوی اصلی:",
+                reply_markup=await main_kb_for_user(
+                    update.effective_user.id, session is not None, db_user_id=user["id"]
+                ),
+            )
+            return
+
+        ok, target_id, target_title, err_msg = await resolve_shared_chat_destination(
+            user["id"], chat_shared
+        )
+        if not ok or target_id is None:
+            await msg.reply_text(
+                f"{err_msg}\n\nمی‌توانی چت دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_button("❌ انصراف", callback_data="sp:jn:menu", style="danger")]
+                ]),
+            )
+            return
+
+        await db.set_storage_target(
+            user["id"],
+            "joiner",
+            "custom",
+            int(target_id),
+            str(target_title)[:255],
+        )
         ud.pop("awaiting_joiner_dest", None)
         ud.pop("joiner_picker_open", None)
-        session = await db.get_session(user["id"])
+
         await msg.reply_text(
-            "⛔ این بخش در دسترس نیست.",
+            "✅ <b>مقصد ذخیره‌ی جوینر تنظیم شد</b>\n\n"
+            f"📂 نام مقصد: <b>{html.escape(str(target_title))}</b>\n"
+            f"🔖 آیدی عددی: <code>{int(target_id)}</code>",
+            parse_mode="HTML",
             reply_markup=ReplyKeyboardRemove(),
         )
+        j_txt, j_kb = await _render_joiner_settings(user["id"])
         await msg.reply_text(
-            "منوی اصلی:",
-            reply_markup=await main_kb_for_user(
-                update.effective_user.id, session is not None, db_user_id=user["id"]
-            ),
+            j_txt,
+            parse_mode="HTML",
+            reply_markup=j_kb,
+            disable_web_page_preview=True,
         )
         return
 
-    ok, target_id, target_title, err_msg = await resolve_shared_chat_destination(
-        user["id"], chat_shared
-    )
-    if not ok or target_id is None:
-        await msg.reply_text(
-            f"{err_msg}\n\nمی‌توانی چت دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
-            reply_markup=InlineKeyboardMarkup([
-                [styled_button("❌ انصراف", callback_data="sp:jn:menu", style="danger")]
-            ]),
+    # ── ۲) مبدأ / مقصد مانیتور کانال ──
+    if req_id in (MON_SRC_PICKER_REQUEST_IDS | MON_DST_PICKER_REQUEST_IDS):
+        want_src = req_id in MON_SRC_PICKER_REQUEST_IDS
+        expected_key = "awaiting_mon_source" if want_src else "awaiting_mon_dest"
+        if not isinstance(ud, dict) or not ud.get(expected_key):
+            if isinstance(ud, dict):
+                ud.pop("mon_picker_open", None)
+            await msg.reply_text(
+                "⏱ این انتخاب منقضی شده است؛ اگر قصد ثبت مسیر مانیتور را داری، دوباره از پنل اقدام کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
+            _clear_monitor_fsm(ud)
+            session = await db.get_session(user["id"])
+            await msg.reply_text("⛔ این بخش در دسترس نیست.", reply_markup=ReplyKeyboardRemove())
+            await msg.reply_text(
+                "منوی اصلی:",
+                reply_markup=await main_kb_for_user(
+                    update.effective_user.id, session is not None, db_user_id=user["id"]
+                ),
+            )
+            return
+
+        client = client_manager.active_clients.get(user["id"]) or await client_manager.get_client(user["id"])
+        if not client:
+            _clear_monitor_fsm(ud)
+            session = await db.get_session(user["id"])
+            await msg.reply_text(
+                "⚠️ اکانت سلف‌باتت متصل نیست؛ اول اکانت را وصل کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            await msg.reply_text(
+                "منوی اصلی:",
+                reply_markup=await main_kb_for_user(
+                    update.effective_user.id, session is not None, db_user_id=user["id"]
+                ),
+            )
+            return
+
+        if shared_user is not None:
+            ok, _ent, target_id, target_title, err_msg = await resolve_shared_user_destination(
+                client, shared_user
+            )
+        else:
+            ok, _ent, target_id, target_title, err_msg = await resolve_shared_chat_with_entity(
+                client, chat_shared
+            )
+
+        if not ok or target_id is None:
+            await msg.reply_text(
+                f"{err_msg}\n\nمی‌توانی مورد دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
+            )
+            return
+
+        if want_src:
+            ud["mon_source_ref"] = str(target_id)
+            ud["mon_source_title"] = str(target_title)[:255]
+            ud["mon_source_info"] = {"id": int(target_id), "title": str(target_title)[:255]}
+            ud.pop("awaiting_mon_source", None)
+            ud["awaiting_mon_dest"] = True
+            ud["mon_picker_open"] = True
+            await msg.reply_text(
+                f"✅ منبع دریافت شد: <b>{html.escape(str(target_title))}</b> (<code>{int(target_id)}</code>)\n\n"
+                "حالا از دکمه‌های پایین <b>مقصد</b> را انتخاب کن، یا آیدی/یوزرنیم/لینک/<code>me</code> بفرست:",
+                parse_mode="HTML",
+                reply_markup=build_monitor_dest_picker_keyboard(),
+            )
+            return
+
+        # Monitor destination selected
+        src_info = ud.get("mon_source_info") or {}
+        src_id = src_info.get("id")
+        src_title = src_info.get("title") or str(ud.get("mon_source_ref") or "")
+        if not src_id:
+            _clear_monitor_fsm(ud)
+            await msg.reply_text(
+                "❌ منبع مشخص نیست؛ دوباره از منوی مانیتور شروع کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        if int(src_id) == int(target_id):
+            await msg.reply_text("❌ مبدأ و مقصد نمی‌توانند یکسان باشند. مقصد دیگری انتخاب کن یا «❌ انصراف» بزن.")
+            return
+
+        await _finalize_monitor_route(
+            update, context, user, int(src_id), str(src_title), int(target_id), str(target_title)
         )
         return
 
-    await db.set_storage_target(
-        user["id"],
-        "joiner",
-        "custom",
-        int(target_id),
-        str(target_title)[:255],
-    )
-    ud.pop("awaiting_joiner_dest", None)
-    ud.pop("joiner_picker_open", None)
+    # ── ۳) مبدأ / مقصد فوروارد محتوا ──
+    if req_id in (FWD_SRC_PICKER_REQUEST_IDS | FWD_DST_PICKER_REQUEST_IDS):
+        want_src = req_id in FWD_SRC_PICKER_REQUEST_IDS
+        expected_target = "src" if want_src else "dst"
+        if not isinstance(ud, dict) or ud.get("awaiting_fwd_manual") != expected_target:
+            if isinstance(ud, dict):
+                ud.pop("fwd_picker_open", None)
+            await msg.reply_text(
+                "⏱ این انتخاب منقضی شده است؛ دوباره از بخش «📥 فوروارد محتوا» اقدام کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
 
-    await msg.reply_text(
-        "✅ <b>مقصد ذخیره‌ی جوینر تنظیم شد</b>\n\n"
-        f"📂 نام مقصد: <b>{html.escape(str(target_title))}</b>\n"
-        f"🔖 آیدی عددی: <code>{int(target_id)}</code>",
-        parse_mode="HTML",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    j_txt, j_kb = await _render_joiner_settings(user["id"])
-    await msg.reply_text(
-        j_txt,
-        parse_mode="HTML",
-        reply_markup=j_kb,
-        disable_web_page_preview=True,
-    )
+        if not await entitlements.is_feature_allowed(user["id"], "forward_channel"):
+            ud.pop("awaiting_fwd_manual", None)
+            ud.pop("fwd_picker_open", None)
+            await msg.reply_text("⛔ این بخش در دسترس نیست.", reply_markup=ReplyKeyboardRemove())
+            return
+
+        client = client_manager.active_clients.get(user["id"]) or await client_manager.get_client(user["id"])
+        if not client:
+            ud.pop("awaiting_fwd_manual", None)
+            ud.pop("fwd_picker_open", None)
+            await msg.reply_text(
+                "⚠️ اکانت سلف‌باتت متصل نیست؛ اول اکانت را وصل کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        if shared_user is not None:
+            ok, entity, target_id, target_title, err_msg = await resolve_shared_user_destination(
+                client, shared_user
+            )
+        else:
+            ok, entity, target_id, target_title, err_msg = await resolve_shared_chat_with_entity(
+                client, chat_shared
+            )
+
+        if not ok or entity is None:
+            await msg.reply_text(
+                f"{err_msg}\n\nمی‌توانی چت دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
+            )
+            return
+
+        from bot.forward import _same_peer, _state as fwd_state, apply_picked_forward_entity
+
+        if is_own_management_bot(entity):
+            await msg.reply_text(OWN_BOT_LOOP_ERROR_FA)
+            return
+
+        if not want_src:
+            fst = fwd_state(context)
+            src_info = fst.get("src") or {}
+            if not src_info:
+                ud.pop("awaiting_fwd_manual", None)
+                ud.pop("fwd_picker_open", None)
+                await msg.reply_text("❌ اول چت مبدأ را انتخاب کن.", reply_markup=ReplyKeyboardRemove())
+                return
+            if _same_peer(src_info.get("entity"), entity):
+                await msg.reply_text("❌ مبدأ و مقصد نمی‌توانند یکسان باشند. مقصد دیگری انتخاب کن یا «❌ انصراف» بزن.")
+                return
+
+        await apply_picked_forward_entity(
+            update,
+            context,
+            user,
+            expected_target,
+            entity,
+            str(target_title),
+            remove_reply_kb=True,
+        )
 
 
 # ═══════════════════════════════════
@@ -1927,10 +2126,104 @@ STATE_MON_SOURCE = 10
 STATE_MON_DEST = 11
 
 
+def _clear_monitor_fsm(ud: dict | None) -> bool:
+    """پاکسازی هدفمند وضعیت‌های مانیتور بدون دست‌زدن به بقیه داده‌های کاربر."""
+    if not isinstance(ud, dict):
+        return False
+    for k in (
+        "awaiting_mon_source",
+        "awaiting_mon_dest",
+        "mon_source_ref",
+        "mon_source_title",
+        "mon_source_info",
+    ):
+        ud.pop(k, None)
+    return bool(ud.pop("mon_picker_open", None))
+
+
+async def _resolve_monitor_entity_input(client, raw_text: str):
+    """تبدیل `@username`، آیدی عددی یا لینک `t.me/...` به entity سلف‌بات."""
+    from core.security import validate_telegram_chat_link
+    from plugins.base import resolve_entity_safe
+
+    cleaned = raw_text.strip()
+    if "t.me/" in cleaned.lower() or "telegram.me/" in cleaned.lower():
+        parsed = validate_telegram_chat_link(cleaned)
+        if parsed:
+            cleaned = parsed
+    return await resolve_entity_safe(client, cleaned, logger)
+
+
+def _entity_display_title(entity, fallback: str) -> str:
+    title = getattr(entity, "title", None)
+    if title:
+        return str(title)
+    fn = str(getattr(entity, "first_name", None) or "").strip()
+    ln = str(getattr(entity, "last_name", None) or "").strip()
+    full = " ".join(p for p in (fn, ln) if p).strip()
+    if full:
+        return full
+    uname = getattr(entity, "username", None)
+    if uname:
+        return f"@{uname}"
+    return str(fallback)
+
+
+async def _finalize_monitor_route(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: dict,
+    src_id: int,
+    src_title: str,
+    dst_id: int,
+    dst_title: str,
+) -> None:
+    from telegram import ReplyKeyboardRemove
+
+    await db.set_channel_route(
+        user["id"], int(src_id), str(src_title)[:255], "custom", int(dst_id), str(dst_title)[:255]
+    )
+
+    from core.plugin_manager import get_active_plugins
+    plugins = get_active_plugins(user["id"])
+    monitor = plugins.get("channel_monitor")
+    if monitor:
+        await monitor.reload_routes()
+
+    _clear_monitor_fsm(getattr(context, "user_data", None))
+
+    safe_src_title = html.escape(str(src_title))
+    safe_dst_title = html.escape(str(dst_title))
+
+    msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    if msg is not None:
+        await msg.reply_text(
+            f"✅ <b>مسیر مانیتور ثبت شد:</b>\n\n"
+            f"📥 منبع: <b>{safe_src_title}</b> (<code>{int(src_id)}</code>)\n"
+            f"📤 مقصد: <b>{safe_dst_title}</b> (<code>{int(dst_id)}</code>)",
+            reply_markup=ReplyKeyboardRemove(),
+            parse_mode="HTML",
+        )
+        routes = await db.get_all_channel_routes(user["id"])
+        await msg.reply_text(
+            "📡 <b>مانیتور کانال و ربات</b>\n\nبرای مدیریت مسیرها از گزینه‌های زیر استفاده کن:",
+            reply_markup=monitor_menu_kb(routes),
+            parse_mode="HTML",
+        )
+    logger.info(f"Monitor route added: {src_id} -> {dst_id}")
+
+
 async def cb_monitor_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """نمایش لیست مسیرهای مانیتور"""
     query = update.callback_query
     user = await get_or_create_user(update)
+    if _clear_monitor_fsm(getattr(context, "user_data", None)):
+        from bot.chat_picker import dismiss_reply_picker
+
+        _cid = getattr(getattr(query, "message", None), "chat_id", None) or (
+            update.effective_user.id if update.effective_user else None
+        )
+        await dismiss_reply_picker(getattr(context, "bot", None), _cid)
     if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
         await _deny_storage_stale(query, update, user)
         return
@@ -1939,8 +2232,8 @@ async def cb_monitor_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     routes = await db.get_all_channel_routes(user["id"])
 
     await query.edit_message_text(
-        "📡 <b>مانیتور کانال</b>\n\n"
-        "هر کانال را به یک مقصد وصل کنید.\n"
+        "📡 <b>مانیتور کانال و ربات</b>\n\n"
+        "هر کانال، گروه یا رباتی را به یک مقصد وصل کنید.\n"
         "با دکمه ✅/❌ فعال/غیرفعال کنید.\n"
         "با 🗑 حذف کنید.",
         reply_markup=monitor_menu_kb(routes),
@@ -2055,24 +2348,41 @@ async def cb_mon_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer()
 
+    _clear_monitor_fsm(getattr(context, "user_data", None))
     context.user_data["awaiting_mon_source"] = True
+    context.user_data["mon_picker_open"] = True
 
     await query.edit_message_text(
         "📡 <b>اضافه کردن مسیر جدید</b>\n\n"
-        "آیدی یا یوزرنیم <b>کانال منبع</b> را بفرستید:\n\n"
-        "مثال: <code>@channel_name</code> یا <code>-1001234567890</code>\n\n"
-        "برای انصراف /cancel بزنید",
+        "از دکمه‌های پایین مستقیم 📢 کانال، 👥 گروه یا 🤖 ربات منبع را انتخاب کن،\n"
+        "یا یوزرنیم (<code>@channel</code> / <code>@SomeBot</code>)، لینک <code>t.me/...</code> "
+        "یا آیدی عددی (<code>-100...</code>) را بفرست:\n\n"
+        "برای لغو «❌ انصراف» را بزن یا /cancel بفرست.",
+        reply_markup=back_kb("storage_monitor_menu"),
         parse_mode="HTML",
     )
+    _bot = getattr(context, "bot", None)
+    _chat_id = getattr(getattr(query, "message", None), "chat_id", None) or (
+        update.effective_user.id if update.effective_user else None
+    )
+    if _bot is not None and callable(getattr(_bot, "send_message", None)) and _chat_id:
+        try:
+            from bot.chat_picker import build_monitor_source_picker_keyboard
+
+            await _bot.send_message(
+                chat_id=int(_chat_id),
+                text="👇 مبدأ را از دکمه‌های زیر انتخاب کن یا آیدی/یوزرنیم بفرست:",
+                reply_markup=build_monitor_source_picker_keyboard(),
+            )
+        except Exception as exc:
+            logger.debug(f"monitor source picker send failed: {exc}")
 
 
 async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """دریافت کانال منبع"""
+    """دریافت مبدأ مانیتور (کانال، گروه یا ربات)"""
     user = await get_or_create_user(update)
     if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
-        context.user_data.pop("awaiting_mon_source", None)
-        context.user_data.pop("awaiting_mon_dest", None)
-        context.user_data.pop("mon_source_ref", None)
+        _clear_monitor_fsm(getattr(context, "user_data", None))
         session = await db.get_session(user["id"])
         await update.message.reply_text(
             "⛔ این بخش در دسترس نیست.",
@@ -2082,30 +2392,86 @@ async def handle_mon_source_input(update: Update, context: ContextTypes.DEFAULT_
         )
         return
 
-    text = update.message.text.strip()
-    safe_text = html.escape(text)
+    from telegram import ReplyKeyboardRemove
+    from bot.chat_picker import PICK_CANCEL_TEXT, build_monitor_dest_picker_keyboard
+    from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot
 
-    # اعتبارسنجی فرمت
-    if not (text.startswith("@") or text.lstrip("-").isdigit()):
+    text = (getattr(update.message, "text", None) or "").strip()
+    if text in (PICK_CANCEL_TEXT, "انصراف"):
+        _clear_monitor_fsm(getattr(context, "user_data", None))
+        routes = await db.get_all_channel_routes(user["id"])
         await update.message.reply_text(
-            "❌ <b>فرمت نامعتبر است.</b>\n\n"
-            "لطفاً یکی از این فرمت‌ها را بفرستید:\n"
-            "• یوزرنیم با @ (مثل <code>@channel</code>)\n"
-            "• آیدی عددی (مثل <code>-1001234567890</code>)\n\n"
-            "برای انصراف /cancel بزنید",
+            "✖️ افزودن مسیر مانیتور لغو شد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await update.message.reply_text(
+            "📡 <b>مانیتور کانال و ربات</b>",
+            reply_markup=monitor_menu_kb(routes),
             parse_mode="HTML",
         )
         return
 
-    context.user_data["mon_source_ref"] = text
+    low_t = text.lower()
+    is_valid_shape = (
+        (text.startswith("@") and len(text) > 1)
+        or text.lstrip("-").isdigit()
+        or ("t.me/" in low_t or "telegram.me/" in low_t)
+    )
+    if not is_valid_shape:
+        await update.message.reply_text(
+            "❌ <b>فرمت نامعتبر است.</b>\n\n"
+            "از دکمه‌های پایین انتخاب کن یا یکی از این فرمت‌ها را بفرست:\n"
+            "• یوزرنیم با @ (مثل <code>@channel</code> یا <code>@SomeBot</code>)\n"
+            "• آیدی عددی یا لینک <code>t.me/...</code>\n\n"
+            "برای لغو «❌ انصراف» را بزن یا /cancel بفرست.",
+            parse_mode="HTML",
+        )
+        return
+
+    if is_own_management_bot(text):
+        await update.message.reply_text(OWN_BOT_LOOP_ERROR_FA)
+        return
+
+    from core.client_manager import get_client
+    client = await get_client(user["id"])
+    if not client:
+        _clear_monitor_fsm(getattr(context, "user_data", None))
+        await update.message.reply_text(
+            "❌ اکانت متصل نیست.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+
+    try:
+        from telethon import utils
+        src_entity = await _resolve_monitor_entity_input(client, text)
+        if not src_entity:
+            raise ValueError("Source not found")
+        if is_own_management_bot(src_entity):
+            await update.message.reply_text(OWN_BOT_LOOP_ERROR_FA)
+            return
+        src_id = int(utils.get_peer_id(src_entity))
+        src_title = _entity_display_title(src_entity, text)
+    except Exception as exc:
+        logger.debug(f"Monitor source resolve failed ({text}): {type(exc).__name__}")
+        await update.message.reply_text(
+            f"❌ چت یا ربات «<b>{html.escape(text[:80])}</b>» پیدا نشد.\n\n"
+            "مطمئن شو اکانتت عضو کانال هست یا با ربات چت داشته؛ دوباره بفرست یا از دکمه‌ها انتخاب کن:",
+            parse_mode="HTML",
+        )
+        return
+
+    context.user_data["mon_source_ref"] = str(src_id)
+    context.user_data["mon_source_title"] = src_title[:255]
+    context.user_data["mon_source_info"] = {"id": int(src_id), "title": src_title[:255]}
     context.user_data.pop("awaiting_mon_source", None)
     context.user_data["awaiting_mon_dest"] = True
+    context.user_data["mon_picker_open"] = True
 
     await update.message.reply_text(
-        f"✅ منبع دریافت شد: <code>{safe_text}</code>\n\n"
-        f"حالا آیدی یا یوزرنیم <b>مقصد</b> را بفرستید:\n\n"
-        f"مثال: <code>@dest_channel</code> یا <code>-1001234567890</code>\n\n"
-        f"برای انصراف /cancel بزنید",
+        f"✅ منبع دریافت شد: <b>{html.escape(src_title)}</b> (<code>{src_id}</code>)\n\n"
+        "حالا از دکمه‌های پایین <b>مقصد</b> را انتخاب کن، یا آیدی/یوزرنیم/لینک/<code>me</code> بفرست:",
+        reply_markup=build_monitor_dest_picker_keyboard(),
         parse_mode="HTML",
     )
 
@@ -2114,9 +2480,7 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
     """دریافت مقصد و ثبت مسیر"""
     user = await get_or_create_user(update)
     if not await entitlements.is_feature_allowed(user["id"], "channel_monitor"):
-        context.user_data.pop("awaiting_mon_source", None)
-        context.user_data.pop("awaiting_mon_dest", None)
-        context.user_data.pop("mon_source_ref", None)
+        _clear_monitor_fsm(getattr(context, "user_data", None))
         session = await db.get_session(user["id"])
         await update.message.reply_text(
             "⛔ این بخش در دسترس نیست.",
@@ -2126,85 +2490,122 @@ async def handle_mon_dest_input(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    src_ref = context.user_data.get("mon_source_ref", "")
-    dst_ref = update.message.text.strip()
+    from telegram import ReplyKeyboardRemove
+    from bot.chat_picker import PICK_CANCEL_TEXT
+    from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot
 
-    # اعتبارسنجی
-    if not src_ref:
+    dst_ref = (getattr(update.message, "text", None) or "").strip()
+    if dst_ref in (PICK_CANCEL_TEXT, "انصراف"):
+        _clear_monitor_fsm(getattr(context, "user_data", None))
+        routes = await db.get_all_channel_routes(user["id"])
+        await update.message.reply_text(
+            "✖️ افزودن مسیر مانیتور لغو شد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await update.message.reply_text(
+            "📡 <b>مانیتور کانال و ربات</b>",
+            reply_markup=monitor_menu_kb(routes),
+            parse_mode="HTML",
+        )
+        return
+
+    src_info = context.user_data.get("mon_source_info") or {}
+    src_ref = context.user_data.get("mon_source_ref", "")
+    if not src_info.get("id") and not src_ref:
+        _clear_monitor_fsm(getattr(context, "user_data", None))
         await update.message.reply_text(
             "❌ منبع مشخص نیست. از اول شروع کنید.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await update.message.reply_text(
+            "منوی اصلی:",
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, True, db_user_id=user["id"]
             ),
         )
-        context.user_data.clear()
         return
 
-    if not (dst_ref.startswith("@") or dst_ref.lstrip("-").isdigit()):
+    low_d = dst_ref.lower()
+    is_saved = low_d in ("me", "saved", "ذخیره", "سیو")
+    is_valid_shape = (
+        is_saved
+        or (dst_ref.startswith("@") and len(dst_ref) > 1)
+        or dst_ref.lstrip("-").isdigit()
+        or ("t.me/" in low_d or "telegram.me/" in low_d)
+    )
+    if not is_valid_shape:
         await update.message.reply_text(
             "❌ <b>فرمت مقصد نامعتبر است.</b>\n\n"
-            "لطفاً یوزرنیم با @ یا آیدی عددی بفرستید.\n\n"
-            "برای انصراف /cancel بزنید",
+            "از دکمه‌های پایین انتخاب کن یا یوزرنیم با @، لینک <code>t.me/...</code>، آیدی عددی یا <code>me</code> بفرست:",
             parse_mode="HTML",
         )
+        return
+
+    if is_own_management_bot(dst_ref):
+        await update.message.reply_text(OWN_BOT_LOOP_ERROR_FA)
         return
 
     from core.client_manager import get_client
     client = await get_client(user["id"])
 
     if not client:
+        _clear_monitor_fsm(getattr(context, "user_data", None))
         await update.message.reply_text(
             "❌ اکانت متصل نیست.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        await update.message.reply_text(
+            "منوی اصلی:",
             reply_markup=await main_kb_for_user(
                 update.effective_user.id, False, db_user_id=user["id"]
             ),
         )
-        context.user_data.clear()
         return
 
     try:
         from telethon import utils
-        src_entity = await client.get_entity(src_ref)
-        dst_entity = await client.get_entity(dst_ref)
 
-        src_id = utils.get_peer_id(src_entity)
-        dst_id = utils.get_peer_id(dst_entity)
-        src_title = getattr(src_entity, "title", src_ref)
-        dst_title = getattr(dst_entity, "title", dst_ref)
+        if src_info.get("id"):
+            src_id = int(src_info["id"])
+            src_title = str(src_info.get("title") or src_id)
+        else:
+            src_entity = await _resolve_monitor_entity_input(client, str(src_ref))
+            if not src_entity:
+                raise ValueError("Source not found")
+            if is_own_management_bot(src_entity):
+                await update.message.reply_text(OWN_BOT_LOOP_ERROR_FA)
+                return
+            src_id = int(utils.get_peer_id(src_entity))
+            src_title = _entity_display_title(src_entity, str(src_ref))
 
-        await db.set_channel_route(
-            user["id"], src_id, src_title, "custom", dst_id, dst_title
-        )
+        if is_saved:
+            me = await client.get_me()
+            dst_id = int(utils.get_peer_id(me))
+            dst_title = "Saved Messages"
+        else:
+            dst_entity = await _resolve_monitor_entity_input(client, dst_ref)
+            if not dst_entity:
+                raise ValueError("Destination not found")
+            if is_own_management_bot(dst_entity):
+                await update.message.reply_text(OWN_BOT_LOOP_ERROR_FA)
+                return
+            dst_id = int(utils.get_peer_id(dst_entity))
+            dst_title = _entity_display_title(dst_entity, dst_ref)
 
-        from core.plugin_manager import get_active_plugins
-        plugins = get_active_plugins(user["id"])
-        monitor = plugins.get("channel_monitor")
-        if monitor:
-            await monitor.reload_routes()
+        if src_id == dst_id:
+            await update.message.reply_text(
+                "❌ مبدأ و مقصد نمی‌توانند یکسان باشند. مقصد دیگری بفرست یا «❌ انصراف» بزن."
+            )
+            return
 
-        safe_src_title = html.escape(str(src_title))
-        safe_dst_title = html.escape(str(dst_title))
-
-        await update.message.reply_text(
-            f"✅ مسیر ثبت شد:\n"
-            f"📥 منبع: <b>{safe_src_title}</b>\n"
-            f"📤 مقصد: <b>{safe_dst_title}</b>",
-            reply_markup=await main_kb_for_user(
-                update.effective_user.id, True, db_user_id=user["id"]
-            ),
-            parse_mode="HTML",
-        )
-        logger.info(f"Monitor route added: {src_id} -> {dst_id}")
-
+        await _finalize_monitor_route(update, context, user, src_id, src_title, dst_id, dst_title)
     except Exception as e:
         logger.error(f"Monitor add failed: {e}")
         await update.message.reply_text(
             f"❌ {html.escape(humanize_error(e, action='ثبت مسیر مانیتور'))}\n\n"
-            "مطمئن شو اکانتت عضو کانال‌های مبدأ و مقصد است.",
+            "مطمئن شو اکانتت عضو کانال مقصد است یا دوباره انتخاب کن:",
             parse_mode="HTML",
         )
-
-    context.user_data.clear()
 
 
 
@@ -2315,6 +2716,17 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("profile_input", None)
             if context.user_data.get("cp_input") and (cb and not (cb.data or "").startswith("cp:")):
                 context.user_data.pop("cp_input", None)
+            if cb and not (cb.data or "").startswith("fwd"):
+                context.user_data.pop("awaiting_fwd_search", None)
+                context.user_data.pop("awaiting_fwd_manual", None)
+                context.user_data.pop("fwd_picker_open", None)
+            if cb and not ((cb.data or "").startswith("mon") or (cb.data or "").startswith("storage_monitor")):
+                context.user_data.pop("awaiting_mon_source", None)
+                context.user_data.pop("awaiting_mon_dest", None)
+                context.user_data.pop("mon_source_ref", None)
+                context.user_data.pop("mon_source_title", None)
+                context.user_data.pop("mon_source_info", None)
+                context.user_data.pop("mon_picker_open", None)
 
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):
@@ -2610,9 +3022,9 @@ def register_handlers(app: Application):
         handle_dice_group_stake_reply,
     ))
 
-    # ── ۶.۶ انتخابگر بومی چت/کانال/گروه/کاربر (CHAT_SHARED) ──
+    # ── ۶.۶ انتخابگر بومی چت/کانال/گروه/ربات/کاربر (CHAT_SHARED / USERS_SHARED) ──
     app.add_handler(MessageHandler(
-        filters.ChatType.PRIVATE & filters.StatusUpdate.CHAT_SHARED,
+        filters.ChatType.PRIVATE & (filters.StatusUpdate.CHAT_SHARED | filters.StatusUpdate.USERS_SHARED),
         handle_shared_chat_picker,
     ))
 

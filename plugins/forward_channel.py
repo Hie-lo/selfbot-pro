@@ -19,9 +19,9 @@
 
 import logging
 
-from telethon import events
+from telethon import events, utils
 
-from plugins.base import BasePlugin
+from plugins.base import BasePlugin, resolve_entity_safe
 from config import (
     FORWARD_CACHE_CAPTURE_MEDIA,
     FORWARD_CACHE_MODE,
@@ -29,10 +29,23 @@ from config import (
 )
 from core import cache_forward, forwarder
 from core.error_messages import humanize_error
-from core.security import validate_telegram_chat_link
+from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot, validate_telegram_chat_link
 from database import db
 
 logger = logging.getLogger("plugin.forward_channel")
+
+
+def _parse_forward_ref(raw: str, *, allow_saved: bool = False) -> str | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if allow_saved and s.lower() in ("me", "saved", "ذخیره", "سیو"):
+        return "me"
+    if s.startswith("@") and len(s) > 1:
+        return s
+    if s.lstrip("-").isdigit():
+        return s
+    return validate_telegram_chat_link(s)
 
 
 class ForwardChannelPlugin(BasePlugin):
@@ -51,17 +64,21 @@ class ForwardChannelPlugin(BasePlugin):
             attributed = bool(event.pattern_match.group(1))
             source_url = event.pattern_match.group(2).strip()
             destination_url = event.pattern_match.group(3).strip()
-            source_ref = validate_telegram_chat_link(source_url)
-            destination_ref = validate_telegram_chat_link(destination_url)
+            source_ref = _parse_forward_ref(source_url, allow_saved=False)
+            destination_ref = _parse_forward_ref(destination_url, allow_saved=True)
 
             # حذف کامند از هر چتی که زده شده (چت مبدأ هم اگر بود)
             await event.delete()
 
             if not source_ref or not destination_ref:
                 await self._report(
-                    "❌ فرمت لینک نامعتبر است.\n"
-                    "نمونه: .فوروارد https://t.me/source به https://t.me/destination"
+                    "❌ فرمت مبدأ یا مقصد نامعتبر است.\n"
+                    "نمونه: `.فوروارد @SomeBot به -1001234567890` یا لینک `https://t.me/source`"
                 )
+                return
+
+            if is_own_management_bot(source_ref) or is_own_management_bot(destination_ref):
+                await self._report(OWN_BOT_LOOP_ERROR_FA)
                 return
 
             if (forwarder.get_active_job(self.user_id)
@@ -71,7 +88,11 @@ class ForwardChannelPlugin(BasePlugin):
 
             try:
                 source = await self._resolve_chat(source_ref)
-                destination = await self._resolve_chat(destination_ref)
+                destination = (
+                    await self.client.get_me()
+                    if destination_ref == "me"
+                    else await self._resolve_chat(destination_ref)
+                )
             except Exception as error:
                 logger.warning(f"Resolve failed: {error}")
                 msg = forwarder.resolve_error_message(error)
@@ -83,7 +104,15 @@ class ForwardChannelPlugin(BasePlugin):
                 await self._report(msg)
                 return
 
-            if getattr(source, "id", None) == getattr(destination, "id", None):
+            if is_own_management_bot(source) or is_own_management_bot(destination):
+                await self._report(OWN_BOT_LOOP_ERROR_FA)
+                return
+
+            try:
+                same_peer = utils.get_peer_id(source) == utils.get_peer_id(destination)
+            except Exception:
+                same_peer = getattr(source, "id", None) == getattr(destination, "id", None)
+            if same_peer:
                 await self._report("❌ مبدأ و مقصد نمی‌توانند یکسان باشند.")
                 return
 
@@ -360,4 +389,12 @@ class ForwardChannelPlugin(BasePlugin):
 
     async def _resolve_chat(self, chat_ref: str):
         """یوزرنیم، آیدی، لینک کانال یا لینک دعوت"""
-        return await forwarder.resolve_reference(self.client, chat_ref)
+        try:
+            return await forwarder.resolve_reference(self.client, chat_ref)
+        except forwarder.JoinNeeded:
+            raise
+        except Exception:
+            ent = await resolve_entity_safe(self.client, chat_ref, self.logger)
+            if ent is not None:
+                return ent
+            raise

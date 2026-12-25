@@ -12,6 +12,7 @@ from telethon import events, types, utils
 from plugins.base import BasePlugin, resolve_entity_safe
 from core.error_messages import humanize_error
 from core.media import sanitize_media, send_media_clean
+from core.security import OWN_BOT_LOOP_ERROR_FA, is_own_management_bot, validate_telegram_chat_link
 from database import db
 
 
@@ -49,31 +50,46 @@ class ChannelMonitorPlugin(BasePlugin):
         )
 
         def _extract_source_id(event):
-            source_id = event.chat_id
+            source_id = getattr(event, "chat_id", None)
             if source_id is None and getattr(event, "message", None):
-                peer = event.message.peer_id
-                if isinstance(peer, types.PeerChannel):
-                    source_id = utils.get_peer_id(peer)
+                peer = getattr(event.message, "peer_id", None)
+                if peer is not None:
+                    try:
+                        source_id = utils.get_peer_id(peer)
+                    except Exception:
+                        source_id = (
+                            getattr(peer, "user_id", None)
+                            or getattr(peer, "channel_id", None)
+                            or getattr(peer, "chat_id", None)
+                        )
             elif source_id is None and getattr(event, "messages", None):
-                peer = event.messages[0].peer_id
-                if isinstance(peer, types.PeerChannel):
-                    source_id = utils.get_peer_id(peer)
-            if source_id is None or (isinstance(source_id, int) and source_id > 0):
-                return None
-            return source_id
+                msgs_ev = getattr(event, "messages", None) or []
+                if msgs_ev:
+                    peer = getattr(msgs_ev[0], "peer_id", None)
+                    if peer is not None:
+                        try:
+                            source_id = utils.get_peer_id(peer)
+                        except Exception:
+                            source_id = (
+                                getattr(peer, "user_id", None)
+                                or getattr(peer, "channel_id", None)
+                                or getattr(peer, "chat_id", None)
+                            )
+            return int(source_id) if source_id is not None else None
 
         async def album_listener(event):
             msgs = list(getattr(event, "messages", None) or [])
-            if not msgs or getattr(msgs[0], "out", False) or event.is_private:
+            if not msgs or any(getattr(m, "out", False) for m in msgs):
                 return
 
+            is_pvt = bool(getattr(event, "is_private", False))
             source_id = _extract_source_id(event)
-            if source_id is None or source_id not in self._routes:
+            route = self._find_route(source_id, is_private=is_pvt)
+            if route is None:
                 return
             if not await self._is_entitled("channel_monitor"):
                 return
 
-            route = self._routes[source_id]
             dest_id = route["dest_id"]
             dest_peer = await resolve_entity_safe(self.client, dest_id, self.logger) or dest_id
             self.logger.info(f"Monitor album hit: {source_id} -> {dest_id} ({len(msgs)} items)")
@@ -106,18 +122,19 @@ class ChannelMonitorPlugin(BasePlugin):
         self._add_handler(album_listener, events.Album)
 
         async def monitor_listener(event):
-            if event.out or event.is_private:
+            if getattr(event, "out", False):
                 return
-            if getattr(event.message, "grouped_id", None):
+            if getattr(getattr(event, "message", None), "grouped_id", None):
                 return  # آلبوم‌ها توسط album_listener یکجا ارسال می‌شوند
 
+            is_pvt = bool(getattr(event, "is_private", False))
             source_id = _extract_source_id(event)
-            if source_id is None or source_id not in self._routes:
+            route = self._find_route(source_id, is_private=is_pvt)
+            if route is None:
                 return
             if not await self._is_entitled("channel_monitor"):
                 return
 
-            route = self._routes[source_id]
             dest_id = route["dest_id"]
             dest_peer = await resolve_entity_safe(self.client, dest_id, self.logger) or dest_id
 
@@ -146,31 +163,63 @@ class ChannelMonitorPlugin(BasePlugin):
         self._add_handler(monitor_listener, events.NewMessage)
 
     def _normalize_channel_id(self, chat_id):
-        """تبدیل آیدی کانال ذخیره‌شده بدون پیشوند به فرمت استاندارد -100..."""
+        """نگهداری آیدی دقیق نشانه‌دار (`-100...` کانال، `-...` گروه، `+...` ربات/کاربر) بدون تخریب آیدی ربات."""
         if chat_id is None:
             return None
-        if isinstance(chat_id, int) and chat_id < 0:
+        try:
+            return int(chat_id)
+        except Exception:
             return chat_id
-        if isinstance(chat_id, int) and chat_id > 0:
-            return int(f"-100{chat_id}")
-        return chat_id
+
+    def _find_route(self, source_id: int | None, *, is_private: bool = False) -> dict | None:
+        if source_id is None:
+            return None
+        sid = int(source_id)
+        if is_private:
+            return self._routes.get(sid) if sid > 0 else None
+        route = self._routes.get(sid)
+        if route is not None:
+            return route
+        s = str(sid)
+        if s.startswith("-100") and len(s) > 4:
+            legacy_pos = int(s[4:])
+            return self._routes.get(legacy_pos)
+        if sid < 0:
+            return self._routes.get(abs(sid))
+        return None
 
     async def reload_routes(self):
         self._routes.clear()
         await self._load_routes()
-        
-        normalized_routes = {}
-        for src_id, data in self._routes.items():
-            norm_id = self._normalize_channel_id(src_id)
-            if norm_id:
-                normalized_routes[norm_id] = data
-        
-        self._routes = normalized_routes
         self.logger.info(f"Routes reloaded: {len(self._routes)} active")
+
+    @staticmethod
+    def _clean_ref_input(ref: str) -> str:
+        s = str(ref or "").strip()
+        if "t.me/" in s.lower() or "telegram.me/" in s.lower():
+            parsed = validate_telegram_chat_link(s)
+            if parsed:
+                return parsed
+        return s
+
+    @staticmethod
+    def _entity_title(entity, fallback: str) -> str:
+        title = getattr(entity, "title", None)
+        if title:
+            return str(title)
+        fn = str(getattr(entity, "first_name", None) or "").strip()
+        ln = str(getattr(entity, "last_name", None) or "").strip()
+        full = " ".join(p for p in (fn, ln) if p).strip()
+        if full:
+            return full
+        uname = getattr(entity, "username", None)
+        if uname:
+            return f"@{uname}"
+        return str(fallback)
 
     async def _add_monitor(self, event):
         parts = event.message.text.split()
-        
+
         # اعتبارسنجی تعداد پارامترها
         if len(parts) < 3:
             await event.delete()
@@ -179,42 +228,66 @@ class ChannelMonitorPlugin(BasePlugin):
                 "❌ فرمت درست:\n"
                 "`.مانیتور @منبع @مقصد`\n\n"
                 "مثال:\n"
-                "`.مانیتور @channel1 @channel2`"
+                "`.مانیتور @channel1 @channel2` یا `.مانیتور @SomeBot me`",
             )
             return
 
-        src_ref = parts[1].strip()
-        dst_ref = parts[2].strip()
+        src_raw = parts[1].strip()
+        dst_raw = parts[2].strip()
+        src_ref = self._clean_ref_input(src_raw)
+        dst_ref = self._clean_ref_input(dst_raw)
 
         # اعتبارسنجی خالی نبودن
         if not src_ref or not dst_ref:
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                "❌ آیدی کانال‌ها نمی‌تونه خالی باشه.\n"
-                "از @username یا آیدی عددی استفاده کن."
+                "❌ آیدی مبدأ یا مقصد نمی‌تونه خالی باشه.\n"
+                "از @username، لینک یا آیدی عددی استفاده کن.",
             )
+            return
+
+        if is_own_management_bot(src_ref) or is_own_management_bot(dst_ref):
+            await event.delete()
+            await self.client.send_message(event.chat_id, OWN_BOT_LOOP_ERROR_FA)
             return
 
         self.logger.info(f"Adding monitor: src={src_ref}, dst={dst_ref}")
 
         try:
             src_entity = await resolve_entity_safe(self.client, src_ref, self.logger)
-            dst_entity = await resolve_entity_safe(self.client, dst_ref, self.logger)
+            if dst_ref.lower() in ("me", "saved", "ذخیره", "سیو"):
+                me = await self.client.get_me()
+                dst_entity = me
+            else:
+                dst_entity = await resolve_entity_safe(self.client, dst_ref, self.logger)
             if not src_entity or not dst_entity:
                 raise ValueError("Channel not found")
 
-            src_id = utils.get_peer_id(src_entity)
-            dst_id = utils.get_peer_id(dst_entity)
-            src_title = getattr(src_entity, "title", src_ref)
-            dst_title = getattr(dst_entity, "title", dst_ref)
+            if is_own_management_bot(src_entity) or is_own_management_bot(dst_entity):
+                await event.delete()
+                await self.client.send_message(event.chat_id, OWN_BOT_LOOP_ERROR_FA)
+                return
+
+            src_id = int(utils.get_peer_id(src_entity))
+            dst_id = int(utils.get_peer_id(dst_entity))
+            if src_id == dst_id:
+                await event.delete()
+                await self.client.send_message(event.chat_id, "❌ مبدأ و مقصد نمی‌توانند یکسان باشند.")
+                return
+
+            src_title = self._entity_title(src_entity, src_raw)
+            dst_title = (
+                "Saved Messages"
+                if dst_ref.lower() in ("me", "saved", "ذخیره", "سیو")
+                else self._entity_title(dst_entity, dst_raw)
+            )
 
             await db.set_channel_route(
                 self.user_id, src_id, src_title, "custom", dst_id, dst_title
             )
-            
-            norm_src_id = self._normalize_channel_id(src_id)
-            self._routes[norm_src_id] = {
+
+            self._routes[src_id] = {
                 "dest_id": dst_id,
                 "dest_title": dst_title,
             }
@@ -224,7 +297,7 @@ class ChannelMonitorPlugin(BasePlugin):
                 event.chat_id,
                 f"✅ مانیتور تنظیم شد:\n"
                 f"📥 منبع: {src_title} (`{src_id}`)\n"
-                f"📤 مقصد: {dst_title} (`{dst_id}`)"
+                f"📤 مقصد: {dst_title} (`{dst_id}`)",
             )
             self.logger.info(f"Route added: {src_id} -> {dst_id}")
 
@@ -232,10 +305,10 @@ class ChannelMonitorPlugin(BasePlugin):
             await event.delete()
             await self.client.send_message(
                 event.chat_id,
-                f"❌ کانال پیدا نشد.\n"
-                f"منبع: `{src_ref}`\n"
-                f"مقصد: `{dst_ref}`\n\n"
-                f"مطمئن شو اکانتت عضو کانال‌ها هست."
+                f"❌ چت یا ربات پیدا نشد.\n"
+                f"منبع: `{src_raw}`\n"
+                f"مقصد: `{dst_raw}`\n\n"
+                "مطمئن شو اکانتت عضو کانال‌هاست یا با ربات چت داشته‌ای.",
             )
             self.logger.warning(f"Channel not found: src={src_ref}, dst={dst_ref}")
         except Exception as e:
@@ -254,7 +327,8 @@ class ChannelMonitorPlugin(BasePlugin):
             )
             return
 
-        src_ref = parts[2].strip()
+        src_raw = parts[2].strip()
+        src_ref = self._clean_ref_input(src_raw)
         if not src_ref:
             await event.delete()
             await self.client.send_message(
@@ -264,13 +338,15 @@ class ChannelMonitorPlugin(BasePlugin):
 
         try:
             src_entity = await resolve_entity_safe(self.client, src_ref, self.logger)
-            if not src_entity:
+            if src_entity is not None:
+                src_id = int(utils.get_peer_id(src_entity))
+            elif src_ref.lstrip("-").isdigit():
+                src_id = int(src_ref)
+            else:
                 raise ValueError("Channel not found")
-            src_id = utils.get_peer_id(src_entity)
-            norm_src_id = self._normalize_channel_id(src_id)
             await db.delete_channel_route(self.user_id, src_id)
-            self._routes.pop(norm_src_id, None)
-            
+            self._routes.pop(src_id, None)
+
             await event.delete()
             await self.client.send_message(event.chat_id, "✅ حذف شد.")
             self.logger.info(f"Route removed: {src_id}")

@@ -43,7 +43,7 @@ from core.media import (
     needs_recents_protection,
     send_media_clean,
 )
-from core.security import extract_invite_hash
+from core.security import extract_invite_hash, is_own_management_bot
 
 logger = logging.getLogger("forwarder")
 
@@ -52,7 +52,7 @@ BATCH_SIZE = 50           # سقف دسته در هر درخواست تلگرا�
 REPORT_INTERVAL = 3.0     # فاصله آپدیت پیام پیشرفت (ثانیه)
 SAVE_INTERVAL = 2.0       # فاصله ذخیره پیشرفت روی سرور (ثانیه)
 
-ICONS = {"user": "👤", "group": "👥", "channel": "📢"}
+ICONS = {"user": "👤", "bot": "🤖", "group": "👥", "channel": "📢"}
 
 # محدودیت‌های تلگرام
 TEXT_LIMIT = 4096
@@ -123,7 +123,7 @@ _next_job_id = 1
 
 def dialog_kind(entity) -> str:
     if isinstance(entity, types.User):
-        return "user"
+        return "bot" if getattr(entity, "bot", False) else "user"
     if isinstance(entity, types.Channel):
         return "group" if getattr(entity, "megagroup", False) else "channel"
     return "group"
@@ -146,12 +146,13 @@ def peer_ref(entity) -> dict:
     if isinstance(entity, types.User):
         parts = [getattr(entity, "first_name", "") or "",
                  getattr(entity, "last_name", "") or ""]
+        uname = getattr(entity, "username", None)
         return {
             "kind": "user",
             "id": entity.id,
             "hash": getattr(entity, "access_hash", 0) or 0,
             "name": " ".join(p for p in parts if p).strip()
-                    or f"کاربر {entity.id}",
+                    or (f"@{uname}" if uname else f"کاربر {entity.id}"),
         }
 
     if isinstance(entity, types.Chat):
@@ -336,8 +337,8 @@ async def load_dialogs(user_db_id: int, force: bool = False) -> list[dict]:
     try:
         async for d in client.iter_dialogs(limit=500):
             ent = d.entity
-            # بات‌ها و اکانت‌های حذف‌شده به کار نمی‌آیند
-            if isinstance(ent, types.User) and (ent.bot or ent.deleted):
+            # اکانت‌های حذف‌شده و خود ربات مدیریتی Xp از لیست حذف می‌شوند
+            if isinstance(ent, types.User) and (ent.deleted or is_own_management_bot(ent)):
                 continue
 
             items.append({
@@ -361,7 +362,7 @@ def filter_dialogs(
     q = (query or "").strip().lower()
     out = []
     for idx, item in enumerate(items):
-        if chats_only and item["kind"] == "user":
+        if chats_only and item["kind"] in ("user", "bot"):
             continue
         if q and q not in item["name"].lower():
             continue
@@ -804,9 +805,13 @@ async def _run(job: ForwardJob, client, source, dest, on_progress):
             job.cursor = chunk[-1].id      # حتی اگر همه رد شوند، جلو می‌رویم
 
             # فیلتر پیام‌ها
+            source_is_bot = isinstance(source, types.User) and bool(getattr(source, "bot", False))
             pending = []
             for m in chunk:
                 if getattr(m, "action", None) is not None:
+                    job.skipped += 1
+                    continue
+                if source_is_bot and getattr(m, "out", False):
                     job.skipped += 1
                     continue
                 if job.media_only and not m.media:
