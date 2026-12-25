@@ -419,7 +419,7 @@ def test_joiner_plugin_execution_fresh_cache_and_timeouts():
                     return SimpleNamespace(chats=[_mk_channel(701, "OK1", access_hash=7010)])
                 if isinstance(req, ImportChatInviteRequest) and req.hash == "HitsFloodWait":
                     fl_count[0] += 1
-                    raise FloodWaitError(request=req, capture=120)
+                    raise FloodWaitError(request=req, capture=900)
                 raise AssertionError("Must not continue after FloodWait")
 
             client._custom_call = _fw_call
@@ -447,7 +447,8 @@ def test_joiner_plugin_execution_fresh_cache_and_timeouts():
             )
             await cmd_fn(ev_fw)
             msg_fw.click.assert_not_awaited()
-            assert "محدودیت موقت تلگرام" in notices[-1] and "2 دقیقه" in notices[-1]
+            assert "محدودیت موقت تلگرام" in notices[-1] and "15 دقیقه" in notices[-1]
+            assert "حدود حدود" not in notices[-1]
             async with db._session() as s:
                 pend_fw = list((await s.execute(select(JoinerScheduledLeave).where(JoinerScheduledLeave.user_id == u["id"], JoinerScheduledLeave.status == "pending"))).scalars().all())
             assert [int(r.peer_id) for r in pend_fw] == [701]
@@ -1053,10 +1054,10 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
     from telethon.tl.types.messages import BotCallbackAnswer
 
     assert joiner_mod.JOIN_DELAY_MIN == 2.5
-    assert joiner_mod.JOIN_DELAY_MAX == 4.0
-    assert joiner_mod.MAX_AUTO_WAIT_FLOOD_SECONDS == 20
-    assert joiner_mod.MAX_TOTAL_FLOOD_WAIT_SECONDS == 65
-    assert joiner_mod.MAX_FLOOD_RETRIES_PER_TARGET == 2
+    assert joiner_mod.JOIN_DELAY_MAX == 4.5
+    assert joiner_mod.MAX_AUTO_WAIT_FLOOD_SECONDS == 600
+    assert joiner_mod.MAX_TOTAL_FLOOD_WAIT_SECONDS == 900
+    assert joiner_mod.MAX_FLOOD_RETRIES_PER_TARGET == 3
 
     async def run():
         await _reset_db()
@@ -1073,6 +1074,7 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
 
         async def _fake_sleep(sec):
             sleeps.append(float(sec))
+            return False
 
         bot_chat = SimpleNamespace(id=999, bot=True, username="Bot25D", first_name="Bot25D")
 
@@ -1164,12 +1166,12 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
             patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
             patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
             patch.object(joiner_mod, "CAPTURE_WINDOW_SECONDS", 0.0),
-            patch.object(joiner_mod.asyncio, "sleep", side_effect=_fake_sleep),
+            patch.object(plugin, "_wait_or_cancel", side_effect=_fake_sleep),
             patch.object(runtime, "notify_user", side_effect=_fake_notify),
         ):
             await cmd_fn(ev_retry)
 
-        ev_retry.edit.assert_awaited_once_with("⏳ در حال انجام عملیات جوینر (4 لینک)...")
+        ev_retry.edit.assert_any_await("⏳ در حال انجام عملیات جوینر (4 لینک)...")
         ev_retry.delete.assert_awaited_once()
         assert verify_attempts[0] == 2
         assert sleeps.count(4.0) == 4  # 2x + 1x in join loop + 1x in verify click (3+1 = 4s)
@@ -1214,7 +1216,7 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
                     if req.hash == "PartialOkHash1":
                         return SimpleNamespace(chats=[_mk_channel(903, "PartialChan", access_hash=3, left=False)])
                     if req.hash == "LongFloodHash2":
-                        raise FloodWaitError(request=req, capture=60)
+                        raise FloodWaitError(request=req, capture=900)
                 raise AssertionError("Must not continue after long FloodWait")
 
         msg_long = SimpleNamespace(
@@ -1261,6 +1263,8 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
         rep2 = notices[-1]
         assert "PartialChan" in rep2
         assert "محدودیت موقت تلگرام" in rep2
+        assert "15 دقیقه" in rep2
+        assert "حدود حدود" not in rep2
         assert "مدیایی از ربات دریافت نشد" not in rep2
         assert "📥 ذخیره‌ی خودکار" not in rep2
         _assert_ui_clean(rep2, None, "phase25d_long_fw_report")
@@ -1272,5 +1276,227 @@ def test_phase25d_flood_retry_status_edit_and_transparent_report():
                 .all()
             )
         assert [int(r.peer_id) for r in rows2] == [903]
+
+    asyncio.run(run())
+
+
+def test_phase25e_5min_flood_auto_wait_cancel_and_report_blocklist():
+    """
+    Phase 25E:
+      1) 5-min FloodWait(300) edits status ('محدودیت تلگرام' & '5 دقیقه صبر کن'), waits 301s via _wait_or_cancel,
+         resumes ('در حال ادامه عملیات جوینر'), finishes remaining links & verify, schedules leaves AFTER wait, deletes status.
+      2) '.جوینر لغو' during active FloodWait wakes & cancels sleeping run without verify/leaves & deletes status.
+      3) parse_joiner_buttons NEVER picks non-verify buttons ('گزارش', etc.), either on keyword match or fallback.
+    """
+    # --- A) Non-verify blocklist ---
+    msg_with_report = SimpleNamespace(
+        reply_markup=_mk_markup(
+            [_mk_url_btn("کانال ۱", "https://t.me/ChanAlpha")],
+            [_mk_cb_btn("✅ تایید عضویت", b"ok"), _mk_cb_btn("⚠️ گزارش", b"rep")],
+        )
+    )
+    tgts1, v1 = parse_joiner_buttons(msg_with_report)
+    assert tgts1 == [("public", "ChanAlpha")]
+    assert v1 == {"kind": "callback", "row": 1, "col": 0, "label": "✅ تایید عضویت"}
+
+    msg_unknown_then_report = SimpleNamespace(
+        reply_markup=_mk_markup(
+            [_mk_url_btn("کانال ۱", "https://t.me/ChanBeta")],
+            [_mk_cb_btn("عضویت کامل شد 🚀", b"go")],
+            [_mk_cb_btn("⚠️ گزارش تخلف", b"rep")],
+        )
+    )
+    _, v2 = parse_joiner_buttons(msg_unknown_then_report)
+    assert v2 == {"kind": "callback", "row": 1, "col": 0, "label": "عضویت کامل شد 🚀"}
+
+    msg_only_report = SimpleNamespace(
+        reply_markup=_mk_markup(
+            [_mk_url_btn("کانال ۱", "https://t.me/ChanGamma")],
+            [_mk_cb_btn("⚠️ گزارش", b"rep")],
+        )
+    )
+    tgts3, v3 = parse_joiner_buttons(msg_only_report)
+    assert tgts3 == [("public", "ChanGamma")]
+    assert v3 is None
+
+    async def run():
+        await _reset_db()
+        u = await db.create_user(8901, "Wait5MinUser", "w5u")
+        await db.set_user_feature_override(u["id"], "joiner", "allow")
+        notices: list[str] = []
+
+        async def _fake_notify(_tg, txt, **_kw):
+            notices.append(txt)
+            return True
+
+        bot_chat = SimpleNamespace(id=1010, bot=True, username="Bot25E", first_name="Bot25E")
+
+        # --- B) 5-min FloodWait(300) on link #6 resumes cleanly & schedules leaves AFTER wait ---
+        seen_attempts: dict[str, int] = {}
+        verify_called = [False]
+        wait_calls: list[float] = []
+
+        class _Client5Min:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8901)
+
+            def add_event_handler(self, fn, ev):
+                self._h = (fn, ev)
+
+            async def __call__(self, req):
+                if isinstance(req, ImportChatInviteRequest):
+                    h = req.hash
+                    seen_attempts[h] = seen_attempts.get(h, 0) + 1
+                    if h == "HashLink666" and seen_attempts[h] == 1:
+                        raise FloodWaitError(request=req, capture=300)
+                    idx_n = int(h[-1])
+                    return SimpleNamespace(
+                        chats=[_mk_channel(1000 + idx_n, f"Chan{idx_n}", access_hash=idx_n, left=False)]
+                    )
+                raise AssertionError(f"Unexpected req: {req!r}")
+
+        links_row = [_mk_url_btn(f"L{i}", f"https://t.me/+HashLink00{i}") if i != 6 else _mk_url_btn("L6", "https://t.me/+HashLink666") for i in range(1, 8)]
+
+        async def _verify_ok(*_a, **_kw):
+            verify_called[0] = True
+            return None
+
+        msg_5m = SimpleNamespace(
+            id=500,
+            out=False,
+            reply_markup=_mk_markup(links_row, [_mk_cb_btn("تایید", b"ok")]),
+            click=AsyncMock(side_effect=_verify_ok),
+        )
+        ev_5m = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=501,
+            chat_id=1010,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت 4"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=msg_5m),
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+
+        cli = _Client5Min()
+        plugin = JoinerPlugin(cli, u["id"])
+        await plugin.start()
+
+        created_calls: list[list] = []
+        orig_create = db.create_joiner_scheduled_leaves
+
+        async def _spy_create(uid, otg, items, leave_at, **kw):
+            assert verify_called[0] is True  # auto-leave MUST be scheduled AFTER join + wait + verify!
+            created_calls.append(items)
+            return await orig_create(uid, otg, items, leave_at, **kw)
+
+        async def _fake_wait(sec: float) -> bool:
+            wait_calls.append(float(sec))
+            return False
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(plugin, "_wait_or_cancel", side_effect=_fake_wait),
+            patch.object(db, "create_joiner_scheduled_leaves", side_effect=_spy_create),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            await cli._h[0](ev_5m)
+
+        assert 301.0 in wait_calls
+        edits = [c.args[0] for c in ev_5m.edit.await_args_list]
+        assert any("محدودیت تلگرام" in txt and "5 دقیقه صبر کن" in txt for txt in edits)
+        assert any("در حال ادامه عملیات جوینر" in txt for txt in edits)
+        ev_5m.delete.assert_awaited_once()
+        assert verify_called[0] is True
+        assert len(created_calls) == 1 and len(created_calls[0]) == 7
+        assert "عضویت جدید: <b>7</b>" in notices[-1]
+
+        # --- C) .جوینر لغو cancels an actively sleeping run cleanly ---
+        await db.cancel_pending_joiner_leaves(u["id"])
+        notices.clear()
+        sleeping_entered = asyncio.Event()
+
+        class _ClientSleeping:
+            def __init__(self):
+                self._h = None
+
+            async def get_me(self):
+                return SimpleNamespace(id=8901)
+
+            def add_event_handler(self, fn, ev):
+                self._h = (fn, ev)
+
+            async def __call__(self, req):
+                if isinstance(req, ImportChatInviteRequest):
+                    if req.hash == "SleepCancelHash":
+                        raise FloodWaitError(request=req, capture=180)
+                    return SimpleNamespace(chats=[_mk_channel(1099, "BeforeCancel", access_hash=9, left=False)])
+                raise AssertionError(req)
+
+        cli_sl = _ClientSleeping()
+        pl_sl = JoinerPlugin(cli_sl, u["id"])
+        await pl_sl.start()
+
+        orig_wait_or_cancel = pl_sl._wait_or_cancel
+
+        async def _signaling_wait(sec: float) -> bool:
+            sleeping_entered.set()
+            return await orig_wait_or_cancel(sec)
+
+        msg_sl = SimpleNamespace(
+            id=600,
+            out=False,
+            reply_markup=_mk_markup(
+                [_mk_url_btn("1", "https://t.me/+SleepCancelHash")],
+                [_mk_cb_btn("تایید", b"ok")],
+            ),
+            click=AsyncMock(),
+        )
+        ev_sl = SimpleNamespace(
+            out=True,
+            is_private=True,
+            is_reply=True,
+            id=601,
+            chat_id=1010,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لفت 4"),
+            get_chat=AsyncMock(return_value=bot_chat),
+            get_reply_message=AsyncMock(return_value=msg_sl),
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+        ev_can_live = SimpleNamespace(
+            out=True,
+            is_private=False,
+            is_reply=False,
+            id=602,
+            chat_id=-100555,
+            pattern_match=re.match(joiner_mod._CMD_RE, ".جوینر لغو"),
+            delete=AsyncMock(),
+        )
+
+        with (
+            patch.object(joiner_mod, "JOIN_DELAY_MIN", 0.0),
+            patch.object(joiner_mod, "JOIN_DELAY_MAX", 0.0),
+            patch.object(joiner_mod, "JOINER_COOLDOWN_SECONDS", 0.0),
+            patch.object(pl_sl, "_wait_or_cancel", side_effect=_signaling_wait),
+            patch.object(runtime, "notify_user", side_effect=_fake_notify),
+        ):
+            t_run = asyncio.create_task(cli_sl._h[0](ev_sl))
+            await sleeping_entered.wait()
+            await cli_sl._h[0](ev_can_live)
+            await t_run
+
+        msg_sl.click.assert_not_awaited()
+        ev_sl.delete.assert_awaited_once()
+        ev_can_live.delete.assert_awaited_once()
+        assert await db.count_pending_joiner_leaves(u["id"]) == 0
+        assert any("عملیات در حال انتظار جوینر لغو شد" in n for n in notices)
 
     asyncio.run(run())

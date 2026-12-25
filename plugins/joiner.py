@@ -55,10 +55,10 @@ from plugins.base import BasePlugin, resolve_storage_peer
 logger = logging.getLogger("plugin.joiner")
 
 JOIN_DELAY_MIN: float = 2.5
-JOIN_DELAY_MAX: float = 4.0
-MAX_AUTO_WAIT_FLOOD_SECONDS: int = 20
-MAX_TOTAL_FLOOD_WAIT_SECONDS: int = 65
-MAX_FLOOD_RETRIES_PER_TARGET: int = 2
+JOIN_DELAY_MAX: float = 4.5
+MAX_AUTO_WAIT_FLOOD_SECONDS: int = 600
+MAX_TOTAL_FLOOD_WAIT_SECONDS: int = 900
+MAX_FLOOD_RETRIES_PER_TARGET: int = 3
 MAX_JOIN_LINKS_PER_RUN: int = 10
 DEFAULT_LEAVE_MINUTES: int = 4
 MIN_LEAVE_MINUTES: int = 1
@@ -122,9 +122,31 @@ _RESERVED_TG_PATHS: frozenset[str] = frozenset({
 })
 
 _VERIFY_KW_RE = re.compile(
-    r"(?:تایید|تأیید|بررسی|عضو\s*شدم|جوین\s*شدم|چک|دریافت|check|verify|joined|confirm|done|✅)",
+    r"(?:تایید|تأیید|بررسی|عضو\s*شدم|جوین\s*شدم|چک|دریافت|ادامه|تکمیل|check|verify|joined|confirm|done|✅)",
     re.IGNORECASE,
 )
+
+_NON_VERIFY_KEYWORDS: tuple[str, ...] = (
+    "گزارش",
+    "report",
+    "پشتیبانی",
+    "support",
+    "انصراف",
+    "لغو",
+    "cancel",
+    "بازگشت",
+    "back",
+    "بستن",
+    "close",
+    "تبلیغ",
+    "راهنما",
+    "help",
+)
+
+
+def _is_non_verify_label(label: str) -> bool:
+    norm = " ".join(str(label or "").lower().split())
+    return any(kw in norm for kw in _NON_VERIFY_KEYWORDS)
 
 _USAGE_HINT = (
     "💡 <b>راهنمای جوینر خودکار:</b>\n"
@@ -219,12 +241,10 @@ def parse_joiner_buttons(
     seen_invites: set[str] = set()
     seen_public: set[str] = set()
     verify_candidates: list[dict] = []
-    last_btn_pos: tuple[int, int] | None = None
 
     for r_idx, row in enumerate(rows):
         btns = getattr(row, "buttons", None) or []
         for b_idx, btn in enumerate(btns):
-            last_btn_pos = (r_idx, b_idx)
             label = str(getattr(btn, "text", "") or "").strip()
             url = getattr(btn, "url", None)
             data = getattr(btn, "data", None)
@@ -269,17 +289,17 @@ def parse_joiner_buttons(
                     "label": label,
                 })
 
+    filtered_candidates = [
+        cand for cand in verify_candidates if not _is_non_verify_label(cand["label"])
+    ]
     verify_btn: dict | None = None
-    for cand in verify_candidates:
+    for cand in filtered_candidates:
         if _VERIFY_KW_RE.search(cand["label"]):
             verify_btn = cand
             break
 
-    if verify_btn is None and last_btn_pos is not None:
-        for cand in verify_candidates:
-            if (cand["row"], cand["col"]) == last_btn_pos:
-                verify_btn = cand
-                break
+    if verify_btn is None and filtered_candidates:
+        verify_btn = filtered_candidates[-1]
 
     return join_targets, verify_btn
 
@@ -318,8 +338,8 @@ def _format_wait_duration_fa(seconds: int) -> str:
     sec = max(1, int(seconds))
     if sec < 60:
         return f"{sec} ثانیه"
-    mins = (sec + 59) // 60
-    return f"حدود {mins} دقیقه"
+    mins = max(1, round(sec / 60))
+    return f"{mins} دقیقه"
 
 
 class JoinerPlugin(BasePlugin):
@@ -331,11 +351,26 @@ class JoinerPlugin(BasePlugin):
         self._owner_tg: int | None = None
         self._busy_lock = asyncio.Lock()
         self._last_run_monotonic: float = -1e9
+        self._active_cancel_event: asyncio.Event | None = None
         self._add_handler(
             self._on_joiner_command,
             events.NewMessage(outgoing=True, pattern=_CMD_RE),
         )
         self.logger.info("loaded")
+
+    async def _wait_or_cancel(self, seconds: float) -> bool:
+        """صبر قابل‌توقف برای FloodWait؛ در صورت لغو توسط کاربر `True` برمی‌گرداند."""
+        ev = getattr(self, "_active_cancel_event", None)
+        if seconds <= 0:
+            return bool(ev and ev.is_set())
+        if ev is None:
+            await asyncio.sleep(seconds)
+            return False
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=float(seconds))
+            return True
+        except (asyncio.TimeoutError, TimeoutError):
+            return bool(ev.is_set())
 
     async def _resolve_owner_tg(self) -> int:
         if self._owner_tg:
@@ -394,8 +429,9 @@ class JoinerPlugin(BasePlugin):
     async def _join_targets_safely(
         self,
         join_targets: list[tuple[str, str]],
+        status_cb=None,
     ) -> dict:
-        """اجرای عضویت‌ها با تاخیر انسانی، تلاش مجدد FloodWait کوتاه و ضدتکرار."""
+        """اجرای عضویت‌ها با تاخیر انسانی، صبر خودکار قابل‌لغو در FloodWait و ضدتکرار."""
         newly_joined: list[dict] = []
         already_member_count = 0
         already_titles: list[str] = []
@@ -404,6 +440,7 @@ class JoinerPlugin(BasePlugin):
         flood_wait_sec: int | None = None
         total_flood_slept = 0
         channels_full = False
+        cancelled_by_user = False
 
         def _record_already_title(obj) -> None:
             if len(already_titles) >= 5 or obj is None:
@@ -413,10 +450,17 @@ class JoinerPlugin(BasePlugin):
                 already_titles.append(t_raw[:48])
 
         for idx, (kind, ref) in enumerate(join_targets):
+            cancel_ev = getattr(self, "_active_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                cancelled_by_user = True
+                break
+
             if idx > 0 and JOIN_DELAY_MAX > 0:
                 lo = max(0.0, min(float(JOIN_DELAY_MIN), float(JOIN_DELAY_MAX)))
                 hi = max(lo, float(JOIN_DELAY_MAX))
-                await asyncio.sleep(random.uniform(lo, hi))
+                if await self._wait_or_cancel(random.uniform(lo, hi)):
+                    cancelled_by_user = True
+                    break
 
             retries_for_target = 0
             abort_outer = False
@@ -552,6 +596,13 @@ class JoinerPlugin(BasePlugin):
                     break
                 except FloodWaitError as fw:
                     wait_sec = int(getattr(fw, "seconds", 0) or 1)
+                    self.logger.warning(
+                        "joiner flood_wait user_id=%s kind=%s seconds=%s total_slept=%s",
+                        self.user_id,
+                        kind,
+                        wait_sec,
+                        total_flood_slept,
+                    )
                     if (
                         wait_sec <= MAX_AUTO_WAIT_FLOOD_SECONDS
                         and (total_flood_slept + wait_sec + 1) <= MAX_TOTAL_FLOOD_WAIT_SECONDS
@@ -562,9 +613,18 @@ class JoinerPlugin(BasePlugin):
                             f"Joiner target kind={kind} wait={wait_sec}s sleep={sleep_sec}s "
                             f"retry={retries_for_target + 1}/{MAX_FLOOD_RETRIES_PER_TARGET} outcome=flood_retry"
                         )
-                        await asyncio.sleep(sleep_sec)
+                        if status_cb is not None:
+                            await status_cb(
+                                f"⏳ محدودیت تلگرام ({_format_wait_duration_fa(wait_sec)} صبر کن — بعدش خودکار ادامه می‌دم)..."
+                            )
+                        if await self._wait_or_cancel(sleep_sec):
+                            cancelled_by_user = True
+                            abort_outer = True
+                            break
                         total_flood_slept += sleep_sec
                         retries_for_target += 1
+                        if status_cb is not None:
+                            await status_cb("⏳ در حال ادامه عملیات جوینر...")
                         continue
                     self.logger.info(
                         f"Joiner target kind={kind} wait={wait_sec}s total_slept={total_flood_slept}s "
@@ -592,6 +652,7 @@ class JoinerPlugin(BasePlugin):
             "flood_wait_sec": flood_wait_sec,
             "total_flood_slept": total_flood_slept,
             "channels_full": channels_full,
+            "cancelled_by_user": cancelled_by_user,
         }
 
     async def _save_captured_media(self, source_chat, media_msgs: list) -> tuple[int, int]:
@@ -712,12 +773,17 @@ class JoinerPlugin(BasePlugin):
                 await event.delete()
             except Exception:
                 pass
+            active_ev = getattr(self, "_active_cancel_event", None)
+            had_active_run = False
+            if active_ev is not None and not active_ev.is_set():
+                active_ev.set()
+                had_active_run = True
             cancelled = await db.cancel_pending_joiner_leaves(self.user_id)
             if cancelled > 0:
                 await self._notify_owner_private(
                     f"🛑 <b>لفت خودکار جوینر لغو شد</b>\n<b>{cancelled}</b> خروج زمان‌بندی‌شده کنسل گردید."
                 )
-            else:
+            elif not had_active_run:
                 await self._notify_owner_private("🛑 خروج زمان‌بندی‌شده‌ی فعالی برای لغو وجود ندارد.")
             return
 
@@ -782,14 +848,18 @@ class JoinerPlugin(BasePlugin):
                 return
 
             self._last_run_monotonic = time.monotonic()
+            self._active_cancel_event = asyncio.Event()
 
-            try:
+            async def _set_status_msg(status_text: str) -> None:
                 try:
-                    await event.edit(f"⏳ در حال انجام عملیات جوینر ({len(join_targets)} لینک)...")
+                    await event.edit(status_text)
                 except Exception:
                     pass
 
-                join_res = await self._join_targets_safely(join_targets)
+            try:
+                await _set_status_msg(f"⏳ در حال انجام عملیات جوینر ({len(join_targets)} لینک)...")
+
+                join_res = await self._join_targets_safely(join_targets, status_cb=_set_status_msg)
                 newly_joined = join_res["newly_joined"]
                 already_cnt = join_res["already_member_count"]
                 already_titles = join_res.get("already_titles") or []
@@ -798,20 +868,14 @@ class JoinerPlugin(BasePlugin):
                 flood_wait_sec = join_res["flood_wait_sec"]
                 total_flood_slept = int(join_res.get("total_flood_slept") or 0)
                 channels_full = join_res["channels_full"]
+                cancelled_by_user = bool(join_res.get("cancelled_by_user", False))
 
-                scheduled_cnt = 0
+                if cancelled_by_user:
+                    await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
+                    return
+
                 bot_chat_id = int(getattr(chat, "id", 0) or getattr(event, "chat_id", 0) or 0)
                 owner_tg = await self._resolve_owner_tg()
-                if leave_minutes is not None and newly_joined:
-                    leave_at = datetime.now(timezone.utc) + timedelta(minutes=int(leave_minutes))
-                    created = await db.create_joiner_scheduled_leaves(
-                        self.user_id,
-                        owner_tg,
-                        newly_joined,
-                        leave_at,
-                        source_bot_id=bot_chat_id or None,
-                    )
-                    scheduled_cnt = len(created)
 
                 # بررسی auto_save و اجرای دکمه‌ی تایید
                 feat_entry = await db.get_feature_entry(self.user_id, "joiner")
@@ -827,7 +891,9 @@ class JoinerPlugin(BasePlugin):
                     if JOIN_DELAY_MAX > 0:
                         lo = max(0.0, min(float(JOIN_DELAY_MIN), float(JOIN_DELAY_MAX)))
                         hi = max(lo, float(JOIN_DELAY_MAX))
-                        await asyncio.sleep(random.uniform(lo, hi))
+                        if await self._wait_or_cancel(random.uniform(lo, hi)):
+                            await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
+                            return
 
                     after_msg_id = max(cmd_msg_id, int(getattr(target_msg, "id", 0) or 0))
                     captured: list = []
@@ -875,6 +941,13 @@ class JoinerPlugin(BasePlugin):
                                 break
                             except FloodWaitError as fw:
                                 wait_sec = int(getattr(fw, "seconds", 0) or 1)
+                                self.logger.warning(
+                                    "joiner flood_wait user_id=%s kind=%s seconds=%s total_slept=%s",
+                                    self.user_id,
+                                    f"verify_{verify_btn['kind']}",
+                                    wait_sec,
+                                    total_flood_slept,
+                                )
                                 if (
                                     not verify_retried
                                     and wait_sec <= MAX_AUTO_WAIT_FLOOD_SECONDS
@@ -885,9 +958,15 @@ class JoinerPlugin(BasePlugin):
                                         f"Joiner verify kind={verify_btn['kind']} wait={wait_sec}s sleep={sleep_sec}s "
                                         "retry=1/1 outcome=flood_retry"
                                     )
-                                    await asyncio.sleep(sleep_sec)
+                                    await _set_status_msg(
+                                        f"⏳ محدودیت تلگرام ({_format_wait_duration_fa(wait_sec)} صبر کن — بعدش خودکار ادامه می‌دم)..."
+                                    )
+                                    if await self._wait_or_cancel(sleep_sec):
+                                        cancelled_by_user = True
+                                        break
                                     total_flood_slept += sleep_sec
                                     verify_retried = True
+                                    await _set_status_msg("⏳ در حال ادامه عملیات جوینر...")
                                     continue
                                 flood_wait_sec = wait_sec
                                 break
@@ -895,6 +974,10 @@ class JoinerPlugin(BasePlugin):
                                 act = "کلیک دکمه تایید" if verify_btn["kind"] == "callback" else "ارسال تایید"
                                 verify_status = f"⚠️ تایید: {html.escape(humanize_error(exc, action=act))}"
                                 break
+
+                        if cancelled_by_user:
+                            await self._notify_owner_private("🛑 عملیات در حال انتظار جوینر لغو شد.")
+                            return
 
                         if auto_save and verify_executed and flood_wait_sec is None:
                             start_wait = time.monotonic()
@@ -913,6 +996,18 @@ class JoinerPlugin(BasePlugin):
 
                     if auto_save and verify_executed and captured:
                         saved_media, skipped_media = await self._save_captured_media(chat, captured)
+
+                scheduled_cnt = 0
+                if leave_minutes is not None and newly_joined:
+                    leave_at = datetime.now(timezone.utc) + timedelta(minutes=int(leave_minutes))
+                    created = await db.create_joiner_scheduled_leaves(
+                        self.user_id,
+                        owner_tg,
+                        newly_joined,
+                        leave_at,
+                        source_bot_id=bot_chat_id or None,
+                    )
+                    scheduled_cnt = len(created)
 
                 bot_label = html.escape(
                     str(
@@ -969,4 +1064,5 @@ class JoinerPlugin(BasePlugin):
 
                 await self._notify_owner_private("\n".join(lines))
             finally:
+                self._active_cancel_event = None
                 await _safe_delete_event()
