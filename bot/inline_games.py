@@ -1941,12 +1941,21 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
 
     results = []
     if help_art is not None:
+        quick_body_html = (
+            f"{help_art.input_message_content.message_text}\n\n"
+            "🤫 <b>نجوا:</b> برای ارسال نجوا، متن پیام را تایپ کنید "
+            "(و در صورت نیاز <code>@آیدی</code> بزنید)."
+        )
         results.append(
             InlineQueryResultArticle(
                 id="help_quick",
                 title="💡 راهنمای سریع | بنویس: «عادی» یا «شرطی»",
-                description="با نوشتن «عادی» یا «شرطی» لیست مستقیم باز می‌شود — یا یکی از ۲ منوی زیر را بفرست.",
-                input_message_content=help_art.input_message_content,
+                description="با نوشتن «عادی» یا «شرطی» لیست باز می‌شود | 🤫 نجوا: متن را تایپ کنید",
+                input_message_content=InputTextMessageContent(
+                    quick_body_html,
+                    parse_mode="HTML",
+                    link_preview_options=_NO_PREVIEW,
+                ),
                 reply_markup=help_art.reply_markup,
             )
         )

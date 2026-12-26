@@ -137,18 +137,19 @@ def _format_recipient_html(
     target_username: str | None,
     target_name: str = "",
 ) -> str:
-    """قالب‌بندی امن HTML گیرنده: @username وقتی هست؛ منشن tg://user?id= وقتی نیست (هرگز None)."""
+    """قالب‌بندی امن HTML گیرنده: فقط نام نمایشی (یا tg://user?id= بدون یوزرنیم) و فالبک @username فقط در نبود نام."""
     uname = (target_username or "").strip().lstrip("@")[:64]
     clean_name = _clean_plain_name(target_name, "", limit=48)
+    has_real_name = bool(clean_name and not clean_name.startswith("@"))
+    if has_real_name:
+        if not uname and target_telegram_id is not None and int(target_telegram_id) > 0:
+            return f'<a href="tg://user?id={int(target_telegram_id)}">\u2068{html.escape(clean_name)}\u2069</a>'
+        return f"<b>\u2068{html.escape(clean_name)}\u2069</b>"
     if uname:
-        esc_un = html.escape(uname)
-        if clean_name and clean_name.lstrip("@").lower() != uname.lower():
-            return f"<b>\u2068{html.escape(clean_name)}\u2069</b> (@{esc_un})"
-        return f"@{esc_un}"
+        return f"@{html.escape(uname)}"
     if target_telegram_id is not None and int(target_telegram_id) > 0:
-        disp = clean_name or "مخاطب"
-        return f'<a href="tg://user?id={int(target_telegram_id)}">\u2068{html.escape(disp)}\u2069</a>'
-    return f"\u2068{html.escape(clean_name or 'مخاطب')}\u2069"
+        return f'<a href="tg://user?id={int(target_telegram_id)}">\u2068مخاطب\u2069</a>'
+    return "\u2068مخاطب\u2069"
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -800,14 +801,15 @@ async def inline_whisper_quick(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         options.append(opt)
 
-        if t_un:
-            title_lbl = (
-                f"🤫 نجوا برای {t_nm} (@{t_un})"
-                if t_nm.lstrip("@").lower() != t_un.lower()
-                else f"🤫 نجوا برای @{t_un}"
-            )
+        if t_un and t_nm and not t_nm.startswith("@"):
+            title_lbl = f"🤫 نجوا برای {t_nm}"
+            desc_lbl = f"@{t_un} • فقط گیرنده می‌تواند این پیام را بخواند"
+        elif t_un:
+            title_lbl = f"🤫 نجوا برای @{t_un}"
+            desc_lbl = "فقط گیرنده می‌تواند این پیام را بخواند"
         else:
             title_lbl = f"🤫 نجوا برای {t_nm}"
+            desc_lbl = "فقط گیرنده می‌تواند این پیام را بخواند"
 
         card_text, card_kb = build_whisper_envelope(
             sender_name,
@@ -823,7 +825,7 @@ async def inline_whisper_quick(update: Update, context: ContextTypes.DEFAULT_TYP
             InlineQueryResultArticle(
                 id=f"wh:{pk}",
                 title=title_lbl,
-                description="فقط گیرنده می‌تواند این پیام را بخواند",
+                description=desc_lbl,
                 input_message_content=InputTextMessageContent(
                     card_text,
                     parse_mode="HTML",
@@ -982,6 +984,12 @@ async def cb_whisper_read(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
             body_text = str(getattr(whisper, "body", "") or "")
             was_missing_tid = _effective_target_id(whisper) is None
+            old_tname = str(getattr(whisper, "target_name", "") or getattr(whisper, "target_label", "") or "")
+            needs_name_backfill = bool(
+                clicker_name
+                and not clicker_name.startswith("@")
+                and (not old_tname or old_tname.startswith("@") or old_tname.isdigit())
+            )
 
             if len(body_text) <= _SHORT_READ_MAX_CHARS and _utf16_len(body_text) <= _MAX_POPUP_UTF16:
                 try:
@@ -993,14 +1001,14 @@ async def cb_whisper_read(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         target_name=clicker_name,
                     )
                     if updated_w is not None:
-                        if was_missing_tid:
+                        if was_missing_tid or needs_name_backfill:
                             await db.backfill_whisper_recent_recipient_id(
                                 int(updated_w.sender_tg_id),
                                 target_telegram_id=clicker_id,
                                 target_username=clicker_username,
                                 target_name=clicker_name,
                             )
-                        if was_first_read:
+                        if was_first_read or needs_name_backfill:
                             card_txt, card_kb = build_whisper_card_from_row(updated_w)
                             await _edit_whisper_card(bot, updated_w, card_txt, card_kb)
                     return
@@ -1026,14 +1034,14 @@ async def cb_whisper_read(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 target_name=clicker_name,
             )
             if updated_w is not None:
-                if was_missing_tid:
+                if was_missing_tid or needs_name_backfill:
                     await db.backfill_whisper_recent_recipient_id(
                         int(updated_w.sender_tg_id),
                         target_telegram_id=clicker_id,
                         target_username=clicker_username,
                         target_name=clicker_name,
                     )
-                if was_first_read:
+                if was_first_read or needs_name_backfill:
                     card_txt, card_kb = build_whisper_card_from_row(updated_w)
                     await _edit_whisper_card(bot, updated_w, card_txt, card_kb)
             return
@@ -1185,6 +1193,12 @@ async def handle_whisper_start_deeplink(
             return
 
         was_missing_tid = _effective_target_id(whisper) is None
+        old_tname = str(getattr(whisper, "target_name", "") or getattr(whisper, "target_label", "") or "")
+        needs_name_backfill = bool(
+            clicker_name
+            and not clicker_name.startswith("@")
+            and (not old_tname or old_tname.startswith("@") or old_tname.isdigit())
+        )
         updated_w, was_first_read = await db.mark_whisper_read(
             pk,
             target_telegram_id=clicker_id,
@@ -1192,7 +1206,7 @@ async def handle_whisper_start_deeplink(
             target_name=clicker_name,
         )
         target_w = updated_w or whisper
-        if was_missing_tid:
+        if was_missing_tid or needs_name_backfill:
             await db.backfill_whisper_recent_recipient_id(
                 int(target_w.sender_tg_id),
                 target_telegram_id=clicker_id,
@@ -1209,6 +1223,6 @@ async def handle_whisper_start_deeplink(
             link_preview_options=_NO_PREVIEW,
         )
 
-        if was_first_read:
+        if was_first_read or needs_name_backfill:
             card_txt, card_kb = build_whisper_card_from_row(target_w)
             await _edit_whisper_card(bot, target_w, card_txt, card_kb)

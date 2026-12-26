@@ -461,6 +461,8 @@ def test_najva_command_parsing_priority_and_validation():
                 assert "reply_parameters" not in grp_post  # پیام ریپلای‌شده تگ نشده
                 _assert_hygiene(grp_post["text"], grp_post["reply_markup"], "najva_group_card")
                 _assert_hygiene(pv_post["text"], pv_post["reply_markup"], "najva_pv_notif")
+                assert "@ali_target" not in grp_post["text"] and "Ali" in grp_post["text"]
+                assert "@owner_u" not in pv_post["text"]
                 pv_urls = [b.url for r in pv_post["reply_markup"].inline_keyboard for b in r if b.url]
                 assert pv_urls and f"t.me/c/555111/{grp_post['message_id']}" in pv_urls[0]
 
@@ -751,6 +753,7 @@ def test_read_security_pv_notif_redirect_snoopers_and_utf16():
                 ed = bot.edited_texts[-1]
                 assert ed["chat_id"] == -100777888 and ed["message_id"] == 321
                 assert "خوانده شد" in ed["text"]
+                assert "StartedRec" in ed["text"] and "rec43" not in ed["text"] and "sender43" not in ed["text"]
                 btns = [b for r in ed["reply_markup"].inline_keyboard for b in r]
                 assert [b.callback_data for b in btns] == [f"wh:read:{pk_grp}", f"wh:snoop:{pk_grp}"]
                 assert "فضول‌ها (1)" in btns[1].text
@@ -771,10 +774,12 @@ def test_read_security_pv_notif_redirect_snoopers_and_utf16():
                 # ۴) کاربر استارت‌نکرده روی کارت اینلاین (پیش از رسیدن ChosenInlineResult!) کلیک می‌کند -> materialize + url redirect -> /start wh_<key>
                 iq_inl = _FakeIQ("پیام طولانی اینلاین " + ("سلام " * 40) + "@fresh_guest", 4301)
                 await wh_panel.inline_whisper_targeted(SimpleNamespace(inline_query=iq_inl), SimpleNamespace(bot=bot))
+                # پیش از خواندن، نام نمایشی ناشناس است -> فالبک امن به @fresh_guest
+                assert "@fresh_guest" in iq_inl.results[0].input_message_content.message_text
                 pk_inl = iq_inl.results[0].id.split(":")[1]
 
                 q_guest = _FakeQuery(
-                    f"wh:read:{pk_inl}", 4388, username="Fresh_Guest", first_name="GuestUser", inline_message_id="INL_GUEST_9"
+                    f"wh:read:{pk_inl}", 4388, username="Fresh_Guest", first_name="Guest", inline_message_id="INL_GUEST_9"
                 )
                 await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_guest), SimpleNamespace(bot=bot))
                 assert q_guest.answers[-1]["url"] == f"https://t.me/selfer_pro_bot?start=wh_{pk_inl}"
@@ -809,12 +814,17 @@ def test_read_security_pv_notif_redirect_snoopers_and_utf16():
                 assert await db.get_user(4388) is not None  # رکورد حداقلی ایجاد شد
                 assert start_replies and "نجوا برای شما" in start_replies[-1]["text"]
                 _assert_hygiene(start_replies[-1]["text"], start_replies[-1]["reply_markup"], "start_deeplink_pv")
-                # کارت اینلاین اصلی باید ویرایش شده باشد
+                # کارت اینلاین اصلی باید ویرایش شده باشد و نام واقعی بدون @fresh_guest نمایش داده شود
                 assert bot.edited_texts[-1]["inline_message_id"] == "INL_GUEST_9"
                 assert "خوانده شد" in bot.edited_texts[-1]["text"]
-                # target_telegram_id پر شده باشد تا تعویض یوزرنیم دیگر کار نکند
+                assert "Guest" in bot.edited_texts[-1]["text"]
+                assert "@fresh_guest" not in bot.edited_texts[-1]["text"].lower()
+                assert "(@fresh_guest)" not in bot.edited_texts[-1]["text"].lower()
+                # target_telegram_id و target_name پر شده باشند (هم در نجوا هم در مخاطبین اخیر)
                 w_locked = await db.get_whisper_by_key(pk_inl)
-                assert w_locked.target_telegram_id == 4388
+                assert w_locked.target_telegram_id == 4388 and w_locked.target_name == "Guest"
+                recs_backfilled = await db.list_whisper_recent_recipients(4301)
+                assert recs_backfilled and recs_backfilled[0]["target_name"] == "Guest"
 
                 # حالا اگر کس دیگری یوزرنیم Fresh_Guest را بگیرد، رد می‌شود
                 q_swap = _FakeQuery(f"wh:read:{pk_inl}", 4355, username="Fresh_Guest", first_name="Swapper")
@@ -913,6 +923,81 @@ def test_whisper_auto_expiry_lazy_and_scheduler():
                 assert "منقضی" in q_lazy.answers[-1]["text"]
                 assert (await db.get_whisper_by_key(w_retry.public_key)).status == "expired"
                 assert bot_ok.edited_texts[-1]["text"] == "🔒 این نجوا منقضی شد."
+            finally:
+                await _teardown_temp_db(prev_dsn)
+
+    asyncio.run(_run())
+
+
+# ═══════════════════════════════════════════════════
+# 8) اصلاحات UI/UX: راهنمای نجوا در راهنمای سریع + حذف پسوند (@username) از کارت‌ها
+# ═══════════════════════════════════════════════════
+
+
+def test_quick_guide_whisper_hint_and_no_username_on_whisper_cards():
+    import bot.inline_games as ig_mod
+
+    # ۱) تست کارت و رسید خواندن بدون پسوند (@Mew_blo)
+    card_txt, card_kb = wh_panel.build_whisper_envelope(
+        "-Darci",
+        "Sari",
+        "TestKey12345",
+        target_telegram_id=9102,
+        target_username="Mew_blo",
+        target_name="Sari",
+        is_read=True,
+        snooper_count=2,
+    )
+    _assert_hygiene(card_txt, card_kb, "whisper_no_username_card")
+    assert "-Darci" in card_txt and "Sari" in card_txt
+    assert "Mew_blo" not in card_txt and "(@" not in card_txt
+    assert "خوانده شد" in card_txt
+
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_dsn, _ = await _setup_temp_db(tmp)
+            try:
+                u = await db.create_user(4501, "-Darci", "darci_u")
+                iq = _FakeIQ("", 4501, username="darci_u", first_name="-Darci")
+                await ig_mod.inline_popup_launcher(
+                    SimpleNamespace(inline_query=iq),
+                    SimpleNamespace(bot=SimpleNamespace(username="selfer_pro_bot")),
+                )
+                hq = next((r for r in iq.results if r.id == "help_quick"), None)
+                assert hq is not None
+                hq_html = hq.input_message_content.message_text
+                assert "🤫 <b>نجوا:</b> برای ارسال نجوا، متن پیام را تایپ کنید (و در صورت نیاز <code>@آیدی</code> بزنید)." in hq_html
+                assert "🤫 نجوا: متن را تایپ کنید" in (hq.description or "")
+                _assert_hygiene(hq_html, hq.reply_markup, "games_quick_guide_with_whisper")
+
+                # ۲) تست انلاین به @Mew_blo ناشناس -> فالبک @Mew_blo -> پرشدن نام «Sari» هنگام خواندن توسط کاربر استارت‌کرده
+                u_s = await db.create_user(4502, "SenderDarci", "darci_s")
+                await db.update_user(4502, tier_slug="active")
+                await db.set_global_feature_point_lock("whisper", False, 0)
+                await db.create_user(4503, "Sari", "Mew_blo")
+                entitlements.invalidate_all()
+
+                iq_u = _FakeIQ("راز مهم برای ساری @Mew_blo", 4502, first_name="-Darci", username="darci_s")
+                await wh_panel.inline_whisper_targeted(SimpleNamespace(inline_query=iq_u), SimpleNamespace(bot=None))
+                pk_s = iq_u.results[0].id.split(":")[1]
+                # پیش از خواندن، نام نمایشی ناشناس بود پس @Mew_blo نشان داده می‌شود
+                assert "@Mew_blo" in iq_u.results[0].input_message_content.message_text
+
+                bot = _FakeBot()
+                q_sari = _FakeQuery(
+                    f"wh:read:{pk_s}",
+                    4503,
+                    username="Mew_blo",
+                    first_name="Sari",
+                    inline_message_id="INL_SARI_1",
+                )
+                await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_sari), SimpleNamespace(bot=bot))
+                assert q_sari.answers[-1]["text"] == "راز مهم برای ساری"
+                ed_txt = bot.edited_texts[-1]["text"]
+                assert "Sari" in ed_txt and "-Darci" in ed_txt
+                assert "Mew_blo" not in ed_txt and "(@" not in ed_txt
+                assert "✅ توسط" in ed_txt and "خوانده شد" in ed_txt
+                _assert_hygiene(ed_txt, bot.edited_texts[-1]["reply_markup"], "sari_edited_read_card")
             finally:
                 await _teardown_temp_db(prev_dsn)
 

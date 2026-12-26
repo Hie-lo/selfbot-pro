@@ -6360,9 +6360,11 @@ async def mark_whisper_read(
             row.target_tg_id = tid
         if clean_un and (not row.target_username or row.target_username.lower() == clean_un.lower()):
             row.target_username = clean_un
-        if clean_name and (not row.target_name or row.target_name.startswith("@")):
+        if clean_name and not clean_name.startswith("@") and (
+            not row.target_name or row.target_name.startswith("@") or row.target_name.isdigit()
+        ):
             row.target_name = clean_name
-            if not row.target_label or row.target_label.startswith("@"):
+            if not row.target_label or row.target_label.startswith("@") or row.target_label.isdigit():
                 row.target_label = clean_name
         row.read_count = int(row.read_count or 0) + 1
         await s.flush()
@@ -6686,7 +6688,9 @@ async def backfill_whisper_recent_recipient_id(
                 r.target_telegram_id = tid
             if uname and not r.target_username:
                 r.target_username = uname
-            if tname and (not r.target_name or r.target_name.startswith("@")):
+            if tname and not tname.startswith("@") and (
+                not r.target_name or r.target_name.startswith("@") or r.target_name.isdigit()
+            ):
                 r.target_name = tname
         await s.flush()
 
