@@ -61,13 +61,19 @@ async def render_admin_panel_view(
     del admin_tg_id
     pending = await db.count_pending_requests()
     engine = await db.get_translation_engine()
+    free_games_on = await db.is_free_games_without_session_enabled()
     try:
         pending_upgrades = len(await loyalty.list_pending_upgrade_requests())
     except Exception:
         pending_upgrades = 0
     return (
         t("admin_panel", pending=pending),
-        admin_menu_kb(pending, engine, pending_upgrades=pending_upgrades),
+        admin_menu_kb(
+            pending,
+            engine,
+            pending_upgrades=pending_upgrades,
+            free_games_no_session=free_games_on,
+        ),
     )
 
 
@@ -103,6 +109,19 @@ async def cb_admin_toggle_trans_engine(update: Update, context: ContextTypes.DEF
     new_engine = await db.toggle_translation_engine()
     label = "AI" if new_engine == "ai" else "Library"
     await query.answer(f"🔄 موتور ترجمه: {label}", show_alert=True)
+    await _render_admin_menu(query)
+
+
+async def cb_admin_toggle_free_games(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """روشن/خاموش کردن دسترسی رایگان بازی‌ها برای کاربران بدون سشن یا مهمان."""
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    _clear_ae_input(context)
+    new_state = await db.toggle_free_games_without_session()
+    label = "🟢 روشن شد" if new_state else "🔴 خاموش شد"
+    await query.answer(f"🎮 بازی رایگان بدون سشن: {label}", show_alert=True)
     await _render_admin_menu(query)
 
 

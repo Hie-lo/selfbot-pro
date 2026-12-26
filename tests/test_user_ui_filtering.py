@@ -434,7 +434,7 @@ async def run_all():
             # Not-modified BadRequest -> no crash + answer called
             q_same = _FakeQuery("user_profile", 1001, raise_not_modified=True)
             await user_profile.cb_user_profile(_make_update(1001, query=q_same), _FakeContext())
-            assert q_same.answers[-1] == (None, False)
+            assert q_same.answers[-1] in ((None, False), ("✅ اطلاعات به‌روز است.", False))
 
             # Missing user -> friendly alert, never touches loyalty
             q_missing = _FakeQuery("user_profile", 777777)

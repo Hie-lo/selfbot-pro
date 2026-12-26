@@ -90,13 +90,15 @@ def _safe_name_html(name: str) -> str:
     return html.escape(cleaned[:48])
 
 
-async def is_dice_arcade_user_allowed(db_uid: int) -> bool:
-    if not await entitlements.is_feature_allowed(int(db_uid), "inline_games"):
+async def is_dice_arcade_user_allowed(db_uid: int, *, user: dict | None = None) -> bool:
+    if user is not None and bool(user.get("is_banned")):
         return False
     ft = await db.get_feature_entry(int(db_uid), "inline_games")
     if ft is not None and not bool(ft.get("is_enabled", True)):
         return False
-    return True
+    if await entitlements.is_feature_allowed(int(db_uid), "inline_games"):
+        return True
+    return await entitlements.can_access_games_for_free(user)
 
 
 def _map_escrow_error(err: str, policy: BetTierPolicy, max_pvp: int = 2) -> str:
@@ -491,7 +493,7 @@ async def open_dice_menu_message(
         if chat.type == "private":
             await msg.reply_text("⛔ حساب کاربری شما مسدود است.")
         return
-    if not await is_dice_arcade_user_allowed(int(user["id"])):
+    if not await is_dice_arcade_user_allowed(int(user["id"]), user=user):
         await msg.reply_text("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.")
         return
 
@@ -543,7 +545,7 @@ async def cb_dice_arcade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if bool(user.get("is_banned")):
             await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
             return
-        if not await is_dice_arcade_user_allowed(int(user["id"])):
+        if not await is_dice_arcade_user_allowed(int(user["id"]), user=user):
             await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
             return
         econ_snap = await get_economy_snapshot()
@@ -568,7 +570,7 @@ async def cb_dice_arcade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if bool(user.get("is_banned")):
             await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
             return
-        if not await is_dice_arcade_user_allowed(int(user["id"])):
+        if not await is_dice_arcade_user_allowed(int(user["id"]), user=user):
             await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
             return
         econ_snap = await get_economy_snapshot()
@@ -777,7 +779,7 @@ async def cb_dice_arcade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if bool(user.get("is_banned")):
                 await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
                 return
-            if not await is_dice_arcade_user_allowed(int(user["id"])):
+            if not await is_dice_arcade_user_allowed(int(user["id"]), user=user):
                 await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
                 return
 

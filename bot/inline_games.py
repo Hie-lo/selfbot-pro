@@ -1812,35 +1812,74 @@ def _match_game_articles(articles: list[tuple[str, InlineQueryResultArticle]], q
     return matched or [art for _, art in articles]
 
 
-async def _is_inline_games_enabled(db_uid: int) -> bool:
-    if not await entitlements.is_feature_allowed(db_uid, "inline_games"):
+async def _is_inline_games_enabled(db_uid: int, *, actor: dict | None = None) -> bool:
+    if db_uid <= 0:
+        return await entitlements.can_access_games_for_free(actor)
+    if actor is not None and bool(actor.get("is_banned")):
         return False
     ft = await db.get_feature_entry(db_uid, "inline_games")
     if ft is not None and not bool(ft.get("is_enabled", True)):
         return False
-    return True
+    if await entitlements.is_feature_allowed(db_uid, "inline_games"):
+        return True
+    if actor is None:
+        actor = await db.get_user_by_id(db_uid)
+    return await entitlements.can_access_games_for_free(actor)
+
+
+async def _can_play_games_for_actor(user: dict | None, *, tg_id: int | None = None) -> bool:
+    if user is None and tg_id is not None:
+        user = await db.get_user(int(tg_id))
+    if user is not None:
+        if bool(user.get("is_banned")):
+            return False
+        return await _is_inline_games_enabled(int(user["id"]), actor=user)
+    return await entitlements.can_access_games_for_free(None)
+
+
+async def _is_host_uid_actor(host_uid: int, actor_tg: int) -> bool:
+    if int(host_uid) < 0:
+        if int(actor_tg) != -int(host_uid):
+            return False
+        u = await db.get_user(int(actor_tg))
+        return not bool(u and u.get("is_banned"))
+    host_user = await db.get_user_by_id(int(host_uid))
+    return bool(host_user and not host_user.get("is_banned") and int(host_user["telegram_id"]) == int(actor_tg))
 
 
 async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """پاسخ به `@bot_username <کلمه بازی>` با ۶ بازی یا کارت ثبت‌نام برای کاربران جدید."""
+    """پاسخ به `@bot_username <کلمه بازی>` با ۱۲ بازی یا کارت ثبت‌نام برای کاربران جدید."""
     iq = update.inline_query
     if not iq:
         return
     bot_uname = _resolve_bot_username(context)
     actor = await resolve_inline_actor(iq.from_user.id)
     if actor is None:
-        _, reg_art = _blackjack_article(None, bot_username=bot_uname)
-        await iq.answer([reg_art], cache_time=0, is_personal=True)
-        return
-    db_uid = int(actor["id"])
-    if not await _is_inline_games_enabled(db_uid):
-        await iq.answer([], cache_time=0, is_personal=True)
-        return
+        raw_u = await db.get_user(int(iq.from_user.id))
+        if raw_u is not None and bool(raw_u.get("is_banned")):
+            await iq.answer([], cache_time=0, is_personal=True)
+            return
+        if not await entitlements.can_access_games_for_free(None):
+            _, reg_art = _blackjack_article(None, bot_username=bot_uname)
+            await iq.answer([reg_art], cache_time=0, is_personal=True)
+            return
+        db_uid = -abs(int(iq.from_user.id))
+        first_name = _actor_name(iq.from_user) or "بازیکن"
+        bal = 0
+        tier_order = 1
+        host_gender = None
+        bet_stat: dict = {}
+    else:
+        db_uid = int(actor["id"])
+        if not await _is_inline_games_enabled(db_uid, actor=actor):
+            await iq.answer([], cache_time=0, is_personal=True)
+            return
+        first_name = _actor_name(iq.from_user) or str(actor.get("first_name") or "بازیکن")
+        bal = int(actor.get("loyalty_points") or 0)
+        tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
+        host_gender = actor.get("gender")
+        bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
 
-    first_name = _actor_name(iq.from_user) or str(actor.get("first_name") or "بازیکن")
-    bal = int(actor.get("loyalty_points") or 0)
-    tier_order = user_level_from_tier_slug(actor.get("tier_slug"))
-    bet_stat = await db.get_user_daily_bet_stat(iq.from_user.id, tehran_day_key())
     econ_snap = await get_economy_snapshot()
     live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
     articles = _game_articles_for_user(
@@ -1849,7 +1888,7 @@ async def inline_game_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         first_name,
         bal,
         tier_order=tier_order,
-        host_gender=actor.get("gender"),
+        host_gender=host_gender,
         actor=actor,
         daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
         bot_username=bot_uname,
@@ -1867,24 +1906,28 @@ async def inline_popup_launcher(update: Update, context: ContextTypes.DEFAULT_TY
         return
     bot_uname = _resolve_bot_username(context)
     actor = await resolve_inline_actor(iq.from_user.id)
-    if actor is None:
-        _, reg_art = _blackjack_article(None, bot_username=bot_uname)
-        results: list[InlineQueryResultArticle] = [reg_art]
-        from bot.help_panel import build_inline_help_article
-        help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
-        if help_art is not None:
-            results.append(help_art)
-        await iq.answer(results, cache_time=0, is_personal=True)
-        return
-
-    db_uid = int(actor["id"])
     from bot.help_panel import build_inline_help_article
-    help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
 
-    if not await _is_inline_games_enabled(db_uid):
-        results = [help_art] if help_art is not None else []
-        await iq.answer(results, cache_time=0, is_personal=True)
-        return
+    if actor is None:
+        raw_u = await db.get_user(int(iq.from_user.id))
+        if raw_u is not None and bool(raw_u.get("is_banned")):
+            await iq.answer([], cache_time=0, is_personal=True)
+            return
+        help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
+        if not await entitlements.can_access_games_for_free(None):
+            _, reg_art = _blackjack_article(None, bot_username=bot_uname)
+            results: list[InlineQueryResultArticle] = [reg_art]
+            if help_art is not None:
+                results.append(help_art)
+            await iq.answer(results, cache_time=0, is_personal=True)
+            return
+    else:
+        db_uid = int(actor["id"])
+        help_art = await build_inline_help_article(iq.from_user.id, iq.query or "")
+        if not await _is_inline_games_enabled(db_uid, actor=actor):
+            results = [help_art] if help_art is not None else []
+            await iq.answer(results, cache_time=0, is_personal=True)
+            return
 
     econ_snap = await get_economy_snapshot()
     enabled_bet_shorts = [
@@ -2154,6 +2197,9 @@ async def _get_or_create_lobby_unlocked(
     game_type: str,
     host_db_id: int,
     msg_key: str,
+    *,
+    fallback_tg_id: int | None = None,
+    fallback_name: str | None = None,
 ) -> tuple[object | None, str | None]:
     """ایجاد/بازیابی لابی وقتی فراخواننده از قبل `get_creation_lock(msg_key)` را در اختیار دارد."""
     existing = get_game_by_msg_key(msg_key)
@@ -2163,17 +2209,30 @@ async def _get_or_create_lobby_unlocked(
     if is_msg_cancelled(msg_key):
         return None, "⏳ این بازی قبلاً لغو شده است."
 
-    host_user = await db.get_user_by_id(int(host_db_id))
-    if host_user is None or bool(host_user.get("is_banned")):
-        return None, "⛔ میزبان این بازی در سیستم یافت نشد."
-    if not await _is_inline_games_enabled(int(host_db_id)):
-        return None, "⛔ این قابلیت برای میزبان فعال نیست."
-
-    host_tg = int(host_user["telegram_id"])
-    host_gender = host_user.get("gender")
-    host_name = (host_user.get("first_name") or "").strip() or (
-        f"@{host_user['username']}" if host_user.get("username") else "میزبان"
-    )
+    if int(host_db_id) < 0:
+        host_tg = -int(host_db_id)
+        host_user = await db.get_user(host_tg)
+        if host_user is not None and bool(host_user.get("is_banned")):
+            return None, "⛔ حساب کاربری میزبان مسدود است."
+        if not await _can_play_games_for_actor(host_user, tg_id=host_tg):
+            return None, "⛔ این قابلیت برای میزبان فعال نیست."
+        host_gender = host_user.get("gender") if host_user else None
+        host_name = (
+            ((host_user.get("first_name") or "").strip() if host_user else "")
+            or (fallback_name if (fallback_tg_id is not None and int(fallback_tg_id) == host_tg and fallback_name) else "")
+            or "میزبان"
+        )
+    else:
+        host_user = await db.get_user_by_id(int(host_db_id))
+        if host_user is None or bool(host_user.get("is_banned")):
+            return None, "⛔ میزبان این بازی در سیستم یافت نشد."
+        if not await _is_inline_games_enabled(int(host_db_id), actor=host_user):
+            return None, "⛔ این قابلیت برای میزبان فعال نیست."
+        host_tg = int(host_user["telegram_id"])
+        host_gender = host_user.get("gender")
+        host_name = (host_user.get("first_name") or "").strip() or (
+            f"@{host_user['username']}" if host_user.get("username") else "میزبان"
+        )
     now = time.monotonic()
     gid = new_game_id()
 
@@ -2227,12 +2286,21 @@ async def _ensure_lobby_game(
     game_type: str,
     host_db_id: int,
     msg_key: str,
+    *,
+    fallback_tg_id: int | None = None,
+    fallback_name: str | None = None,
 ) -> tuple[object | None, str | None]:
     """ایجاد ایمن لابی تحت قفل `msg_key` با بازیابی خودکار اطلاعات میزبان از DB."""
     if is_msg_cancelled(msg_key):
         return None, "⏳ این بازی قبلاً لغو شده است."
     async with get_creation_lock(msg_key):
-        return await _get_or_create_lobby_unlocked(game_type, host_db_id, msg_key)
+        return await _get_or_create_lobby_unlocked(
+            game_type,
+            host_db_id,
+            msg_key,
+            fallback_tg_id=fallback_tg_id,
+            fallback_name=fallback_name,
+        )
 
 
 def _render_by_sub(sub: str, g, reward_notes: list[str] | None = None):
@@ -3073,8 +3141,7 @@ async def _handle_ef_callback(
                         await query.answer("شما در این بازی حضور ندارید.", show_alert=False)
                         return
                     if act in ("tm", "rd", "st", "x"):
-                        host_user = await db.get_user_by_id(host_db_id)
-                        if host_user is None or int(host_user["telegram_id"]) != actor_tg:
+                        if not await _is_host_uid_actor(host_db_id, actor_tg):
                             await query.answer("⛔ فقط سازنده بازی دسترسی دارد.", show_alert=True)
                             return
                         if act == "x":
@@ -3085,7 +3152,13 @@ async def _handle_ef_callback(
                         if act == "st":
                             await query.answer("👥 حداقل ۲ بازیکن برای شروع لازم است.", show_alert=True)
                             return
-                    created, err = await _get_or_create_lobby_unlocked("ef", host_db_id, msg_key)
+                    created, err = await _get_or_create_lobby_unlocked(
+                        "ef",
+                        host_db_id,
+                        msg_key,
+                        fallback_tg_id=actor_tg,
+                        fallback_name=actor_name,
+                    )
                     if err or not isinstance(created, EsmFamilGame):
                         await query.answer(err or "⛔ امکان ساخت لابی وجود ندارد.", show_alert=True)
                         return
@@ -3421,13 +3494,18 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # ── 0) هاب بازی‌ها در پیوی ربات (`gm:hub`) ──
     if sub == "hub":
         user = await db.get_user(actor_tg)
+        if user is not None and bool(user.get("is_banned")):
+            await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
+            return
         if user:
             uid_h = int(user["id"])
             allowed = await entitlements.get_effective_features(uid_h)
-            if not await _is_inline_games_enabled(uid_h):
-                allowed = allowed - {"inline_games"}
+            if await _can_play_games_for_actor(user, tg_id=actor_tg):
+                allowed = set(allowed) | {"inline_games"}
+            else:
+                allowed = set(allowed) - {"inline_games"}
         else:
-            allowed = frozenset()
+            allowed = {"inline_games"} if await entitlements.can_access_games_for_free(None) else frozenset()
         econ_snap = await get_economy_snapshot()
         view = build_games_hub_view(allowed, econ_snap=econ_snap)
         if view is None:
@@ -3457,7 +3535,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         user_hp = await db.get_user(actor_tg)
-        if not user_hp or bool(user_hp.get("is_banned")) or not await _is_inline_games_enabled(int(user_hp["id"])):
+        if not await _can_play_games_for_actor(user_hp, tg_id=actor_tg):
             await query.answer("⛔ بخش بازی‌ها در حال حاضر برای شما فعال نیست.", show_alert=True)
             return
 
@@ -3483,6 +3561,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         if act_hp == "dc":
+            if user_hp is None:
+                await query.answer("⚠️ برای بازی شرطی با سکه ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+                return
             if not is_bet_game_enabled_in_snapshot(econ_snap, "dice_slot"):
                 await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
                 return
@@ -3500,6 +3581,10 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("❌ دستور نامعتبر", show_alert=True)
             return
 
+        if act_hp in _HUB_BET_CODE_TO_GT or act_hp == "mnb":
+            if user_hp is None:
+                await query.answer("⚠️ برای بازی شرطی با سکه ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+                return
         if act_hp in _HUB_BET_CODE_TO_GT:
             gt_sel = _HUB_BET_CODE_TO_GT[act_hp]
             if not is_bet_game_enabled_in_snapshot(econ_snap, gt_sel):
@@ -3508,18 +3593,19 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         bet_stat = (
             await db.get_user_daily_bet_stat(actor_tg, tehran_day_key())
-            if act_hp in _HUB_BET_CODE_TO_GT
+            if (user_hp is not None and act_hp in _HUB_BET_CODE_TO_GT)
             else {}
         )
         live_rake_pct = int(econ_snap.get("pvp_rake_percent", PVP_RAKE_PERCENT))
+        eff_uid = int(user_hp["id"]) if user_hp is not None else -abs(actor_tg)
         card_txt, card_kb = _build_initial_game_card(
             act_hp,
-            int(user_hp["id"]),
-            actor_name or str(user_hp.get("first_name") or "بازیکن"),
-            int(user_hp.get("loyalty_points") or 0),
+            eff_uid,
+            actor_name or str((user_hp or {}).get("first_name") or "بازیکن"),
+            int((user_hp or {}).get("loyalty_points") or 0),
             tg_id=actor_tg,
-            tier_order=user_level_from_tier_slug(user_hp.get("tier_slug")),
-            host_gender=user_hp.get("gender"),
+            tier_order=user_level_from_tier_slug((user_hp or {}).get("tier_slug")),
+            host_gender=(user_hp or {}).get("gender"),
             actor=user_hp,
             daily_bet_net_profit=int(bet_stat.get("net_profit") or 0),
             bot_username=_resolve_bot_username(context),
@@ -3547,7 +3633,13 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("⏳ این بازی قبلاً لغو شده است.", show_alert=True)
             return
         async with get_creation_lock(msg_key):
-            g, err = await _get_or_create_lobby_unlocked(sub, host_uid, msg_key)
+            g, err = await _get_or_create_lobby_unlocked(
+                sub,
+                host_uid,
+                msg_key,
+                fallback_tg_id=actor_tg,
+                fallback_name=actor_name,
+            )
             if err or g is None:
                 await query.answer(err or "⏳ این بازی فعال نیست.", show_alert=True)
                 return
@@ -3590,8 +3682,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 async with get_creation_lock(msg_key):
                     existing = get_game_by_msg_key(msg_key)
                     if existing is None:
-                        host_user = await db.get_user_by_id(host_uid)
-                        if not host_user or int(host_user["telegram_id"]) != actor_tg:
+                        if not await _is_host_uid_actor(host_uid, actor_tg):
                             await query.answer("⛔ فقط میزبان می‌تواند بازی را لغو کند.", show_alert=True)
                             return
                         mark_msg_cancelled(msg_key)
@@ -3609,7 +3700,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await _safe_edit(query, "❌ بازی «جاسوس کیه؟» توسط میزبان لغو شد.", None)
                         return
 
-            g, err = await _ensure_lobby_game("sp", host_uid, msg_key)
+            g, err = await _ensure_lobby_game(
+                "sp", host_uid, msg_key, fallback_tg_id=actor_tg, fallback_name=actor_name
+            )
             if err or not isinstance(g, SpyfallGame):
                 await query.answer(err or "⏳ این بازی دیگر فعال نیست.", show_alert=True)
                 if "لغو" in (err or ""):
@@ -3737,8 +3830,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 async with get_creation_lock(msg_key):
                     existing = get_game_by_msg_key(msg_key)
                     if existing is None:
-                        host_user = await db.get_user_by_id(host_uid)
-                        if not host_user or int(host_user["telegram_id"]) != actor_tg:
+                        if not await _is_host_uid_actor(host_uid, actor_tg):
                             await query.answer("⛔ فقط میزبان می‌تواند بازی را لغو کند.", show_alert=True)
                             return
                         mark_msg_cancelled(msg_key)
@@ -3756,7 +3848,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await _safe_edit(query, "❌ بازی «جرأت یا حقیقت» لغو شد.", None)
                         return
 
-            g, err = await _ensure_lobby_game("td", host_uid, msg_key)
+            g, err = await _ensure_lobby_game(
+                "td", host_uid, msg_key, fallback_tg_id=actor_tg, fallback_name=actor_name
+            )
             if err or not isinstance(g, TodGame):
                 await query.answer(err or "⏳ این بازی دیگر فعال نیست.", show_alert=True)
                 return
@@ -3864,8 +3958,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 async with get_creation_lock(msg_key):
                     existing = get_game_by_msg_key(msg_key)
                     if existing is None:
-                        host_user = await db.get_user_by_id(host_uid)
-                        if not host_user or int(host_user["telegram_id"]) != actor_tg:
+                        if not await _is_host_uid_actor(host_uid, actor_tg):
                             await query.answer("⛔ فقط میزبان می‌تواند دوئل را لغو کند.", show_alert=True)
                             return
                         mark_msg_cancelled(msg_key)
@@ -3883,7 +3976,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await _safe_edit(query, "❌ دوئل «چهار در یک ردیف» لغو شد.", None)
                         return
 
-            g, err = await _ensure_lobby_game("c4", host_uid, msg_key)
+            g, err = await _ensure_lobby_game(
+                "c4", host_uid, msg_key, fallback_tg_id=actor_tg, fallback_name=actor_name
+            )
             if err or not isinstance(g, Connect4Game):
                 await query.answer(err or "⏳ این دوئل دیگر فعال نیست.", show_alert=True)
                 return
@@ -3943,8 +4038,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 async with get_creation_lock(msg_key):
                     existing = get_game_by_msg_key(msg_key)
                     if existing is None:
-                        host_user = await db.get_user_by_id(host_uid)
-                        if not host_user or int(host_user["telegram_id"]) != actor_tg:
+                        if not await _is_host_uid_actor(host_uid, actor_tg):
                             await query.answer("⛔ فقط میزبان می‌تواند دوئل را لغو کند.", show_alert=True)
                             return
                         mark_msg_cancelled(msg_key)
@@ -3962,7 +4056,9 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         await _safe_edit(query, "❌ دوئل سنگ‌کاغذقیچی لغو شد.", None)
                         return
 
-            g, err = await _ensure_lobby_game("rp", host_uid, msg_key)
+            g, err = await _ensure_lobby_game(
+                "rp", host_uid, msg_key, fallback_tg_id=actor_tg, fallback_name=actor_name
+            )
             if err or not isinstance(g, RpsGame):
                 await query.answer(err or "⏳ این دوئل دیگر فعال نیست.", show_alert=True)
                 return
@@ -4013,8 +4109,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             except ValueError:
                 await query.answer("❌ نامعتبر", show_alert=True)
                 return
-            clicker = await db.get_user(actor_tg)
-            if clicker is None or int(clicker["id"]) != owner_uid:
+            if not await _is_host_uid_actor(owner_uid, actor_tg):
                 await query.answer("⛔ این پنل متعلق به بازیکن دیگری است.", show_alert=True)
                 return
             async with get_creation_lock(msg_key):
@@ -4086,14 +4181,24 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 return
 
             clicker = await db.get_user(actor_tg)
-            if clicker is None or bool(clicker.get("is_banned")) or int(clicker["id"]) != owner_uid:
+            if clicker is not None and bool(clicker.get("is_banned")):
+                await query.answer("⛔ حساب کاربری شما مسدود است.", show_alert=True)
+                return
+            is_owner = (
+                (clicker is not None and owner_uid > 0 and int(clicker["id"]) == owner_uid)
+                or (owner_uid < 0 and actor_tg == -owner_uid)
+            )
+            if not is_owner:
                 await query.answer("⛔ فقط شروع‌کننده‌ی این بازی می‌تواند تنظیم کند.", show_alert=True)
                 return
 
             econ_snap = await get_economy_snapshot()
-            tier_order = user_level_from_tier_slug(clicker.get("tier_slug"))
+            tier_order = user_level_from_tier_slug((clicker or {}).get("tier_slug"))
             policy = bet_policy_from_snapshot(econ_snap, tier_order)
             if bet > 0:
+                if clicker is None:
+                    await query.answer("⚠️ برای بازی شرطی با سکه ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+                    return
                 if not is_bet_game_enabled_in_snapshot(econ_snap, "mines"):
                     await query.answer(_BET_GAME_DISABLED_TOAST, show_alert=True)
                     return
@@ -4109,7 +4214,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await query.answer("این بازی قبلاً شروع یا بسته شده است.", show_alert=True)
                     return
                 await query.answer()
-                bal = int(clicker.get("loyalty_points") or 0)
+                bal = int((clicker or {}).get("loyalty_points") or 0)
                 t_txt, t_kb = render_mines_config_card(
                     owner_uid,
                     actor_name,
@@ -4117,13 +4222,13 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     mines=mines,
                     balance=bal,
                     tier_order=tier_order,
-                    owner_gender=clicker.get("gender"),
+                    owner_gender=(clicker or {}).get("gender"),
                     econ_snap=econ_snap,
                 )
                 await _safe_edit(query, t_txt, t_kb)
                 return
 
-            if not await _is_inline_games_enabled(owner_uid):
+            if not await _can_play_games_for_actor(clicker, tg_id=actor_tg):
                 await query.answer("⛔ این قابلیت برای شما غیرفعال است.", show_alert=True)
                 return
 
@@ -4171,7 +4276,7 @@ async def cb_inline_games(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                         now_mono=now,
                         allow_free_play=True,
                         max_payout_cap=policy.max_payout_per_game if bet > 0 else None,
-                        host_gender=clicker.get("gender"),
+                        host_gender=(clicker or {}).get("gender"),
                     )
                     g.escrow_session_id = escrow_sid
                     register_game(g, now_mono=now)

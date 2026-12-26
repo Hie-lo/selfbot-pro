@@ -239,6 +239,16 @@ def _resolve_from_snapshot(
     }
 
 
+async def can_access_games_for_free(user: dict | None) -> bool:
+    """
+    بررسی دسترسی رایگان (فقط برای بخش بازی‌ها) هنگام فعال‌بودن کمپین ادمین.
+    کاربران مسدود همیشه رد می‌شوند؛ قابلیت‌های غیربازی هرگز با این فلگ باز نمی‌شوند.
+    """
+    if user is not None and bool(user.get("is_banned")):
+        return False
+    return await db.is_free_games_without_session_enabled()
+
+
 async def is_feature_allowed(user_id: int, feature_key: str) -> bool:
     """Return True iff canonical user `users.id` is entitled to `feature_key`."""
     meta = get_feature(feature_key)

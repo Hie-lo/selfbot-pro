@@ -88,6 +88,7 @@ from bot.admin import (
     cb_admin_ai_access,
     cb_admin_ai_prompt_access,
     cb_admin_toggle_trans_engine,
+    cb_admin_toggle_free_games,
     handle_reject_reason,
 )
 from bot.admin_entitlements import (
@@ -201,6 +202,8 @@ def main_kb(
     allowed_features: AbstractSet[str] = frozenset(),
     claimable_missions: int = 0,
     missions_enabled: bool = True,
+    free_games_open: bool = False,
+    has_sub: bool = True,
 ):
     """منوی اصلی fail-closed — برای ساخت async از main_kb_for_user استفاده کنید."""
     from bot.keyboards import main_menu_kb
@@ -210,6 +213,8 @@ def main_kb(
         allowed_features=allowed_features,
         claimable_missions=claimable_missions,
         missions_enabled=missions_enabled,
+        free_games_open=free_games_open,
+        has_sub=has_sub,
     )
 
 
@@ -219,14 +224,14 @@ async def main_kb_for_user(
     db_user_id: int | None = None,
 ):
     """ساخت منوی اصلی فیلترشده بر اساس سطح و دسترسی‌های مؤثر کاربر."""
-    uid = db_user_id
-    if uid is None:
-        user = await db.get_user(tg_id)
-        uid = user["id"] if user else None
+    user = await db.get_user_by_db_id(int(db_user_id)) if db_user_id is not None else await db.get_user(tg_id)
+    uid = user["id"] if user else db_user_id
     if uid is None:
         allowed: AbstractSet[str] = frozenset()
     else:
         allowed = await entitlements.get_effective_features(int(uid))
+    free_games_open = await entitlements.can_access_games_for_free(user)
+    has_sub = await check_subscription(user) if (free_games_open and has_account and user) else True
     claimable_missions, missions_enabled = await _safe_main_menu_mission_state(tg_id)
     return main_kb(
         tg_id,
@@ -234,6 +239,8 @@ async def main_kb_for_user(
         allowed_features=allowed,
         claimable_missions=claimable_missions,
         missions_enabled=missions_enabled,
+        free_games_open=free_games_open,
+        has_sub=has_sub,
     )
 
 
@@ -3165,6 +3172,7 @@ def register_handlers(app: Application):
     # ── 4. پنل ادمین ──
     app.add_handler(CallbackQueryHandler(cb_admin, pattern="^admin$"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_trans_engine, pattern="^admin_toggle_trans_engine$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_toggle_free_games, pattern="^admin_toggle_free_games$"))
     app.add_handler(CallbackQueryHandler(cb_admin_stats, pattern="^admin_stats$"))
     app.add_handler(CallbackQueryHandler(cb_admin_requests, pattern="^admin_requests$"))
     app.add_handler(CallbackQueryHandler(cb_admin_users, pattern=r"^admin_users_\d+$"))

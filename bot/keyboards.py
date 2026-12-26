@@ -33,6 +33,8 @@ def main_menu_kb(
     allowed_features: AbstractSet[str] = frozenset(),
     claimable_missions: int = 0,
     missions_enabled: bool = True,
+    free_games_open: bool = False,
+    has_sub: bool = True,
 ) -> InlineKeyboardMarkup:
     buttons = []
     if has_account:
@@ -57,10 +59,18 @@ def main_menu_kb(
             buttons.append([
                 styled_button("⭐ قابلیت‌های ویژه", callback_data="sp:menu", style="primary"),
             ])
+        if free_games_open and (not has_sub or "inline_games" not in allowed_features):
+            buttons.append([
+                styled_button("🎮 بازی‌ها", callback_data="gm:hub", style="primary"),
+            ])
     else:
         buttons.append([
             styled_button("🔗 اتصال اکانت", callback_data="connect", style="primary"),
         ])
+        if free_games_open:
+            buttons.append([
+                styled_button("🎮 بازی‌ها", callback_data="gm:hub", style="primary"),
+            ])
 
     buttons.append([
         styled_button("👤 پروفایل من", callback_data="user_profile", style="primary"),
@@ -433,6 +443,8 @@ def admin_menu_kb(
     pending: int = 0,
     trans_engine: str = "library",
     pending_upgrades: int = 0,
+    *,
+    free_games_no_session: bool = False,
 ) -> InlineKeyboardMarkup:
     pend_text = f"📥 درخواست‌های اشتراک ({pending})" if pending else "📥 درخواست‌های اشتراک"
     upg_text = (
@@ -441,6 +453,7 @@ def admin_menu_kb(
         else "👑 سطوح و دسترسی‌ها"
     )
     engine_label = "AI" if trans_engine == "ai" else "Library"
+    fg_label = "🟢 روشن" if free_games_no_session else "🔴 خاموش"
     return InlineKeyboardMarkup([
         [styled_button(pend_text, callback_data="admin_requests", style="primary")],
         [styled_button("👥 مدیریت مشتریان", callback_data="admin_users_0", style="primary")],
@@ -452,6 +465,11 @@ def admin_menu_kb(
             f"🔄 موتور ترجمه: {engine_label}",
             callback_data="admin_toggle_trans_engine",
             style="primary",
+        )],
+        [styled_button(
+            f"🎮 بازی رایگان بدون سشن: {fg_label}",
+            callback_data="admin_toggle_free_games",
+            style="success" if free_games_no_session else "primary",
         )],
         [styled_button("♻️ ریست تنظیمات اکونومی", callback_data="ae:rst:all:adm", style="danger")],
         [styled_button("📊 آمار", callback_data="admin_stats")],

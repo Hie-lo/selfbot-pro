@@ -114,6 +114,8 @@ def _notify_entitlement_change(user_id: int | None = None) -> None:
 
 
 _ECONOMY_INVALIDATORS: list[Callable[[], None]] = []
+_FREE_GAMES_WITHOUT_SESSION_CACHE: bool | None = None
+FREE_GAMES_WITHOUT_SESSION_KEY = "free_games_without_session"
 
 
 def register_economy_invalidator(fn: Callable[[], None]) -> None:
@@ -124,6 +126,8 @@ def register_economy_invalidator(fn: Callable[[], None]) -> None:
 
 def _notify_economy_change() -> None:
     """اطلاع‌رسانی فوری ابطال کش تنظیمات اقتصاد پس از هر تغییر روی system_settings."""
+    global _FREE_GAMES_WITHOUT_SESSION_CACHE
+    _FREE_GAMES_WITHOUT_SESSION_CACHE = None
     for fn in list(_ECONOMY_INVALIDATORS):
         try:
             fn()
@@ -229,7 +233,8 @@ def _configure_sqlite_connection(dbapi_conn, connection_record) -> None:
 
 async def init_db() -> None:
     """Initialize SQLite async engine, PRAGMAs, and create tables/indexes."""
-    global _engine, _session_factory
+    global _engine, _session_factory, _FREE_GAMES_WITHOUT_SESSION_CACHE
+    _FREE_GAMES_WITHOUT_SESSION_CACHE = None
     logger.info("Connecting to SQLite database...")
     _engine = create_async_engine(
         DB_DSN,
@@ -1007,7 +1012,8 @@ async def _seed_defaults_and_migrate_legacy() -> None:
 
 async def close_db() -> None:
     """Dispose SQLAlchemy engine cleanly."""
-    global _engine, _session_factory
+    global _engine, _session_factory, _FREE_GAMES_WITHOUT_SESSION_CACHE
+    _FREE_GAMES_WITHOUT_SESSION_CACHE = None
     if _engine is not None:
         await _engine.dispose()
         _engine = None
@@ -3734,6 +3740,45 @@ async def set_system_setting_int(key: str, value: int) -> int:
         await s.execute(stmt)
     _notify_economy_change()
     return iv
+
+
+def _parse_bool_setting(val: str | None, default: bool = False) -> bool:
+    if val is None:
+        return default
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
+
+
+async def is_free_games_without_session_enabled() -> bool:
+    """آیا دسترسی رایگان بازی‌ها بدون سشن و اشتراک فعال است (پیش‌فرض False)."""
+    global _FREE_GAMES_WITHOUT_SESSION_CACHE
+    if _FREE_GAMES_WITHOUT_SESSION_CACHE is not None:
+        return _FREE_GAMES_WITHOUT_SESSION_CACHE
+    if _session_factory is None:
+        return False
+    try:
+        raw = await get_system_setting(FREE_GAMES_WITHOUT_SESSION_KEY)
+    except Exception as e:
+        logger.debug(f"free_games_without_session read skipped: {e}")
+        return False
+    enabled = _parse_bool_setting(raw, default=False)
+    _FREE_GAMES_WITHOUT_SESSION_CACHE = enabled
+    return enabled
+
+
+async def set_free_games_without_session(enabled: bool) -> bool:
+    """تنظیم و ذخیره فوری حالت بازی رایگان بدون سشن در system_settings."""
+    global _FREE_GAMES_WITHOUT_SESSION_CACHE
+    flag = bool(enabled)
+    await set_system_setting(FREE_GAMES_WITHOUT_SESSION_KEY, "1" if flag else "0")
+    _FREE_GAMES_WITHOUT_SESSION_CACHE = flag
+    return flag
+
+
+async def toggle_free_games_without_session() -> bool:
+    """تغییر وضعیت روشن/خاموش دسترسی رایگان بازی‌ها بدون سشن."""
+    raw = await get_system_setting(FREE_GAMES_WITHOUT_SESSION_KEY)
+    current = _parse_bool_setting(raw, default=False)
+    return await set_free_games_without_session(not current)
 
 
 def _build_broadcast_conditions(
