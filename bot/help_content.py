@@ -837,7 +837,6 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".مالک": "user_info",
     ".مالک ‹اسم|یوزرنیم|آیدی›": "user_info",
     "⭐ قابلیت‌های ویژه (پنل)": "user_info",
-    "⭐ ویژگی‌های ویژه (پنل)": "user_info",
     ".دشمن": "auto_response",
     ".دشمن حذف": "auto_response",
     ".لیست دشمن": "auto_response",

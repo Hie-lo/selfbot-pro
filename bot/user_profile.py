@@ -492,6 +492,84 @@ async def render_missions_view(telegram_id: int) -> tuple[str, InlineKeyboardMar
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
+_SHOP_UNKNOWN_FALLBACK = "توضیحی برای این مورد ثبت نشده است."
+
+SHOP_ITEM_DESCRIPTIONS: dict[str, str] = {
+    "panel": "مدیریت مرکزی سلف‌بات با دستورهای .پنل، .روشن و .خاموش؛ کنترل وضعیت اتصال و تنظیم سریع پلاگین‌ها از داخل چت.",
+    "help": "دسترسی کامل به راهنمای دستورهای ربات با .راهنما در هر چت؛ جستجو و مشاهده توضیح دقیق قابلیت‌ها به صورت پنل تعاملی.",
+    "dice": "ارسال تاس با نتیجه دلخواه با دستور .تاس (۱ تا ۶)؛ مناسب سرگرمی و شوخی در چت‌ها بدون نیاز به خروج از گفتگو.",
+    "heart_animation": "اجرای انیمیشن‌های زنده و متحرک در چت با .قلب و .گربه؛ ویرایش مرحله‌ای پیام برای ساخت افکت‌های چشم‌نواز.",
+    "typing_animation": "نمایش انیمیشن تایپ حرف‌به‌حرف متن با دستور .بنویس؛ تبدیل پیام‌های معمولی به متن‌های پویا و جذاب.",
+    "emoji_id": "استخراج آیدی دقیق ایموجی‌های پرمیوم با دستور .ایموجی برای استفاده در تنظیمات و شخصی‌سازی.",
+    "translate": "ترجمه فوری متن و پیام‌های ریپلای‌شده با .ترجمه یا .tr؛ پشتیبانی از زبان‌های مختلف با انتخاب موتور ترجمه.",
+    "inline_games": "اجرای بازی‌های گروهی و دونفره در چت مثل .بازی، .جاسوس، .دوز، .مین، .اسم فامیل و چالش‌های سکه و سرگرمی.",
+    "save_from_link": "ذخیره محتوای کانال‌ها و چت‌های دارای محدودیت فوروارد با دستور .ذخیره؛ دریافت فایل و ارسال مستقیم به مقصد دلخواه.",
+    "sticker_convert": "تبدیل سریع عکس و رسانه به استیکر یا تصویر قابل ذخیره با دستور .استیکر؛ کاربردی برای آرشیو و ارسال سریع.",
+    "name_clock": "نمایش ساعت زنده در نام یا بیوی اکانت با .ساعت، همراه با تغییر فونت و تنظیم خودکار دقیقه‌ای.",
+    "mute_user": "سایلنت کردن کاربر مزاحم در چت با دستور .سکوت (و مدیریت با .سکوت لیست و حذف)؛ پیام‌های فرد بی‌صدا یا پاک می‌شوند.",
+    "whisper": "ارسال پیام مخفی (نجوا) در گروه با .نجوا که فقط مخاطب انتخاب‌شده می‌تواند متن آن را باز کند و بخواند.",
+    "joiner": "عضویت خودکار در کانال‌ها و لینک‌های اجباری با .جوینر، ذخیره فایل ربات‌ها و خروج زمان‌بندی‌شده خودکار پس از دریافت محتوا.",
+    "anti_delete": "ضبط و نگهداری پیام‌های حذف‌شده در چت‌های مجاز؛ اگر کاربری پیامی را پاک کند، نسخه‌ای در مسیر ذخیره شما نگه می‌دارد.",
+    "anti_edit": "ثبت تاریخچه پیام‌های ویرایش‌شده؛ پیش و پس از تغییر پیام را ذخیره می‌کند تا متن اصلی از دست نرود.",
+    "timed_saver": "ذخیره خودکار عکس‌ها و ویدیوهای تایم‌دار (یک‌بارمصرف) پیش از ناپدید شدن در چت خصوصی و انتقال به مسیر ذخیره.",
+    "forward_channel": "فوروارد خودکار پست‌های کانال و ربات مبدأ به مقصد دلخواه با .فوروارد، همراه با فیلتر و مدیریت مسیرها.",
+    "banner": "ارسال زمان‌بندی‌شده و تکرارشونده پیام تبلیغاتی یا اطلاع‌رسانی در چت‌ها با .تنظیم بنر و مدیریت آسان لیست بنرها.",
+    "user_info": "مشاهده مشخصات، سابقه نام و اطلاعات اکانت کاربران با .کاربر و بررسی جزئیات مالک گروه با .مالک.",
+    "channel_monitor": "پایش لحظه‌ای پیام‌ها و پست‌های جدید در کانال‌ها و ربات‌ها با .مانیتور و انتقال فوری محتوای منطبق به مقصد.",
+    "auto_response": "پاسخ‌گویی خودکار و مدیریت لیست واکنش به کاربران با دستورهای .دشمن، .لیست دشمن، .بکنش و .بس.",
+    "spam": "ارسال رگباری متن مشخص به تعداد دلخواه با دستور .اسپم؛ مناسب ارسال پیام‌های پرتعداد سریع در محدوده مجاز.",
+    "ai_reply": "پاسخگویی هوشمند خودکار در چت با .ai روشن، تنظیم لحن و شخصیت با .تنظیم مود و مدیریت حافظه گفتگو.",
+    "ai_prompt": "پاسخگویی مستقیم به پرسش‌ها و دستورات متنی با .پرامپت؛ استفاده از هوش مصنوعی روی متن یا پیام ریپلای‌شده با مصرف توکن.",
+    "tok_1": "خرید ۱ توکن هوش مصنوعی با سکه برای استفاده در قابلیت‌هایی مثل پرامپت هوشمند؛ موجودی توکن بلافاصله به حسابتان اضافه می‌شود.",
+    "tok_3": "بسته ۳ عددی توکن هوش مصنوعی با سکه برای استفاده مداوم از پرامپت و ابزارهای هوشمند بدون نیاز به خرید تک‌تک.",
+}
+
+
+def _utf16_len(text: str) -> int:
+    return len(str(text).encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(text: str, max_units: int = 195) -> str:
+    s = str(text or "").strip()
+    if _utf16_len(s) <= max_units:
+        return s
+    out: list[str] = []
+    used = 0
+    limit = max(1, max_units - 1)
+    for ch in s:
+        u = _utf16_len(ch)
+        if used + u > limit:
+            break
+        out.append(ch)
+        used += u
+    return "".join(out).rstrip() + "…"
+
+
+def get_shop_item_info_text(item_key: str) -> str:
+    """متن ساده و غیر-HTML راهنمای آیتم فروشگاه با سقف امن ۱۹۵ واحد UTF-16."""
+    clean = str(item_key or "").strip().lower()
+    raw = SHOP_ITEM_DESCRIPTIONS.get(clean, _SHOP_UNKNOWN_FALLBACK)
+    return _truncate_utf16(raw, 195)
+
+
+def _compact_shop_btn_label(prefix: str, title: str, max_len: int = 20) -> str:
+    full = f"{prefix}{title}"
+    if len(full) <= max_len:
+        return full
+    avail = max(1, max_len - len(prefix) - 1)
+    return f"{prefix}{title[:avail].rstrip()}…"
+
+
+async def cb_shop_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """نمایش پاپ‌آپ راهنمای آیتم فروشگاه (فقط خواندنی، بدون تغییر وضعیت یا قیمت هاردکد)."""
+    query = update.callback_query
+    if not query:
+        return
+    data = str(getattr(query, "data", "") or "")
+    item_key = data.split(":", 2)[2] if data.count(":") >= 2 else ""
+    await query.answer(get_shop_item_info_text(item_key), show_alert=True)
+
+
 async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     snap, overrides = await get_economy_state()
     token_price = effective_int(overrides, "ai_token_coin_price", AI_TOKEN_COIN_PRICE)
@@ -532,12 +610,14 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
             title = str(item["title_fa"])
             cost = int(item.get("unlock_point_cost") or 0)
             affordable = lp >= cost and cost > 0
+            lines.append(f"• <b>{html.escape(title)}</b> — 🪙 <b>{cost:,} سکه</b>")
             rows.append([
+                styled_button("❔", callback_data=f"shop:info:{fkey}"),
                 styled_button(
-                    f"🔓 {title} — 🪙 {cost:,} سکه",
+                    _compact_shop_btn_label("🔓 ", title),
                     callback_data=f"up:buy:{fkey}",
                     style="primary" if affordable else None,
-                )
+                ),
             ])
     else:
         lines.append("✅ در سطح فعلی همه قابلیت‌های سکه‌ای شما باز هستند.")
@@ -555,19 +635,21 @@ async def _build_point_shop_view(db_user_id: int) -> tuple[str, InlineKeyboardMa
             lines.append("⏳ سهمیه خرید امروزت تکمیل شده — ریست در ۰۰:۰۰ تهران")
         else:
             rows.append([
+                styled_button("❔", callback_data="shop:info:tok_1"),
                 styled_button(
-                    f"🪙 خرید ۱ توکن هوش مصنوعی ({token_price:,} سکه)",
+                    _compact_shop_btn_label("🪙 ", f"۱ توکن • {token_price:,}"),
                     callback_data="up:buy_tok:1",
                     style="primary" if lp >= token_price else None,
-                )
+                ),
             ])
             if tok_remaining >= 3 and lp >= (token_price * 3):
                 rows.append([
+                    styled_button("❔", callback_data="shop:info:tok_3"),
                     styled_button(
-                        f"🪙 خرید ۳ توکن هوش مصنوعی ({token_price * 3:,} سکه)",
+                        _compact_shop_btn_label("🪙 ", f"۳ توکن • {token_price * 3:,}"),
                         callback_data="up:buy_tok:3",
                         style="success",
-                    )
+                    ),
                 ])
     if not ai_prompt_ok:
         lines.append("💡 مصرف توکن پس از فعال بودن قابلیت پرامپت هوش مصنوعی انجام میشه")
@@ -603,7 +685,10 @@ async def build_start_shop_view(
                         "پس از خرید، این قابلیت برای همیشه در سطح فعلی و بالاتر فعال می‌شود."
                     )
                     kb = InlineKeyboardMarkup([
-                        [styled_button("✅ تایید خرید", callback_data=f"up:buyc:{clean_key}", style="success")],
+                        [
+                            styled_button("❔", callback_data=f"shop:info:{clean_key}"),
+                            styled_button("✅ تایید خرید", callback_data=f"up:buyc:{clean_key}", style="success"),
+                        ],
                         [
                             styled_button("🛒 فروشگاه Xp", callback_data="up:shop"),
                             styled_button("🏠 منوی اصلی", callback_data="back_main"),

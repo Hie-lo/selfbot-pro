@@ -152,6 +152,7 @@ from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import (
     INLINE_LOCK_PATTERN,
     build_start_shop_view,
+    cb_shop_info,
     cb_user_profile,
     cb_user_profile_actions,
     inline_locked_feature,
@@ -3149,6 +3150,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_whisper_snoop, pattern=r"^wh:snoop:"))
     app.add_handler(CallbackQueryHandler(cb_whisper_legacy, pattern=r"^wh:r:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
+    app.add_handler(CallbackQueryHandler(cb_shop_info, pattern=r"^shop:info:([A-Za-z0-9_:-]+)$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
