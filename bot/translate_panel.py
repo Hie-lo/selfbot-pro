@@ -1,14 +1,16 @@
 """
-پنل ترجمه دکمه‌ای و قالب‌بندی خروجی (Phase 29 — کاملاً بدون AI و بدون مصرف توکن):
+پنل ترجمه هوشمند دکمه‌ای — با همان سازوکار inline ربات کنترلی (`.راهنما`).
+
+جریان:
   1) سلف‌بات دستور `.ترجمه` / `.tr` را می‌بیند، متن را در کش کوتاه‌مدت ذخیره
-     می‌کند و با `client.inline_query(@bot, "tr <token>")` پنل زبان‌ها را در چت می‌فرستد.
+     می‌کند و با `client.inline_query(@bot, "tr <token>")` پنل زبان‌ها را
+     در همان چت می‌فرستد.
   2) کلیک کاربر روی دکمه‌ی زبان → `cb_translate_pick` در ربات کنترلی →
-     ترجمه‌ی ۳لایه غیرهوش مصنوعی (`core.translator.translate_text`) →
+     فراخوانی غیرمسدودکننده‌ی سرویس AI موجود (`core.ai_providers.chat`) →
      ویرایش پیام با نقل‌قول (`<blockquote>`) از متن اصلی و متن ترجمه‌شده.
 """
 
-from __future__ import annotations
-
+import asyncio
 from collections import OrderedDict
 import html
 import logging
@@ -27,7 +29,8 @@ from telegram.ext import ContextTypes
 
 from bot.help_panel import _allowed_inline
 from bot.ui_theme import styled_button
-from core import entitlements, runtime
+from core import ai_context, ai_providers, entitlements, runtime
+from core.error_messages import humanize_error
 from core.translator import (
     TranslationError,
     translate_text,
@@ -35,12 +38,29 @@ from core.translator import (
 )
 from database import db
 
+
+async def _is_translate_allowed(owner_tg_id: int, entry: dict | None = None) -> bool:
+    uid = (entry or {}).get("user_db_id") or runtime.selfbot_accounts.get(owner_tg_id)
+    if uid is None:
+        try:
+            u = await db.get_user(owner_tg_id)
+            uid = u["id"] if u else None
+        except Exception:
+            uid = None
+    if uid is None:
+        return False
+    try:
+        return await entitlements.is_feature_allowed(int(uid), "translate")
+    except Exception:
+        return False
+
 logger = logging.getLogger("bot.translate")
 
 _NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 CLOSE_KEY = "x"
 CACHE_MAX_SIZE = 200
 CACHE_TTL_SECONDS = 3600.0
+AI_TRANSLATE_TIMEOUT = 35.0
 MAX_SNIPPET_CHARS = 300
 MAX_MESSAGE_CHARS = 3900
 
@@ -58,22 +78,6 @@ LANG_CATALOG: dict[str, tuple[str, str]] = {
 
 _CACHE: OrderedDict[str, dict] = OrderedDict()
 _INFLIGHT: set[str] = set()
-
-
-async def _is_translate_allowed(owner_tg_id: int, entry: dict | None = None) -> bool:
-    uid = (entry or {}).get("user_db_id") or runtime.selfbot_accounts.get(owner_tg_id)
-    if uid is None:
-        try:
-            u = await db.get_user(owner_tg_id)
-            uid = u["id"] if u else None
-        except Exception:
-            uid = None
-    if uid is None:
-        return False
-    try:
-        return await entitlements.is_feature_allowed(int(uid), "translate")
-    except Exception:
-        return False
 
 
 def normalize_lang_codes(raw) -> list[str]:
@@ -102,11 +106,10 @@ def cache_translation(
     text: str,
     langs: list[str] | None = None,
     *,
-    reply_client=None,
     reply_peer=None,
     reply_msg_id: int | None = None,
 ) -> str:
-    """متن، تنظیمات زبان و مختصات اختیاری ریپلای را با توکن کوتاه در کش LRU/TTL نگه می‌دارد."""
+    """متن و تنظیمات ترجمه را با توکن کوتاه در کش LRU/TTL نگه می‌دارد."""
     now = time.monotonic()
     _prune_cache(now)
     token = secrets.token_hex(4)
@@ -117,7 +120,6 @@ def cache_translation(
         "user_db_id": user_db_id,
         "text": text,
         "langs": normalize_lang_codes(langs),
-        "reply_client": reply_client,
         "reply_peer": reply_peer,
         "reply_msg_id": int(reply_msg_id) if reply_msg_id is not None else None,
         "ts": now,
@@ -171,13 +173,105 @@ def translate_markup(
 
 
 def format_translation_output(original_text: str, translated_text: str) -> str:
-    """خروجی نهایی با نقل‌قول تلگرامی از متن مبدأ و کوتاه‌سازی دقیق پیش از html.escape (<= 4096)."""
+    """خروجی نهایی با نقل‌قول تلگرامی از متن مبدأ و کوتاه‌سازی ایمن پیش از html.escape."""
     orig_snip = _snippet(original_text)
     escaped_orig = html.escape(orig_snip)
     header = f"<blockquote>{escaped_orig}</blockquote>\n"
     max_body = max(200, MAX_MESSAGE_CHARS - len(header))
-    escaped_body = truncate_before_html_escape(str(translated_text or ""), max_body)
+    body_raw = ai_context.normalize_ai_html_tags(translated_text)
+    escaped_body = truncate_before_html_escape(body_raw, max_body)
     return header + escaped_body
+
+
+async def _load_user_ai_config(user_db_id: int | None, owner_tg_id: int) -> dict | None:
+    uid = user_db_id or runtime.selfbot_accounts.get(owner_tg_id)
+    if not uid:
+        return None
+    try:
+        rows = await db.get_features(uid)
+        for r in rows:
+            if r.get("feature_name") == "ai_reply":
+                cfg = r.get("config_json")
+                return cfg if isinstance(cfg, dict) else None
+    except Exception as e:
+        logger.debug(f"Could not read user ai config uid={uid}: {e}")
+    return None
+
+
+async def translate_with_library(
+    text: str,
+    target_lang_code: str,
+    *,
+    client=None,
+    input_peer=None,
+    msg_id: int | None = None,
+) -> tuple[str | None, str]:
+    """ترجمه رایگان ۳لایه غیرهوش مصنوعی (Telethon ← Google POST ← Lingva/MyMemory)."""
+    try:
+        res = await translate_text(
+            text,
+            target_lang=target_lang_code,
+            client=client,
+            input_peer=input_peer,
+            msg_id=msg_id,
+        )
+    except TranslationError as exc:
+        return None, exc.user_message
+    except Exception as e:
+        logger.warning(f"Translation service error: {type(e).__name__}: {e}")
+        return None, "❌ سرویس ترجمه موقتاً در دسترس نیست. لطفاً چند لحظه بعد دوباره امتحان کنید."
+
+    if not res or not str(res.text or "").strip():
+        return None, "سرویس ترجمه پاسخی برنگرداند؛ دوباره امتحان کن."
+    return str(res.text).strip(), ""
+
+
+async def translate_with_ai(
+    user_db_id: int | None,
+    owner_tg_id: int,
+    text: str,
+    target_lang_name: str,
+) -> tuple[str | None, str]:
+    """ترجمه با سرویس‌های AI موجود به‌صورت کاملاً غیرمسدودکننده."""
+    ai_cfg = await _load_user_ai_config(user_db_id, owner_tg_id)
+    providers = ai_providers.load_providers(ai_cfg)
+    if not providers:
+        return None, "هیچ سرویس AI تنظیم نشده است."
+
+    prompt_messages = [
+        {
+            "role": "system",
+            "content": (
+                f"Translate the following text to {target_lang_name}. "
+                "Maintain a natural, human-like tone. "
+                "Only return the translated text without any extra conversation."
+            ),
+        },
+        {"role": "user", "content": text},
+    ]
+
+    try:
+        reply, _provider = await asyncio.wait_for(
+            ai_providers.chat(
+                prompt_messages,
+                providers=providers,
+                config=ai_cfg,
+                max_tokens=1200,
+                temperature=0.4,
+                attempts=1,
+            ),
+            timeout=AI_TRANSLATE_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(f"Translation AI request timed out after {AI_TRANSLATE_TIMEOUT}s")
+        return None, "مهلت پاسخ سرویس AI تمام شد؛ دوباره امتحان کن."
+    except Exception as e:
+        logger.warning(f"Translation AI error: {type(e).__name__}: {e}")
+        return None, f"خطا در سرویس ترجمه؛ {humanize_error(e, action='ارتباط با سرویس AI')}"
+
+    if not reply or not reply.strip():
+        return None, "سرویس AI پاسخی نداد؛ چند لحظه بعد دوباره امتحان کن."
+    return reply.strip(), ""
 
 
 async def _edit(query, text: str, markup: InlineKeyboardMarkup | None) -> None:
@@ -199,7 +293,7 @@ async def _edit(query, text: str, markup: InlineKeyboardMarkup | None) -> None:
 
 
 async def cb_translate_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """مدیریت کلیک دکمه‌های زبان ترجمه روی پیام inline (با موتور ۳لایه غیرAI)."""
+    """مدیریت کلیک دکمه‌های زبان ترجمه روی پیام inline."""
     query = update.callback_query
     if not query:
         return
@@ -244,7 +338,7 @@ async def cb_translate_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("⏳ ترجمه در حال انجام است، چند لحظه صبر کن...")
         return
 
-    label, _lang_name = lang_info
+    label, lang_name = lang_info
     _INFLIGHT.add(token)
     try:
         try:
@@ -252,29 +346,37 @@ async def cb_translate_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-        try:
-            res = await translate_text(
+        engine = await db.get_translation_engine()
+        if engine == "library":
+            uid = entry.get("user_db_id") or runtime.selfbot_accounts.get(target_owner)
+            sb_client = None
+            reply_peer = entry.get("reply_peer")
+            reply_msg_id = entry.get("reply_msg_id")
+            if uid and reply_peer is not None and reply_msg_id is not None:
+                try:
+                    from core.client_manager import get_client
+                    sb_client = await get_client(int(uid))
+                except Exception:
+                    sb_client = None
+            translated, err_msg = await translate_with_library(
                 entry["text"],
-                target_lang=lang_code,
-                client=entry.get("reply_client"),
-                input_peer=entry.get("reply_peer"),
-                msg_id=entry.get("reply_msg_id"),
+                lang_code,
+                client=sb_client,
+                input_peer=reply_peer,
+                msg_id=reply_msg_id,
             )
-            translated = res.text
-            err_msg = ""
-        except TranslationError as exc:
-            translated = ""
-            err_msg = exc.user_message
-        except Exception:
-            translated = ""
-            err_msg = "❌ سرویس ترجمه موقتاً در دسترس نیست. لطفاً چند لحظه بعد دوباره امتحان کنید."
-
+        else:
+            translated, err_msg = await translate_with_ai(
+                entry.get("user_db_id"),
+                owner,
+                entry["text"],
+                lang_name,
+            )
         if not translated:
             snippet = html.escape(_snippet(entry["text"]))
-            err_html = (
-                f"<blockquote>{snippet}</blockquote>\n"
-                f"{html.escape(err_msg)}"
-            )
+            err_clean = str(err_msg or "").lstrip()
+            err_line = html.escape(err_clean) if err_clean.startswith("❌") else f"❌ {html.escape(err_clean)}"
+            err_html = f"<blockquote>{snippet}</blockquote>\n{err_line}"
             await _edit(query, err_html, translate_markup(token, owner, entry.get("langs")))
             return
 
@@ -314,7 +416,7 @@ async def inline_translate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     result = InlineQueryResultArticle(
         id=f"tr-{token}",
         title="🌐 ترجمه هوشمند",
-        description="انتخاب زبان مقصد برای ترجمه فوری",
+        description="انتخاب زبان مقصد برای ترجمه با AI",
         input_message_content=InputTextMessageContent(
             content_html,
             parse_mode="HTML",

@@ -361,12 +361,35 @@ def test_auto_flip_arabic_safety_chunking_cache_and_deadline():
 
 
 # ═══════════════════════════════════════════════════
-# 8) یکپارچگی پلاگین `.ترجمه` بدون AI، کپشن رسانه و محافظ `.ترجمه en`
+# 8) حالت دوگانه (ai در برابر library)، سازگاری کدهای زبان، ریدایرکت لایه ۱ و سوییچر ادمین
 # ═══════════════════════════════════════════════════
 
 
-def test_plugin_direct_translation_reply_caption_and_zero_ai_calls():
+def test_dual_engine_compatibility_reply_handoff_and_switcher():
+    import tempfile
+    import bot.admin as admin_mod
+    from core import client_manager as cm
+    from database import db
+
+    # ۱) تمام دکمه‌های زبان در LANG_CATALOG باید در core/translator.py پذیرفته شوند و بدون auto-flip بمانند
+    for code in tp.LANG_CATALOG:
+        assert tr_mod.resolve_language_alias(code) == code
+
     async def _run():
+        # بررسی عدم چرخش خودکار وقتی target_lang صریح (مثل fa روی متن فارسی یا en روی انگلیسی) پاس شود
+        seen_tl = []
+
+        def _explicit_ok(req: httpx.Request):
+            tl = req.url.params.get("tl", "")
+            seen_tl.append(tl)
+            return httpx.Response(200, json=[[[f"OK:{tl}", "x", None, None]], None, "fa"])
+
+        for code in tp.LANG_CATALOG:
+            tr_mod.clear_translation_cache()
+            res = await tr_mod.translate_text("پیشنهاد", target_lang=code, http_transport=_make_transport(_explicit_ok))
+            assert res.target_lang == code and seen_tl[-1] == tr_mod.normalize_lang_for_provider(code, "google")
+
+        # ۲) تست کامل دکمه پنل در هر دو موتور ai و library + دستکاری‌نشدن دیتابیس سوییچر ادمین
         entitlements.is_feature_allowed = lambda uid, feat: asyncio.sleep(0, result=(feat == "translate"))
         entitlements.get_feature_resolution_detail = lambda uid, feat: asyncio.sleep(
             0,
@@ -374,77 +397,151 @@ def test_plugin_direct_translation_reply_caption_and_zero_ai_calls():
         )
         runtime.bot_username = "selfer_pro_bot"
 
-        # مسدودکردن کامل AI برای اطمینان از عدم تماس و عدم کسر توکن
-        orig_chat = ai_providers.chat
-        async def _no_ai(*_a, **_kw):
-            raise AssertionError("AI must NEVER be called for .ترجمه!")
-        ai_providers.chat = _no_ai
+        prev_dsn = db.DB_DSN
+        await db.close_db()
+        with tempfile.TemporaryDirectory() as tmp:
+            db.DB_DSN = f"sqlite+aiosqlite:///{os.path.join(tmp, 'phase29_dual.db')}"
+            await db.init_db()
+            orig_load = ai_providers.load_providers
+            orig_chat = ai_providers.chat
+            orig_tr = tp.translate_text
+            try:
+                u = await db.create_user(5501, "DualU", "dual55")
+                uid = int(u["id"])
+                peer = types.InputPeerChannel(channel_id=777, access_hash=999)
 
-        peer = types.InputPeerChannel(channel_id=777, access_hash=999)
+                class _FakeSB:
+                    def __init__(self):
+                        self.handlers = []
+                        self.inline_queries = []
+                        self.clicks = []
+                        self.rpc_calls = []
 
-        class _FakeSB:
-            def __init__(self):
-                self.handlers = []
-                self.rpc_calls = []
+                    def add_event_handler(self, fn, ev):
+                        self.handlers.append((fn, ev))
 
-            def add_event_handler(self, fn, ev):
-                self.handlers.append((fn, ev))
+                    async def get_me(self):
+                        return SimpleNamespace(id=5501)
 
-            async def get_me(self):
-                return SimpleNamespace(id=501)
+                    async def get_input_entity(self, target):
+                        return SimpleNamespace(peer=target)
 
-            async def __call__(self, req):
-                self.rpc_calls.append(req)
-                return types.messages.TranslateResult(
-                    result=[types.TextWithEntities(text="Photo caption translated <ok>", entities=[])]
+                    async def inline_query(self, _p, query, entity=None):
+                        self.inline_queries.append(query)
+                        return [SimpleNamespace(click=lambda cid, reply_to=None: asyncio.sleep(0, result=self.clicks.append((cid, reply_to))))]
+
+                    async def __call__(self, req):
+                        self.rpc_calls.append(req)
+                        return types.messages.TranslateResult(
+                            result=[types.TextWithEntities(text="Caption Telethon OK", entities=[])]
+                        )
+
+                    async def send_message(self, chat_id, text, **kwargs):
+                        return SimpleNamespace(id=1)
+
+                sb = _FakeSB()
+                plugin = TranslatePlugin(sb, uid)
+                await plugin.start()
+                cmd_fn = next(fn for fn, ev in sb.handlers if isinstance(ev, events.NewMessage))
+
+                # `.ترجمه` روی پیام ریپلای‌شده با کپشن رسانه (raw_text) → ذخیره locator (peer, msg_id) در کش پنل
+                ev_rep = SimpleNamespace(
+                    out=True,
+                    chat_id=-100777,
+                    is_reply=True,
+                    reply_to_msg_id=88,
+                    pattern_match=SimpleNamespace(group=lambda _i: None),
+                    get_reply_message=lambda: asyncio.sleep(0, result=SimpleNamespace(id=88, raw_text="متن کپشن", message=None)),
+                    get_input_chat=lambda: asyncio.sleep(0, result=peer),
+                    delete=lambda: asyncio.sleep(0),
+                    edit=lambda *_a, **_kw: asyncio.sleep(0),
                 )
+                await cmd_fn(ev_rep)
+                tok = sb.inline_queries[-1].split(maxsplit=1)[1]
+                cached = tp.get_cached_translation(tok)
+                assert cached is not None and cached["reply_peer"] == peer and cached["reply_msg_id"] == 88
 
-            async def send_message(self, chat_id, text, **kwargs):
-                return SimpleNamespace(id=1)
+                # الف) موتور پیش‌فرض: "library" + کلاینت فعال در RAM → لایه ۱ Telethon با صفر تماس AI
+                cm.active_clients[uid] = sb
+                ai_calls = []
 
-        sb = _FakeSB()
-        plugin = TranslatePlugin(sb, 1)
-        await plugin.start()
-        cmd_fn = next(fn for fn, ev in sb.handlers if isinstance(ev, events.NewMessage))
+                async def _should_not_ai(*_a, **_kw):
+                    ai_calls.append(True)
+                    return "AI", "mock"
 
-        try:
-            # ۱) `.ترجمه en` بدون متن و بدون ریپلای → راهنمای استفاده (کلمه "en" را ترجمه نمی‌کند)
-            edits_lang_only = []
-            ev_lang_only = SimpleNamespace(
-                out=True,
-                chat_id=-100777,
-                is_reply=False,
-                reply_to_msg_id=None,
-                pattern_match=SimpleNamespace(group=lambda _i: "en"),
-                edit=lambda t, **_kw: asyncio.sleep(0, result=edits_lang_only.append(t)),
-            )
-            await cmd_fn(ev_lang_only)
-            assert edits_lang_only and "بعد از نام زبان" in edits_lang_only[-1]
-            assert not sb.rpc_calls
+                ai_providers.load_providers = lambda _cfg=None: [object()]
+                ai_providers.chat = _should_not_ai
 
-            # ۲) `.ترجمه انگلیسی` روی پیام ریپلای‌شده با کپشن رسانه (raw_text) → استفاده مستقیم از لایه ۱ با InputPeer
-            edits_reply = []
-            reply_obj = SimpleNamespace(id=88, raw_text="متن کپشن عکس", message=None)
-            ev_rep = SimpleNamespace(
-                out=True,
-                chat_id=-100777,
-                is_reply=True,
-                reply_to_msg_id=88,
-                pattern_match=SimpleNamespace(group=lambda _i: "انگلیسی"),
-                get_reply_message=lambda: asyncio.sleep(0, result=reply_obj),
-                get_input_chat=lambda: asyncio.sleep(0, result=peer),
-                edit=lambda t, **_kw: asyncio.sleep(0, result=edits_reply.append(t)),
-            )
-            await cmd_fn(ev_rep)
-            assert len(sb.rpc_calls) == 1 and sb.rpc_calls[0].id == [88] and sb.rpc_calls[0].to_lang == "en"
-            assert edits_reply and "<blockquote>متن کپشن عکس</blockquote>" in edits_reply[-1]
-            assert "Photo caption translated &lt;ok&gt;" in edits_reply[-1]
+                class _FakeCB:
+                    def __init__(self, data, from_uid):
+                        self.data = data
+                        self.from_user = SimpleNamespace(id=from_uid)
+                        self.answers = []
+                        self.edits = []
 
-            # بررسی سقف طول راهنمای ادمین <= 3600
-            cmds_admin = H.section_text_for_user("commands", set(FEATURES), is_admin=True)
-            assert len(cmds_admin) <= 3600
-        finally:
-            ai_providers.chat = orig_chat
-            tr_mod.clear_translation_cache()
+                    async def answer(self, text=None, show_alert=False):
+                        self.answers.append((text, show_alert))
+
+                    async def edit_message_text(self, text, **_kw):
+                        self.edits.append(text)
+
+                assert await db.get_translation_engine() == "library"
+                q_lib_l1 = _FakeCB(f"tr:en:{tok}:5501", 5501)
+                await tp.cb_translate_pick(SimpleNamespace(callback_query=q_lib_l1), None)
+                assert not ai_calls
+                assert len(sb.rpc_calls) == 1 and sb.rpc_calls[0].id == [88] and sb.rpc_calls[0].to_lang == "en"
+                assert "Caption Telethon OK" in q_lib_l1.edits[-1]
+
+                # ب) کلاینت آفلاین باشد (از active_clients حذف شود) → سقوط ایمن به client=None (لایه ۲ HTTP)
+                cm.active_clients.pop(uid, None)
+                tr_mod.clear_translation_cache()
+                called_with_client = []
+
+                async def _tr_offline(txt, target_lang=None, **kw):
+                    called_with_client.append(kw.get("client"))
+                    return tr_mod.TranslationResult(text="HTTP fallback OK", target_lang=target_lang or "fr", provider="google")
+
+                tp.translate_text = _tr_offline
+                q_lib_off = _FakeCB(f"tr:fr:{tok}:5501", 5501)
+                await tp.cb_translate_pick(SimpleNamespace(callback_query=q_lib_off), None)
+                assert called_with_client == [None] and "HTTP fallback OK" in q_lib_off.edits[-1]
+
+                # پ) خطای TranslationError در library بدون افشای URL
+                async def _tr_err(*_a, **_kw):
+                    raise tr_mod.TranslationError("❌ سرویس ترجمه موقتاً در دسترس نیست. لطفاً چند لحظه بعد دوباره امتحان کنید.")
+
+                tp.translate_text = _tr_err
+                q_lib_err = _FakeCB(f"tr:de:{tok}:5501", 5501)
+                await tp.cb_translate_pick(SimpleNamespace(callback_query=q_lib_err), None)
+                assert "موقتاً در دسترس نیست" in q_lib_err.edits[-1] and "❌ ❌" not in q_lib_err.edits[-1]
+                tp.translate_text = orig_tr
+
+                # ت) سوئیچ پنل ادمین از Library به AI → cb_translate_pick از ai_providers.chat استفاده می‌کند
+                q_tog = _FakeCB("admin_toggle_trans_engine", 42)
+                await admin_mod.cb_admin_toggle_trans_engine(
+                    SimpleNamespace(callback_query=q_tog, effective_user=SimpleNamespace(id=42)), None
+                )
+                assert await db.get_translation_engine() == "ai"
+
+                async def _fake_ai_chat(msgs, **_kw):
+                    ai_calls.append(msgs)
+                    return "پاسخ هوشمند AI", "mock"
+
+                ai_providers.chat = _fake_ai_chat
+                q_ai = _FakeCB(f"tr:ar:{tok}:5501", 5501)
+                await tp.cb_translate_pick(SimpleNamespace(callback_query=q_ai), None)
+                assert len(ai_calls) == 1 and "پاسخ هوشمند AI" in q_ai.edits[-1]
+
+                # ث) بررسی سقف طول راهنمای ادمین <= 3600
+                cmds_admin = H.section_text_for_user("commands", set(FEATURES), is_admin=True)
+                assert len(cmds_admin) <= 3600
+            finally:
+                cm.active_clients.pop(5501, None)
+                ai_providers.load_providers = orig_load
+                ai_providers.chat = orig_chat
+                tp.translate_text = orig_tr
+                tr_mod.clear_translation_cache()
+                await db.close_db()
+                db.DB_DSN = prev_dsn
 
     asyncio.run(_run())

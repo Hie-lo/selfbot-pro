@@ -996,9 +996,8 @@ def _render_save_section(allowed_features: AbstractSet[str]) -> str:
         )
     if "translate" in allowed_features:
         blocks.append(
-            "🌐 <b>ترجمه فوری (بدون مصرف AI)</b>\n"
-            "• <code>.ترجمه Hello world</code> یا ریپلای با <code>.ترجمه</code> / <code>.tr</code> برای انتخاب زبان\n"
-            "• ترجمه مستقیم: <code>.ترجمه en سلام دنیا</code> یا ریپلای با <code>.ترجمه انگلیسی</code>"
+            "🌐 <b>ترجمه هوشمند</b>\n"
+            "<code>.ترجمه Hello world</code> یا ریپلای با <code>.ترجمه</code> / <code>.tr</code> برای انتخاب زبان."
         )
     if "joiner" in allowed_features:
         blocks.append(
