@@ -52,7 +52,7 @@ FEATURE_NAMES = {
     "inline_games": "🎮 بازی‌های گروهی و شرطی",
     "reminder": "⏰ یادآور هوشمند",
     "mute_user": "🔇 سکوت کاربر",
-    "whisper": "💌 پیام ناشناس",
+    "whisper": "🤫 نجوا",
     "joiner": "🔗 جوینر خودکار",
 }
 
@@ -94,7 +94,7 @@ _MANUAL_NAMES = {
     "بازی": "inline_games",
     "بازی‌ها": "inline_games",
     "سکوت": "mute_user",
-    "ناشناس": "whisper",
+    "نجوا": "whisper",
     "مخفی": "whisper",
     "جوینر": "joiner",
 }

@@ -13,6 +13,7 @@ from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    ChosenInlineResultHandler,
     MessageHandler,
     ContextTypes,
     TypeHandler,
@@ -133,7 +134,17 @@ from bot.dice_arcade_panel import (
     open_dice_menu_message,
     try_handle_dice_stake_reply,
 )
-from bot.whisper_panel import cb_whisper_read, inline_whisper
+from bot.whisper_panel import (
+    WHISPER_TARGETED_INLINE_PATTERN,
+    cb_whisper_legacy,
+    cb_whisper_read,
+    cb_whisper_snoop,
+    handle_whisper_start_deeplink,
+    inline_whisper,
+    inline_whisper_quick,
+    inline_whisper_targeted,
+    on_whisper_chosen_inline_result,
+)
 from core.dice_arcade import clear_stake_prompts_for_user
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar, inline_reminder
@@ -447,6 +458,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
             return
         await handle_esm_famil_deeplink(update, context, raw_start_arg[3:])
+        return
+    if raw_start_arg.startswith("wh_") and len(raw_start_arg) > 3:
+        if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
+            return
+        await handle_whisper_start_deeplink(update, context, raw_start_arg[3:])
         return
     if raw_start_arg in ("shop", "profile") or raw_start_arg.startswith("shop_"):
         if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
@@ -3129,7 +3145,9 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
     app.add_handler(CallbackQueryHandler(cb_betting_games, pattern=r"^bet:"))
     app.add_handler(CallbackQueryHandler(cb_dice_arcade, pattern=r"^da:"))
-    app.add_handler(CallbackQueryHandler(cb_whisper_read, pattern=r"^wh:r:"))
+    app.add_handler(CallbackQueryHandler(cb_whisper_read, pattern=r"^wh:read:"))
+    app.add_handler(CallbackQueryHandler(cb_whisper_snoop, pattern=r"^wh:snoop:"))
+    app.add_handler(CallbackQueryHandler(cb_whisper_legacy, pattern=r"^wh:r:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
@@ -3157,12 +3175,15 @@ def register_handlers(app: Application):
     # هشدار قفل قابلیت از طریق inline (باید پیش از پاپ‌آپ پیش‌فرض باشد)
     app.add_handler(InlineQueryHandler(inline_locked_feature, pattern=INLINE_LOCK_PATTERN))
 
-    # پیام ناشناس inline (`.ناشناس`, باید پیش از پاپ‌آپ پیش‌فرض باشد)
+    # پیام نجوا inline (`.نجوا`, باید پیش از بازی‌های inline و پاپ‌آپ پیش‌فرض باشد)
     app.add_handler(InlineQueryHandler(inline_whisper, pattern=r"^wh:"))
+    app.add_handler(InlineQueryHandler(inline_whisper_targeted, pattern=WHISPER_TARGETED_INLINE_PATTERN))
 
-    # بازی‌های inline + پاپ‌آپ پیش‌فرض `@bot_username` بالای چت
+    # بازی‌های inline + نجوای سریع مخاطبین اخیر + پاپ‌آپ پیش‌فرض `@bot_username` بالای چت
     app.add_handler(InlineQueryHandler(inline_game_query, pattern=INLINE_GAME_FILTER_PATTERN))
+    app.add_handler(InlineQueryHandler(inline_whisper_quick, pattern=r"\S"))
     app.add_handler(InlineQueryHandler(inline_popup_launcher))
+    app.add_handler(ChosenInlineResultHandler(on_whisper_chosen_inline_result))
 
     # ── 3. خرید اشتراک ──
     app.add_handler(CallbackQueryHandler(cb_buy_plan, pattern=r"^buyplan_"))

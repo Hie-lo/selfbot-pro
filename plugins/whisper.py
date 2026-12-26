@@ -1,9 +1,10 @@
 """
-پلاگین پیام ناشناس / نجوا (`.ناشناس`, Phase 23):
-  • پشتیبانی از ریپلای روی پیام مخاطب، فوروارد در Saved Messages، آیدی/یوزرنیم صریح، یا چت خصوصی (PV).
-  • حذف فوری دستور خروجی `.ناشناس` پیش از هر عملیات lookup، ذخیره DB یا ارسال برای جلوگیری از دیده‌شدن متن محرمانه.
-  • تحویل دوگانه: در گروه‌های دارای ربات ابتدا ارسال مستقیم توسط ربات با حفظ تاپیک فروم؛
-    در PV یا در صورت عدم عضویت ربات در گروه، ارسال از طریق inline (`wh:<token>`).
+پلاگین نجوا (`.نجوا`, Phase 28):
+  • جایگزین `.ناشناس` با پشتیبانی از ریپلای روی کاربر واقعی یا `@username` انتهایی (با اولویت مطلق `@username` روی ریپلای).
+  • حذف فوری دستور خروجی `.نجوا` پیش از هر عملیات lookup، ذخیره DB یا ارسال برای جلوگیری از نشت متن محرمانه.
+  • تحویل دوگانه: در گروه‌های دارای ربات ابتدا ارسال مستقیم توسط ربات با حفظ تاپیک فروم و ثبت `(chat_id, message_id)`؛
+    در PV یا در صورت عدم عضویت ربات در گروه، ارسال از طریق inline (`wh:<public_key>`).
+  • به‌روزرسانی لیست ۸ مخاطب اخیر فرستنده + اعلان پی‌وی به گیرنده پس از ارسال موفق.
   • کنترل دسترسی fail-closed تحت ویژگی `"whisper"`.
 """
 
@@ -17,7 +18,12 @@ from telegram import LinkPreviewOptions, ReplyParameters
 from telethon import events
 from telethon.tl import types as tl_types
 
-from bot.whisper_panel import build_whisper_envelope
+from bot.whisper_panel import (
+    MAX_WHISPER_BODY_CHARS,
+    build_whisper_card_from_row,
+    send_whisper_pv_notification,
+    strip_trailing_whisper_target,
+)
 from core import runtime
 from core.error_messages import humanize_error, humanize_inline_error
 from database import db
@@ -25,20 +31,13 @@ from plugins.base import BasePlugin, resolve_display_name
 
 logger = logging.getLogger("plugin.whisper")
 
-_CMD_RE = re.compile(r"^\.ناشناس(?:\s+([\s\S]+))?$")
-_FIRST_TOK_RE = re.compile(r"^\s*(\S+)(?:\s+([\s\S]+))?$")
-_EXPLICIT_USERNAME_RE = re.compile(r"^@([A-Za-z][A-Za-z0-9_]{3,31})$")
-_EXPLICIT_TME_RE = re.compile(r"^(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/?$", re.IGNORECASE)
-_EXPLICIT_NUM_RE = re.compile(r"^([0-9۰-۹٠-٩]{5,15})$")
-_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-
-_MAX_WHISPER_BODY_CHARS = 1000
+_CMD_RE = re.compile(r"^\.نجوا(?:\s+([\s\S]+))?$")
 _INLINE_TIMEOUT_SECONDS = 10.0
 
 _USAGE_HINT = (
-    "💡 راهنمای دستور پیام ناشناس:\n"
-    "• روی پیام کاربر ریپلای بزن و بفرست: .ناشناس متن پیام\n"
-    "• یا مخاطب را مشخص کن: .ناشناس @username متن پیام"
+    "💡 راهنمای دستور نجوا:\n"
+    "• روی پیام کاربر ریپلای بزن و بفرست: .نجوا متن پیام\n"
+    "• یا یوزرنیم را در انتهای پیام بگذار: .نجوا متن پیام @username"
 )
 
 
@@ -67,12 +66,13 @@ def _format_entity_label(ent, fallback: str = "مخاطب") -> str:
 
 class WhisperPlugin(BasePlugin):
     name = "whisper"
-    description = "ارسال پیام ناشناس (مخفی) برای کاربر هدف"
+    description = "ارسال نجوای محرمانه برای کاربر هدف"
     always_on = True
 
     async def start(self) -> None:
         self._owner_tg: int | None = None
         self._owner_name: str = ""
+        self._owner_username: str | None = None
         self._bot_peer_cache: list = [None]
         self._add_handler(
             self._on_whisper_command,
@@ -80,9 +80,9 @@ class WhisperPlugin(BasePlugin):
         )
         self.logger.info("loaded")
 
-    async def _ensure_owner_info(self) -> tuple[int, str]:
+    async def _ensure_owner_info(self) -> tuple[int, str, str | None]:
         if self._owner_tg is not None:
-            return self._owner_tg, self._owner_name
+            return self._owner_tg, self._owner_name, self._owner_username
         try:
             me = await self.client.get_me()
         except Exception:
@@ -90,13 +90,15 @@ class WhisperPlugin(BasePlugin):
         if me is not None and getattr(me, "id", None):
             self._owner_tg = int(me.id)
             self._owner_name = _format_entity_label(me, "کاربر")
-            return self._owner_tg, self._owner_name
+            self._owner_username = (getattr(me, "username", None) or "").strip().lstrip("@") or None
+            return self._owner_tg, self._owner_name, self._owner_username
         u = await db.get_user_by_id(self.user_id)
         owner_tg = int((u or {}).get("telegram_id") or 0)
         owner_name = str((u or {}).get("first_name") or (u or {}).get("nickname") or "کاربر").strip() or "کاربر"
         self._owner_tg = owner_tg
         self._owner_name = owner_name[:64]
-        return self._owner_tg, self._owner_name
+        self._owner_username = ((u or {}).get("username") or "").strip().lstrip("@") or None
+        return self._owner_tg, self._owner_name, self._owner_username
 
     async def _notify_owner(self, owner_tg: int, text: str) -> None:
         sent_pv = False
@@ -123,10 +125,12 @@ class WhisperPlugin(BasePlugin):
         if not await self._require_entitlement(event, "whisper"):
             return
 
-        owner_tg, owner_name = await self._ensure_owner_info()
+        owner_tg, owner_name, owner_username = await self._ensure_owner_info()
         rest = (event.pattern_match.group(1) or "") if event.pattern_match else ""
 
-        # ۱) بررسی هدر ریپلای و تاپیک فروم پیش از حذف پیام
+        # ۱) بررسی اولیه @username انتهایی (اولویت قطعی بر ریپلای) و خواندن هدر تاپیک پیش از حذف پیام
+        parsed_body, trailing_username = strip_trailing_whisper_target(rest)
+
         reply_to_id = getattr(event, "reply_to_msg_id", None)
         reply_to_hdr = getattr(getattr(event, "message", None), "reply_to", None)
         is_forum = bool(getattr(reply_to_hdr, "forum_topic", False))
@@ -135,7 +139,7 @@ class WhisperPlugin(BasePlugin):
         forum_thread_id = (top_id or reply_to_id) if is_forum else None
 
         reply_msg = None
-        if getattr(event, "is_reply", False) and not is_topic_root_only:
+        if trailing_username is None and getattr(event, "is_reply", False) and not is_topic_root_only:
             try:
                 reply_msg = await event.get_reply_message()
             except Exception:
@@ -149,27 +153,71 @@ class WhisperPlugin(BasePlugin):
         except Exception:
             pass
 
-        stripped_rest = rest.strip()
-        if not stripped_rest:
+        if not rest.strip():
             await self._notify_owner(owner_tg, _USAGE_HINT)
             return
 
         target_tg_id: int | None = None
         target_ent = None
-        target_label: str = "مخاطب"
+        target_username: str | None = None
+        target_name: str = "مخاطب"
         body: str = ""
 
-        # ۳) استخراج گیرنده و متن بر اساس اولویت امن
-        if reply_msg is not None:
+        # ۳) استخراج گیرنده بر اساس اولویت: @username انتهایی > ریپلای > چت PV طرف مقابل
+        if trailing_username is not None:
+            if not parsed_body:
+                await self._notify_owner(owner_tg, _USAGE_HINT)
+                return
+            try:
+                target_ent = await self.client.get_entity(f"@{trailing_username}")
+            except Exception as exc:
+                await self._notify_owner(
+                    owner_tg,
+                    f"⚠️ {humanize_error(exc, context='یافتن گیرنده نجوا')}",
+                )
+                return
+            if _is_non_user_entity(target_ent):
+                await self._notify_owner(
+                    owner_tg,
+                    "⚠️ نجوا فقط برای کاربران واقعی قابل ارسال است (کانال، گروه و ادمین ناشناس پشتیبانی نمی‌شود).",
+                )
+                return
+            if target_ent is not None and bool(getattr(target_ent, "deleted", False)):
+                await self._notify_owner(owner_tg, "⚠️ ارسال نجوا به اکانت حذف‌شده ممکن نیست.")
+                return
+            if target_ent is not None and bool(getattr(target_ent, "bot", False)):
+                await self._notify_owner(owner_tg, "⚠️ ارسال نجوا به ربات ممکن نیست.")
+                return
+            raw_eid = getattr(target_ent, "id", None)
+            target_tg_id = int(raw_eid) if raw_eid is not None else None
+            target_username = (getattr(target_ent, "username", None) or trailing_username).strip().lstrip("@") or None
+            target_name = _format_entity_label(target_ent, f"@{target_username}" if target_username else "مخاطب")
+            body = parsed_body
+        elif reply_msg is not None:
+            # تشخیص صریح پست کانال یا ادمین ناشناس
+            msg_from_id = getattr(reply_msg, "from_id", None)
+            if isinstance(msg_from_id, (tl_types.PeerChannel, tl_types.PeerChat)) or bool(getattr(reply_msg, "post", False)):
+                await self._notify_owner(
+                    owner_tg,
+                    "⚠️ نجوا فقط برای کاربران واقعی قابل ارسال است (کانال، گروه و ادمین ناشناس پشتیبانی نمی‌شود).",
+                )
+                return
+
             r_sender_id = getattr(reply_msg, "sender_id", None)
             fwd_from = getattr(reply_msg, "fwd_from", None)
             if r_sender_id is not None and int(r_sender_id) == owner_tg and fwd_from is not None:
                 from_id = getattr(fwd_from, "from_id", None)
+                if isinstance(from_id, (tl_types.PeerChannel, tl_types.PeerChat)):
+                    await self._notify_owner(
+                        owner_tg,
+                        "⚠️ نجوا فقط برای کاربران واقعی قابل ارسال است (کانال، گروه و ادمین ناشناس پشتیبانی نمی‌شود).",
+                    )
+                    return
                 fwd_uid = getattr(from_id, "user_id", None)
                 if fwd_uid is None:
                     await self._notify_owner(
                         owner_tg,
-                        "⚠️ این پیام فورواردی حریم خصوصی دارد و گیرنده‌اش قابل تشخیص نیست؛ از @آیدی استفاده کن.",
+                        "⚠️ این پیام فورواردی حریم خصوصی دارد و گیرنده‌اش قابل تشخیص نیست؛ از @یوزرنیم در انتهای متن استفاده کن.",
                     )
                     return
                 target_tg_id = int(fwd_uid)
@@ -178,7 +226,7 @@ class WhisperPlugin(BasePlugin):
                 except Exception:
                     target_ent = None
                 fwd_name = (getattr(fwd_from, "from_name", None) or "").strip()
-                target_label = _format_entity_label(target_ent, fwd_name or str(target_tg_id))
+                target_name = _format_entity_label(target_ent, fwd_name or str(target_tg_id))
             else:
                 try:
                     target_ent = await reply_msg.get_sender()
@@ -188,84 +236,47 @@ class WhisperPlugin(BasePlugin):
                     target_tg_id = int(r_sender_id)
                 elif target_ent is not None and getattr(target_ent, "id", None):
                     target_tg_id = int(target_ent.id)
-                target_label = _format_entity_label(target_ent, str(target_tg_id or "مخاطب"))
+                target_name = _format_entity_label(target_ent, str(target_tg_id or "مخاطب"))
 
-            body = stripped_rest
-            t_uname = (getattr(target_ent, "username", None) or "").strip() if target_ent is not None else ""
-            if t_uname:
-                m_dup = re.match(rf"^@{re.escape(t_uname)}\s+([\s\S]+)$", body, flags=re.IGNORECASE)
-                if m_dup:
-                    body = m_dup.group(1).strip()
+            target_username = (getattr(target_ent, "username", None) or "").strip().lstrip("@") or None if target_ent is not None else None
+            body = rest.strip()
+        elif getattr(event, "is_private", False) and int(event.chat_id) > 0 and int(event.chat_id) != owner_tg:
+            target_tg_id = int(event.chat_id)
+            try:
+                target_ent = await event.get_chat()
+            except Exception:
+                target_ent = None
+            target_username = (getattr(target_ent, "username", None) or "").strip().lstrip("@") or None if target_ent is not None else None
+            target_name = _format_entity_label(target_ent, str(target_tg_id))
+            body = rest.strip()
         else:
-            m_tok = _FIRST_TOK_RE.match(stripped_rest)
-            first_tok = m_tok.group(1) if m_tok else ""
-            remainder = (m_tok.group(2) or "").strip() if m_tok else ""
-
-            explicit_ref: str | int | None = None
-            m_un = _EXPLICIT_USERNAME_RE.match(first_tok)
-            m_tm = _EXPLICIT_TME_RE.match(first_tok)
-            m_num = _EXPLICIT_NUM_RE.match(first_tok)
-            if m_un:
-                explicit_ref = f"@{m_un.group(1)}"
-            elif m_tm:
-                explicit_ref = f"@{m_tm.group(1)}"
-            elif m_num:
-                explicit_ref = int(m_num.group(1).translate(_DIGIT_TRANS))
-
-            if explicit_ref is not None:
-                if not remainder:
-                    await self._notify_owner(owner_tg, _USAGE_HINT)
-                    return
-                try:
-                    target_ent = await self.client.get_entity(explicit_ref)
-                except Exception as exc:
-                    await self._notify_owner(
-                        owner_tg,
-                        f"⚠️ {humanize_error(exc, context='یافتن گیرنده پیام ناشناس')}",
-                    )
-                    return
-                if _is_non_user_entity(target_ent):
-                    await self._notify_owner(
-                        owner_tg,
-                        "⚠️ پیام ناشناس فقط برای کاربران واقعی قابل ارسال است (کانال و گروه پشتیبانی نمی‌شود).",
-                    )
-                    return
-                raw_eid = getattr(target_ent, "id", None)
-                target_tg_id = int(raw_eid) if raw_eid is not None else None
-                target_label = _format_entity_label(target_ent, str(explicit_ref))
-                body = remainder
-            elif getattr(event, "is_private", False) and int(event.chat_id) != owner_tg:
-                target_tg_id = int(event.chat_id)
-                try:
-                    target_ent = await event.get_chat()
-                except Exception:
-                    target_ent = None
-                target_label = _format_entity_label(target_ent, str(target_tg_id))
-                body = stripped_rest
-            else:
-                await self._notify_owner(owner_tg, _USAGE_HINT)
-                return
+            await self._notify_owner(owner_tg, _USAGE_HINT)
+            return
 
         # ۴) اعتبارسنجی قطعی گیرنده انسانی و متن
         if target_tg_id is None or int(target_tg_id) <= 0 or _is_non_user_entity(target_ent):
             await self._notify_owner(
                 owner_tg,
-                "⚠️ پیام ناشناس فقط برای کاربران واقعی قابل ارسال است (کانال و گروه پشتیبانی نمی‌شود).",
+                "⚠️ نجوا فقط برای کاربران واقعی قابل ارسال است (کانال، گروه و ادمین ناشناس پشتیبانی نمی‌شود).",
             )
             return
 
+        if target_ent is not None and bool(getattr(target_ent, "deleted", False)):
+            await self._notify_owner(owner_tg, "⚠️ ارسال نجوا به اکانت حذف‌شده ممکن نیست.")
+            return
+
         if target_ent is not None and bool(getattr(target_ent, "bot", False)):
-            await self._notify_owner(owner_tg, "⚠️ ارسال پیام ناشناس به ربات ممکن نیست.")
+            await self._notify_owner(owner_tg, "⚠️ ارسال نجوا به ربات ممکن نیست.")
             return
 
         if not body:
             await self._notify_owner(owner_tg, _USAGE_HINT)
             return
 
-        if len(body) > _MAX_WHISPER_BODY_CHARS:
+        if len(body) > MAX_WHISPER_BODY_CHARS:
             await self._notify_owner(
                 owner_tg,
-                "⚠️ متن پیام ناشناس نباید بیشتر از 1000 کاراکتر باشد.",
+                f"⚠️ متن نجوا نباید بیشتر از {MAX_WHISPER_BODY_CHARS} کاراکتر باشد.",
             )
             return
 
@@ -274,18 +285,22 @@ class WhisperPlugin(BasePlugin):
             sender_user_id=self.user_id,
             sender_tg_id=owner_tg,
             sender_name=owner_name,
+            sender_username=owner_username,
             target_tg_id=int(target_tg_id),
-            target_label=target_label,
+            target_label=target_name,
+            target_username=target_username,
+            target_name=target_name,
             body=body,
         )
-        token = whisper.token
-        card_text, card_kb = build_whisper_envelope(owner_name, target_label, token)
+        pk = whisper.public_key or whisper.token
+        card_text, card_kb = build_whisper_card_from_row(whisper)
 
         last_err: Exception | str | None = None
         is_private = bool(getattr(event, "is_private", False))
-        direct_reply_id = None if is_topic_root_only else reply_to_id
+        # اگر @username صریح بر ریپلای اولویت داشته باشد، پیام به پیام کاربر ریپلای شده نمی‌چسبد
+        direct_reply_id = None if (is_topic_root_only or trailing_username is not None) else reply_to_id
 
-        # مسیر الف: در گروه‌ها ابتدا ارسال مستقیم از طرف ربات (حفظ تاپیک فروم و ظاهر تمیز)
+        # مسیر الف: در گروه‌ها ابتدا ارسال مستقیم از طرف ربات (حفظ تاپیک فروم + ثبت chat_id/message_id)
         if not is_private and getattr(runtime, "bot", None) is not None:
             send_kwargs: dict = {
                 "chat_id": int(event.chat_id),
@@ -302,7 +317,22 @@ class WhisperPlugin(BasePlugin):
             if forum_thread_id is not None:
                 send_kwargs["message_thread_id"] = int(forum_thread_id)
             try:
-                await runtime.bot.send_message(**send_kwargs)
+                sent_msg = await runtime.bot.send_message(**send_kwargs)
+                sent_cid = int(getattr(sent_msg, "chat_id", None) or event.chat_id)
+                sent_mid = getattr(sent_msg, "message_id", None)
+                if sent_mid is not None:
+                    whisper = await db.set_whisper_message_coords(
+                        pk,
+                        chat_id=sent_cid,
+                        message_id=int(sent_mid),
+                    ) or whisper
+                await db.upsert_whisper_recent_recipient(
+                    owner_tg,
+                    target_telegram_id=int(target_tg_id),
+                    target_username=target_username,
+                    target_name=target_name,
+                )
+                await send_whisper_pv_notification(runtime.bot, whisper)
                 return
             except Exception as exc:
                 last_err = exc
@@ -317,14 +347,21 @@ class WhisperPlugin(BasePlugin):
             try:
                 peer = await self._get_bot_peer(str(bot_username).strip().lstrip("@"))
                 results = await asyncio.wait_for(
-                    self.client.inline_query(peer, f"wh:{token}", entity=event.chat_id),
+                    self.client.inline_query(peer, f"wh:{pk}", entity=event.chat_id),
                     timeout=_INLINE_TIMEOUT_SECONDS,
                 )
                 if results:
                     await results[0].click(
                         event.chat_id,
-                        reply_to=reply_to_id,
+                        reply_to=None if trailing_username is not None else reply_to_id,
                     )
+                    await db.upsert_whisper_recent_recipient(
+                        owner_tg,
+                        target_telegram_id=int(target_tg_id),
+                        target_username=target_username,
+                        target_name=target_name,
+                    )
+                    await send_whisper_pv_notification(getattr(runtime, "bot", None), whisper)
                     return
                 last_err = "نتیجه‌ای از ربات دریافت نشد"
             except Exception as exc:
@@ -334,10 +371,10 @@ class WhisperPlugin(BasePlugin):
             last_err = "یوزرنیم ربات هنوز در دسترس نیست"
 
         # ۶) rollback کامل در صورت شکست هر دو مسیر
-        await db.delete_whisper_by_token(token)
+        await db.delete_whisper_by_token(pk)
         err_msg = (
             humanize_inline_error(last_err)
             if isinstance(last_err, BaseException)
-            else str(last_err or "خطا در ارسال پیام ناشناس")
+            else str(last_err or "خطا در ارسال نجوا")
         )
-        await self._notify_owner(owner_tg, f"⚠️ ارسال پیام ناشناس انجام نشد: {err_msg}")
+        await self._notify_owner(owner_tg, f"⚠️ ارسال نجوا انجام نشد: {err_msg}")

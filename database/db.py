@@ -84,6 +84,7 @@ from database.models import (
     UserMissionProgress,
     UserPurchasedFeature,
     WhisperMessage,
+    WhisperRecentRecipient,
     row_to_dict,
     utcnow,
 )
@@ -187,6 +188,20 @@ _GLOBAL_FLAG_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
 
 _LUR_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("points_reserved", "INTEGER DEFAULT 0"),
+)
+
+_WHISPER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("public_key", "VARCHAR(24)"),
+    ("sender_username", "VARCHAR(64)"),
+    ("target_telegram_id", "BIGINT"),
+    ("target_username", "VARCHAR(64)"),
+    ("target_name", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ("chat_id", "BIGINT"),
+    ("message_id", "BIGINT"),
+    ("inline_message_id", "VARCHAR(128)"),
+    ("status", "VARCHAR(16) NOT NULL DEFAULT 'active'"),
+    ("read_at", "TEXT"),
+    ("snoopers_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 DEFAULT_SYSTEM_SETTINGS: dict[str, str] = {
@@ -315,6 +330,51 @@ async def init_db() -> None:
                     "ALTER TABLE user_daily_game_stats ADD COLUMN bonus_cap INTEGER NOT NULL DEFAULT 0"
                 )
             )
+
+        wh_info = await conn.execute(sa_text("PRAGMA table_info(whisper_messages)"))
+        existing_wh_cols = {row[1] for row in wh_info.fetchall()}
+        for col_name, col_def in _WHISPER_MIGRATION_COLS:
+            if col_name not in existing_wh_cols:
+                await conn.execute(
+                    sa_text(f"ALTER TABLE whisper_messages ADD COLUMN {col_name} {col_def}")
+                )
+        await conn.execute(
+            sa_text(
+                "UPDATE whisper_messages SET public_key = token "
+                "WHERE public_key IS NULL AND token IS NOT NULL"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "UPDATE whisper_messages SET target_telegram_id = target_tg_id "
+                "WHERE target_telegram_id IS NULL AND target_tg_id > 0"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "UPDATE whisper_messages SET target_name = target_label "
+                "WHERE (target_name IS NULL OR target_name = '') "
+                "AND target_label IS NOT NULL AND target_label != ''"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_whisper_messages_public_key "
+                "ON whisper_messages(public_key)"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "CREATE INDEX IF NOT EXISTS idx_whisper_messages_target_tg "
+                "ON whisper_messages(target_telegram_id)"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "CREATE INDEX IF NOT EXISTS idx_whisper_messages_status_cat "
+                "ON whisper_messages(status, read_at, created_at)"
+            )
+        )
 
     if ADMIN_TELEGRAM_ID:
         try:
@@ -5958,17 +6018,85 @@ async def list_muted_users(
 _LAST_WHISPER_PURGE_MONO: float = 0.0
 _WHISPER_RETENTION_DAYS: int = 14
 _WHISPER_PURGE_INTERVAL_SECONDS: float = 3600.0
+_WHISPER_RECENT_MAX: int = 8
+_WHISPER_SNOOPER_MAX_STORED: int = 100
+
+
+def generate_whisper_public_key() -> str:
+    """تولید کلید عمومی کوتاه و غیرقابل‌حدس ۱۲کاراکتری امن برای URL و callback."""
+    return secrets.token_urlsafe(9)[:12]
+
+
+async def get_user_by_username(username: str) -> dict | None:
+    """بازیابی کاربر بر اساس یوزرنیم تلگرام بدون حساسیت به حروف کوچک و بزرگ."""
+    uname = str(username or "").strip().lstrip("@").lower()
+    if not uname:
+        return None
+    async with _session() as s:
+        res = await s.execute(
+            select(User)
+            .where(func.lower(User.username) == uname)
+            .order_by(User.id.asc())
+            .limit(1)
+        )
+        return row_to_dict(res.scalar_one_or_none())
+
+
+async def resolve_whisper_recipient_tg_id_by_username(
+    username: str,
+    *,
+    sender_telegram_id: int | None = None,
+) -> int | None:
+    """یافتن شناسه تلگرام گیرنده برای ارسال نوتیف پی‌وی از روی users یا مخاطبین اخیر."""
+    uname = str(username or "").strip().lstrip("@").lower()
+    if not uname:
+        return None
+    u = await get_user_by_username(uname)
+    if u is not None and u.get("telegram_id"):
+        return int(u["telegram_id"])
+    async with _session() as s:
+        conds = [
+            func.lower(WhisperRecentRecipient.target_username) == uname,
+            WhisperRecentRecipient.target_telegram_id.is_not(None),
+        ]
+        if sender_telegram_id is not None:
+            tid = await s.scalar(
+                select(WhisperRecentRecipient.target_telegram_id)
+                .where(
+                    *conds,
+                    WhisperRecentRecipient.sender_telegram_id == int(sender_telegram_id),
+                )
+                .order_by(WhisperRecentRecipient.updated_at.desc(), WhisperRecentRecipient.id.desc())
+                .limit(1)
+            )
+            if tid:
+                return int(tid)
+        tid = await s.scalar(
+            select(WhisperRecentRecipient.target_telegram_id)
+            .where(*conds)
+            .order_by(WhisperRecentRecipient.updated_at.desc(), WhisperRecentRecipient.id.desc())
+            .limit(1)
+        )
+        return int(tid) if tid else None
 
 
 async def create_whisper_message(
     sender_user_id: int,
     sender_tg_id: int,
     sender_name: str,
-    target_tg_id: int,
+    target_tg_id: int | None,
     target_label: str,
     body: str,
+    *,
+    public_key: str | None = None,
+    sender_username: str | None = None,
+    target_username: str | None = None,
+    target_name: str | None = None,
+    chat_id: int | None = None,
+    message_id: int | None = None,
+    inline_message_id: str | None = None,
 ) -> WhisperMessage:
-    """ایجاد پیام ناشناس با توکن یکتای ۱۰کاراکتری و پاک‌سازی زمان‌بندی‌شده پیام‌های قدیمی‌تر از ۱۴ روز."""
+    """ایجاد نجوا با کلید عمومی یکتای کوتاه و پاک‌سازی زمان‌بندی‌شده پیام‌های قدیمی‌تر از ۱۴ روز."""
     global _LAST_WHISPER_PURGE_MONO
     import time as _time
 
@@ -5978,13 +6106,20 @@ async def create_whisper_message(
 
     uid = int(sender_user_id)
     stg = int(sender_tg_id)
-    ttg = int(target_tg_id)
+    ttg = int(target_tg_id) if (target_tg_id is not None and int(target_tg_id) > 0) else None
+    ttg_legacy = ttg if ttg is not None else 0
+    suname = (sender_username or "").strip().lstrip("@")[:64] or None
     sname = str(sender_name or "")[:64]
-    tlabel = str(target_label or "")[:64]
+    tuname = (target_username or "").strip().lstrip("@")[:64] or None
+    tname = str(target_name if target_name is not None else (target_label or ""))[:64]
+    tlabel = str(target_label or tname or (f"@{tuname}" if tuname else ""))[:64]
     msg_body = str(body or "")
+    cid = int(chat_id) if chat_id is not None else None
+    mid = int(message_id) if message_id is not None else None
+    imid = str(inline_message_id)[:128] if inline_message_id else None
 
     for _attempt in range(3):
-        tok = secrets.token_hex(5)
+        pk = str(public_key or "").strip()[:24] if (_attempt == 0 and public_key) else generate_whisper_public_key()
         try:
             async with _session() as s:
                 if should_purge:
@@ -5994,14 +6129,25 @@ async def create_whisper_message(
                     _LAST_WHISPER_PURGE_MONO = now_mono
                     should_purge = False
                 row = WhisperMessage(
-                    token=tok,
+                    token=pk[:16],
+                    public_key=pk,
                     sender_user_id=uid,
                     sender_tg_id=stg,
+                    sender_username=suname,
                     sender_name=sname,
-                    target_tg_id=ttg,
+                    target_tg_id=ttg_legacy,
+                    target_telegram_id=ttg,
+                    target_username=tuname,
+                    target_name=tname,
                     target_label=tlabel,
                     body=msg_body,
                     read_count=0,
+                    chat_id=cid,
+                    message_id=mid,
+                    inline_message_id=imid,
+                    status="active",
+                    read_at=None,
+                    snoopers_json="[]",
                     created_at=utcnow(),
                 )
                 s.add(row)
@@ -6009,47 +6155,540 @@ async def create_whisper_message(
                 await s.refresh(row)
                 return row
         except IntegrityError:
+            if public_key:
+                raise
             continue
-    raise RuntimeError("Failed to allocate unique whisper token")
+    raise RuntimeError("Failed to allocate unique whisper public_key")
 
 
-async def get_whisper_by_token(token: str) -> WhisperMessage | None:
-    """بازیابی پیام ناشناس بر اساس توکن هگز."""
-    tok = str(token or "").strip().lower()
-    if not tok:
+async def materialize_whisper_message(
+    *,
+    public_key: str,
+    sender_user_id: int | None,
+    sender_tg_id: int,
+    sender_username: str | None,
+    sender_name: str,
+    target_telegram_id: int | None,
+    target_username: str | None,
+    target_name: str,
+    body: str,
+    inline_message_id: str | None = None,
+    chat_id: int | None = None,
+    message_id: int | None = None,
+    created_at: datetime | None = None,
+) -> tuple[WhisperMessage | None, bool]:
+    """درج idempotent پیش‌نویس اینلاین نجوا در SQLite بدون خطای مسابقه (race-safe)."""
+    pk = str(public_key or "").strip()[:24]
+    if not pk:
+        return None, False
+    stg = int(sender_tg_id)
+    ttg = int(target_telegram_id) if (target_telegram_id is not None and int(target_telegram_id) > 0) else None
+    ttg_legacy = ttg if ttg is not None else 0
+    suname = (sender_username or "").strip().lstrip("@")[:64] or None
+    sname = str(sender_name or "")[:64]
+    tuname = (target_username or "").strip().lstrip("@")[:64] or None
+    tname = str(target_name or (f"@{tuname}" if tuname else "مخاطب"))[:64]
+    imid = str(inline_message_id)[:128] if inline_message_id else None
+    cid = int(chat_id) if chat_id is not None else None
+    mid = int(message_id) if message_id is not None else None
+    created_dt = created_at or utcnow()
+
+    async with _session() as s:
+        uid = int(sender_user_id) if sender_user_id is not None else None
+        if uid is None:
+            uid = await s.scalar(select(User.id).where(User.telegram_id == stg))
+        if uid is None:
+            return None, False
+
+        stmt = (
+            sqlite_insert(WhisperMessage)
+            .values(
+                token=pk[:16],
+                public_key=pk,
+                sender_user_id=uid,
+                sender_tg_id=stg,
+                sender_username=suname,
+                sender_name=sname,
+                target_tg_id=ttg_legacy,
+                target_telegram_id=ttg,
+                target_username=tuname,
+                target_name=tname,
+                target_label=tname,
+                body=str(body or ""),
+                read_count=0,
+                chat_id=cid,
+                message_id=mid,
+                inline_message_id=imid,
+                status="active",
+                read_at=None,
+                snoopers_json="[]",
+                created_at=created_dt,
+            )
+            .on_conflict_do_nothing()
+        )
+        res = await s.execute(stmt)
+        created_now = bool(res.rowcount and int(res.rowcount) > 0)
+        row = await s.scalar(
+            select(WhisperMessage).where(
+                or_(WhisperMessage.public_key == pk, WhisperMessage.token == pk)
+            )
+        )
+        if row is not None:
+            changed = False
+            if imid and not row.inline_message_id:
+                row.inline_message_id = imid
+                changed = True
+            if cid is not None and mid is not None and row.chat_id is None and row.message_id is None:
+                row.chat_id = cid
+                row.message_id = mid
+                changed = True
+            if changed:
+                await s.flush()
+            await s.refresh(row)
+        return row, created_now
+
+
+async def get_whisper_by_key(key: str) -> WhisperMessage | None:
+    """بازیابی نجوا بر اساس public_key یا token (با حفظ حساسیت حروف)."""
+    k = str(key or "").strip()
+    if not k:
         return None
     async with _session() as s:
         res = await s.execute(
-            select(WhisperMessage).where(WhisperMessage.token == tok)
+            select(WhisperMessage).where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                )
+            )
         )
         return res.scalar_one_or_none()
 
 
+async def get_whisper_by_token(token: str) -> WhisperMessage | None:
+    """بازیابی نجوا بر اساس توکن/کلید (سازگاری با فاز ۲۳)."""
+    return await get_whisper_by_key(token)
+
+
 async def delete_whisper_by_token(token: str) -> bool:
-    """حذف پیام ناشناس بر اساس توکن (برای rollback هنگام خطای تحویل)."""
-    tok = str(token or "").strip().lower()
-    if not tok:
+    """حذف نجوا بر اساس توکن/کلید (برای rollback هنگام خطای تحویل)."""
+    k = str(token or "").strip()
+    if not k:
         return False
     async with _session() as s:
         res = await s.execute(
-            delete(WhisperMessage).where(WhisperMessage.token == tok)
+            delete(WhisperMessage).where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                )
+            )
         )
         return bool(res.rowcount and int(res.rowcount) > 0)
 
 
+async def set_whisper_message_coords(
+    key: str,
+    *,
+    chat_id: int | None = None,
+    message_id: int | None = None,
+    inline_message_id: str | None = None,
+) -> WhisperMessage | None:
+    """ثبت یا backfill مختصات پیام اصلی نجوا بدون بازنویسی روی پیام‌های دیگر."""
+    k = str(key or "").strip()
+    if not k:
+        return None
+    async with _session() as s:
+        row = await s.scalar(
+            select(WhisperMessage).where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                )
+            )
+        )
+        if row is None:
+            return None
+        changed = False
+        if inline_message_id and not row.inline_message_id:
+            row.inline_message_id = str(inline_message_id)[:128]
+            changed = True
+        if chat_id is not None and message_id is not None and row.chat_id is None and row.message_id is None:
+            row.chat_id = int(chat_id)
+            row.message_id = int(message_id)
+            changed = True
+        if changed:
+            await s.flush()
+        await s.refresh(row)
+        return row
+
+
+async def mark_whisper_read(
+    key: str,
+    *,
+    target_telegram_id: int,
+    target_username: str | None = None,
+    target_name: str = "",
+) -> tuple[WhisperMessage | None, bool]:
+    """ثبت خوانده‌شدن نجوا (تنظیم read_at فقط در اولین خواندن + backfill شناسه گیرنده)."""
+    k = str(key or "").strip()
+    if not k:
+        return None, False
+    tid = int(target_telegram_id)
+    clean_un = (target_username or "").strip().lstrip("@")[:64] or None
+    clean_name = str(target_name or "").strip()[:64]
+    async with _session() as s:
+        row = await s.scalar(
+            select(WhisperMessage).where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                )
+            )
+        )
+        if row is None or row.status == "expired":
+            return row, False
+        was_first_read = row.read_at is None
+        if was_first_read:
+            row.read_at = utcnow()
+        if row.target_telegram_id is None:
+            row.target_telegram_id = tid
+            row.target_tg_id = tid
+        if clean_un and (not row.target_username or row.target_username.lower() == clean_un.lower()):
+            row.target_username = clean_un
+        if clean_name and (not row.target_name or row.target_name.startswith("@")):
+            row.target_name = clean_name
+            if not row.target_label or row.target_label.startswith("@"):
+                row.target_label = clean_name
+        row.read_count = int(row.read_count or 0) + 1
+        await s.flush()
+        await s.refresh(row)
+        return row, was_first_read
+
+
 async def increment_whisper_read_count(token: str) -> int:
-    """افزایش اتمیک شمارنده خواندن پیام ناشناس."""
-    tok = str(token or "").strip().lower()
-    if not tok:
+    """افزایش اتمیک شمارنده خواندن نجوا (سازگاری با تست‌های پایه)."""
+    k = str(token or "").strip()
+    if not k:
         return 0
     async with _session() as s:
         res = await s.execute(
             update(WhisperMessage)
-            .where(WhisperMessage.token == tok)
+            .where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                )
+            )
             .values(read_count=WhisperMessage.read_count + 1)
             .returning(WhisperMessage.read_count)
         )
         return int(res.scalar_one_or_none() or 0)
+
+
+async def record_whisper_snooper(
+    key: str,
+    *,
+    user_id: int,
+    name: str,
+) -> tuple[WhisperMessage | None, bool, int]:
+    """ثبت یکتای فضول (جدیدترین اول، با سقف امن JSON) و بازگرداندن (سطر، جدید_بود، تعداد)."""
+    k = str(key or "").strip()
+    if not k:
+        return None, False, 0
+    uid = int(user_id)
+    clean_name = str(name or "کاربر").strip()[:48] or "کاربر"
+    async with _session() as s:
+        row = await s.scalar(
+            select(WhisperMessage).where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                )
+            )
+        )
+        if row is None or row.status == "expired":
+            return row, False, 0
+        try:
+            raw_list = json.loads(row.snoopers_json or "[]")
+            if not isinstance(raw_list, list):
+                raw_list = []
+        except (ValueError, TypeError):
+            raw_list = []
+
+        cleaned: list[dict] = []
+        seen_uids: set[int] = set()
+        existed = False
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            try:
+                item_uid = int(item.get("uid"))
+            except (TypeError, ValueError):
+                continue
+            if item_uid == uid:
+                existed = True
+                continue
+            if item_uid not in seen_uids:
+                seen_uids.add(item_uid)
+                cleaned.append({"uid": item_uid, "name": str(item.get("name") or "کاربر")[:48]})
+
+        new_list = [{"uid": uid, "name": clean_name}] + cleaned
+        new_list = new_list[:_WHISPER_SNOOPER_MAX_STORED]
+        row.snoopers_json = json.dumps(new_list, ensure_ascii=False)
+        await s.flush()
+        await s.refresh(row)
+        return row, (not existed), len(new_list)
+
+
+async def mark_whisper_expired(key: str) -> bool:
+    """علامت‌گذاری نجوا به عنوان منقضی‌شده در دیتابیس."""
+    k = str(key or "").strip()
+    if not k:
+        return False
+    async with _session() as s:
+        res = await s.execute(
+            update(WhisperMessage)
+            .where(
+                or_(
+                    WhisperMessage.public_key == k,
+                    WhisperMessage.token == k,
+                    WhisperMessage.token == k.lower(),
+                ),
+                WhisperMessage.status != "expired",
+            )
+            .values(status="expired")
+        )
+        return bool(res.rowcount and int(res.rowcount) > 0)
+
+
+async def list_expired_active_whispers(
+    *,
+    now_utc: datetime | None = None,
+    limit: int = 50,
+) -> list[WhisperMessage]:
+    """فهرست نجواهای فعالی که مهلت ۱۲ساعته (خوانده‌شده) یا ۳روزه (نخوانده) آن‌ها گذشته است."""
+    now = now_utc or utcnow()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
+    read_cutoff = now - timedelta(hours=12)
+    unread_cutoff = now - timedelta(days=3)
+    async with _session() as s:
+        res = await s.execute(
+            select(WhisperMessage)
+            .where(
+                WhisperMessage.status == "active",
+                or_(
+                    and_(
+                        WhisperMessage.read_at.is_not(None),
+                        WhisperMessage.read_at <= read_cutoff,
+                    ),
+                    and_(
+                        WhisperMessage.read_at.is_(None),
+                        WhisperMessage.created_at <= unread_cutoff,
+                    ),
+                ),
+            )
+            .order_by(WhisperMessage.created_at.asc())
+            .limit(max(1, int(limit)))
+        )
+        return list(res.scalars().all())
+
+
+async def list_whisper_recent_recipients(
+    sender_telegram_id: int,
+    *,
+    limit: int = _WHISPER_RECENT_MAX,
+) -> list[dict]:
+    """فهرست حداکثر ۸ مخاطب اخیر نجوا برای یک فرستنده، مرتب از جدیدترین به قدیمی‌ترین."""
+    stg = int(sender_telegram_id)
+    async with _session() as s:
+        res = await s.execute(
+            select(WhisperRecentRecipient)
+            .where(WhisperRecentRecipient.sender_telegram_id == stg)
+            .order_by(
+                WhisperRecentRecipient.updated_at.desc(),
+                WhisperRecentRecipient.id.desc(),
+            )
+            .limit(max(1, int(limit)))
+        )
+        return [row_to_dict(r) for r in res.scalars().all()]
+
+
+async def upsert_whisper_recent_recipient(
+    sender_telegram_id: int,
+    *,
+    target_telegram_id: int | None = None,
+    target_username: str | None = None,
+    target_name: str = "",
+) -> None:
+    """ثبت یا به‌روزرسانی یک مخاطب در لیست ۸تایی اخیر فرستنده با زمان‌سنج یکنواخت و حذف قدیمی‌ترین."""
+    stg = int(sender_telegram_id)
+    tid = int(target_telegram_id) if (target_telegram_id is not None and int(target_telegram_id) > 0) else None
+    uname = (target_username or "").strip().lstrip("@")[:64] or None
+    uname_low = uname.lower() if uname else None
+    tname = str(target_name or "").strip()[:64]
+    if tid is None and uname_low is None:
+        return
+
+    match_clauses = []
+    if tid is not None:
+        match_clauses.append(WhisperRecentRecipient.target_telegram_id == tid)
+    if uname_low is not None:
+        match_clauses.append(func.lower(WhisperRecentRecipient.target_username) == uname_low)
+
+    async with _session() as s:
+        max_ts = await s.scalar(
+            select(func.max(WhisperRecentRecipient.updated_at)).where(
+                WhisperRecentRecipient.sender_telegram_id == stg
+            )
+        )
+        now_dt = utcnow()
+        if max_ts is not None:
+            if isinstance(max_ts, str):
+                max_ts = datetime.fromisoformat(max_ts)
+            if max_ts.tzinfo is None:
+                max_ts = max_ts.replace(tzinfo=timezone.utc)
+            if now_dt <= max_ts:
+                now_dt = max_ts + timedelta(microseconds=1)
+
+        matches = list(
+            (
+                await s.execute(
+                    select(WhisperRecentRecipient)
+                    .where(
+                        WhisperRecentRecipient.sender_telegram_id == stg,
+                        or_(*match_clauses),
+                    )
+                    .order_by(
+                        WhisperRecentRecipient.updated_at.desc(),
+                        WhisperRecentRecipient.id.desc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        if matches:
+            primary = matches[0]
+            best_tid = tid or primary.target_telegram_id
+            if best_tid is None:
+                for extra in matches[1:]:
+                    if extra.target_telegram_id is not None:
+                        best_tid = extra.target_telegram_id
+                        break
+            best_uname = uname or primary.target_username
+            if best_uname is None:
+                for extra in matches[1:]:
+                    if extra.target_username:
+                        best_uname = extra.target_username
+                        break
+            best_name = primary.target_name or ""
+            for cand in [tname] + [m.target_name for m in matches]:
+                c = str(cand or "").strip()[:64]
+                if not c:
+                    continue
+                if not best_name or (best_name.startswith("@") and not c.startswith("@")):
+                    best_name = c
+            if not best_name:
+                best_name = f"@{best_uname}" if best_uname else str(best_tid or "مخاطب")
+
+            primary.target_telegram_id = best_tid
+            primary.target_username = best_uname
+            primary.target_name = best_name[:64]
+            primary.updated_at = now_dt
+            for dup in matches[1:]:
+                await s.delete(dup)
+        else:
+            fallback_name = tname or (f"@{uname}" if uname else str(tid or "مخاطب"))
+            s.add(
+                WhisperRecentRecipient(
+                    sender_telegram_id=stg,
+                    target_telegram_id=tid,
+                    target_username=uname,
+                    target_name=fallback_name[:64],
+                    updated_at=now_dt,
+                )
+            )
+        await s.flush()
+
+        top_ids = list(
+            (
+                await s.execute(
+                    select(WhisperRecentRecipient.id)
+                    .where(WhisperRecentRecipient.sender_telegram_id == stg)
+                    .order_by(
+                        WhisperRecentRecipient.updated_at.desc(),
+                        WhisperRecentRecipient.id.desc(),
+                    )
+                    .limit(_WHISPER_RECENT_MAX)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if top_ids:
+            await s.execute(
+                delete(WhisperRecentRecipient).where(
+                    WhisperRecentRecipient.sender_telegram_id == stg,
+                    WhisperRecentRecipient.id.notin_(top_ids),
+                )
+            )
+
+
+async def backfill_whisper_recent_recipient_id(
+    sender_telegram_id: int,
+    *,
+    target_telegram_id: int,
+    target_username: str | None = None,
+    target_name: str = "",
+) -> None:
+    """تکمیل target_telegram_id در مخاطبین اخیر فرستنده هنگام اولین خواندن گیرنده (بدون به‌هم‌زدن ترتیب)."""
+    stg = int(sender_telegram_id)
+    tid = int(target_telegram_id)
+    uname = (target_username or "").strip().lstrip("@")[:64] or None
+    uname_low = uname.lower() if uname else None
+    tname = str(target_name or "").strip()[:64]
+    if tid <= 0:
+        return
+    match_clauses = [WhisperRecentRecipient.target_telegram_id == tid]
+    if uname_low:
+        match_clauses.append(
+            and_(
+                WhisperRecentRecipient.target_telegram_id.is_(None),
+                func.lower(WhisperRecentRecipient.target_username) == uname_low,
+            )
+        )
+    async with _session() as s:
+        rows = list(
+            (
+                await s.execute(
+                    select(WhisperRecentRecipient).where(
+                        WhisperRecentRecipient.sender_telegram_id == stg,
+                        or_(*match_clauses),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for r in rows:
+            if r.target_telegram_id is None:
+                r.target_telegram_id = tid
+            if uname and not r.target_username:
+                r.target_username = uname
+            if tname and (not r.target_name or r.target_name.startswith("@")):
+                r.target_name = tname
+        await s.flush()
 
 
 # ═══════ Auto-Joiner Scheduled Leaves (Phase 25) ═══════

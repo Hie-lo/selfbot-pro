@@ -932,17 +932,29 @@ class MutedUser(Base):
 
 class WhisperMessage(Base):
     __tablename__ = "whisper_messages"
+    __table_args__ = (
+        Index("uq_whisper_messages_public_key", "public_key", unique=True),
+        Index("idx_whisper_messages_target_tg", "target_telegram_id"),
+        Index("idx_whisper_messages_status_cat", "status", "read_at", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     token: Mapped[str] = mapped_column(String(16), unique=True, index=True, nullable=False)
+    public_key: Mapped[str | None] = mapped_column(String(24), nullable=True)
     sender_user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
     )
     sender_tg_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    sender_username: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sender_name: Mapped[str] = mapped_column(
         String(64), default="", server_default="", nullable=False
     )
     target_tg_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    target_telegram_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_name: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
     target_label: Mapped[str] = mapped_column(
         String(64), default="", server_default="", nullable=False
     )
@@ -950,8 +962,36 @@ class WhisperMessage(Base):
     read_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    inline_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), default="active", server_default="active", nullable=False
+    )
+    read_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    snoopers_json: Mapped[str] = mapped_column(
+        Text, default="[]", server_default="[]", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, index=True, nullable=False
+    )
+
+
+class WhisperRecentRecipient(Base):
+    __tablename__ = "whisper_recent_recipients"
+    __table_args__ = (
+        Index("idx_whisper_recent_sender_upd", "sender_telegram_id", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sender_telegram_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    target_telegram_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_name: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
     )
 
 

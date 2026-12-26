@@ -162,10 +162,10 @@ def test_whisper_registry_shop_migration_and_help_limits():
     cmds_admin = H.section_text_for_user("commands", all_keys, is_admin=True)
     assert len(cmds_user) <= 3600
     assert len(cmds_admin) <= 3600
-    assert ".ناشناس" in cmds_user
-    assert feature_for_command(".ناشناس") == "whisper"
-    assert H.command_feature_key(".ناشناس") == "whisper"
-    assert H.command_feature_key(".ناشناس ‹متن›") == "whisper"
+    assert ".نجوا" in cmds_user
+    assert feature_for_command(".نجوا") == "whisper"
+    assert H.command_feature_key(".نجوا") == "whisper"
+    assert H.command_feature_key(".نجوا ‹متن›") == "whisper"
     _assert_hygiene(H.SECTIONS["user"]["text"], None, "help_user_section")
 
     async def _run():
@@ -179,7 +179,7 @@ def test_whisper_registry_shop_migration_and_help_limits():
 
                 shop1_txt, shop1_kb = await UP.build_start_shop_view(u1["id"])
                 shop1_cbs = [b.callback_data for row in shop1_kb.inline_keyboard for b in row if b.callback_data]
-                assert not any("whisper" in c for c in shop1_cbs) and "پیام ناشناس" not in shop1_txt
+                assert not any("whisper" in c for c in shop1_cbs) and "نجوا" not in shop1_txt
 
                 # L2 -> source="point_locked" با قیمت ۳۵۰ و قابل خرید در فروشگاه
                 u2 = await db.create_user(3102, "ActiveU", "u3102")
@@ -193,7 +193,7 @@ def test_whisper_registry_shop_migration_and_help_limits():
 
                 shop2_txt, shop2_kb = await UP.build_start_shop_view(u2["id"])
                 shop2_btns = [b for row in shop2_kb.inline_keyboard for b in row]
-                assert any(b.callback_data and "whisper" in b.callback_data and "پیام ناشناس" in b.text for b in shop2_btns)
+                assert any(b.callback_data and "whisper" in b.callback_data and "نجوا" in b.text for b in shop2_btns)
 
                 # شبیه‌سازی دیتابیس قدیمی بدون whisper و تست migration_v11_whisper
                 async with db._session() as s:
@@ -339,7 +339,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                     return False
 
                 p_lock._require_entitlement = _fake_req
-                ev_l = _make_event(c_lock, ".ناشناس سلام", reply_to_msg_id=10, reply_msg=SimpleNamespace(sender_id=999))
+                ev_l = _make_event(c_lock, ".نجوا سلام", reply_to_msg_id=10, reply_msg=SimpleNamespace(sender_id=999))
                 await p_lock._on_whisper_command(ev_l)
                 assert trig == ["whisper"] and not c_lock.call_log
 
@@ -390,7 +390,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                 forum_hdr = SimpleNamespace(forum_topic=True, reply_to_top_id=55)
                 ev_grp = _make_event(
                     client,
-                    ".ناشناس سلام علی مخفی",
+                    ".نجوا سلام علی مخفی",
                     chat_id=-100555,
                     is_private=False,
                     reply_msg=reply_m,
@@ -414,7 +414,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                 topic_root_hdr = SimpleNamespace(forum_topic=True, reply_to_top_id=None)
                 ev_topic = _make_event(
                     client,
-                    ".ناشناس @ali_x خط اول\nخط دوم",
+                    ".نجوا خط اول\nخط دوم @ali_x",
                     chat_id=-100555,
                     is_private=False,
                     reply_msg=SimpleNamespace(sender_id=999999),  # هرگز نباید خوانده شود!
@@ -434,17 +434,17 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                 # ۴) کلمه فارسی عادی بدون ریپلای نباید get_entity("سلام") بزند!
                 client.call_log.clear()
                 pv_notices.clear()
-                ev_plain = _make_event(client, ".ناشناس سلام خوبی", chat_id=-100555, is_private=False)
+                ev_plain = _make_event(client, ".نجوا سلام خوبی", chat_id=-100555, is_private=False)
                 await plugin._on_whisper_command(ev_plain)
                 assert not any(c.startswith("get_entity") for c in client.call_log)
                 assert len(pv_notices) == 1 and "راهنمای" in pv_notices[-1]
 
-                # ۵) رد هدف ربات، کانال، گروه، فوروارد حریم خصوصی، متن > ۱۰۰۰ کاراکتر
+                # ۵) رد هدف ربات، کانال، گروه، فوروارد حریم خصوصی، متن > ۳۵۰۰ کاراکتر
                 for bad_cmd in (
-                    ".ناشناس @mybot سلام",
-                    ".ناشناس @newsch سلام",
-                    ".ناشناس @pubgrp سلام",
-                    ".ناشناس @ali_x " + ("الف" * 1001),
+                    ".نجوا سلام @mybot",
+                    ".نجوا سلام @newsch",
+                    ".نجوا سلام @pubgrp",
+                    ".نجوا " + ("الف" * 3501) + " @ali_x",
                 ):
                     pv_notices.clear()
                     bot_sent.clear()
@@ -459,7 +459,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                     fwd_from=SimpleNamespace(from_id=None, from_name="Hidden"),
                     action=None,
                 )
-                ev_fwd = _make_event(client, ".ناشناس متن", chat_id=3201, is_private=True, reply_msg=fwd_priv, reply_to_msg_id=12)
+                ev_fwd = _make_event(client, ".نجوا متن", chat_id=3201, is_private=True, reply_msg=fwd_priv, reply_to_msg_id=12)
                 await plugin._on_whisper_command(ev_fwd)
                 assert len(pv_notices) == 1 and "حریم خصوصی" in pv_notices[-1]
 
@@ -470,7 +470,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                 runtime.bot = SimpleNamespace(username="selfer_pro_bot", send_message=_bot_forbidden)
                 client.inline_queries.clear()
                 client.clicks.clear()
-                ev_fb = _make_event(client, ".ناشناس @ali_x سلام پنهان", chat_id=-100777, is_private=False)
+                ev_fb = _make_event(client, ".نجوا سلام پنهان @ali_x", chat_id=-100777, is_private=False)
                 await plugin._on_whisper_command(ev_fb)
                 assert len(client.inline_queries) == 1 and client.inline_queries[0][1].startswith("wh:")
                 assert client.clicks[-1][0] == -100777
@@ -483,7 +483,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
 
                 runtime.bot = SimpleNamespace(username="selfer_pro_bot", send_message=_bot_should_not_run)
                 client.inline_queries.clear()
-                ev_pv = _make_event(client, ".ناشناس سلام خصوصی", chat_id=4401, is_private=True)
+                ev_pv = _make_event(client, ".نجوا سلام خصوصی", chat_id=4401, is_private=True)
                 await plugin._on_whisper_command(ev_pv)
                 assert not bot_pv_calls
                 assert len(client.inline_queries) == 1 and client.clicks[-1][0] == 4401
@@ -492,7 +492,7 @@ def test_whisper_plugin_zero_linger_forum_topics_and_dual_delivery():
                 runtime.bot = SimpleNamespace(username="selfer_pro_bot", send_message=_bot_forbidden)
                 client.fail_inline = RuntimeError("You can't use inline bots in this chat")
                 pv_notices.clear()
-                ev_fail = _make_event(client, ".ناشناس @ali_x متن شکست", chat_id=-100888, is_private=False)
+                ev_fail = _make_event(client, ".نجوا متن شکست @ali_x", chat_id=-100888, is_private=False)
                 await plugin._on_whisper_command(ev_fail)
                 assert len(pv_notices) == 1 and "inline" not in pv_notices[-1].lower()
                 # تمام پیام‌های ذخیره‌شده قبلی (tok_multi، tok_fb، tok_pv) هستند ولی «متن شکست» رول‌بک شده است
@@ -531,11 +531,11 @@ class _FakeQuery:
         self.edits: list[tuple[str, object]] = []
         self.raise_bad_popup: bool = False
 
-    async def answer(self, text: str = "", show_alert: bool = False):
+    async def answer(self, text: str = "", show_alert: bool = False, url: str | None = None):
         if self.raise_bad_popup and len(text) > 10 and "به پی‌وی" not in text:
             self.raise_bad_popup = False
             raise BadRequest("Text is too long")
-        self.answers.append((str(text or ""), bool(show_alert)))
+        self.answers.append((str(url or text or ""), bool(show_alert)))
 
     async def edit_message_text(self, text: str, reply_markup=None, **kwargs):
         self.edits.append((text, reply_markup))
@@ -597,19 +597,27 @@ def test_inline_security_target_only_read_utf16_and_special_card():
                 assert "راز کوتاه" not in env_html
                 _assert_hygiene(env_html, iq_ok.results[0].reply_markup, "inline_envelope_ltr_fancy")
 
-                # ۲) غریبه و خود فرستنده هنگام خواندن رد می‌شوند
-                for intruder_id in (888888, 3301):
-                    q_no = _FakeQuery(f"wh:r:{w_short.token}", intruder_id)
-                    await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_no), SimpleNamespace(bot=None))
-                    assert q_no.answers[-1] == ("🔒 این پیام فقط برای گیرنده قابل خواندن است!", True)
+                # ۲) غریبه هنگام خواندن رد و فضول ثبت می‌شود؛ خود فرستنده پیش‌نمایش را می‌بیند
+                q_no = _FakeQuery(f"wh:read:{w_short.token}", 888888)
+                await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_no), SimpleNamespace(bot=None))
+                assert q_no.answers[-1] == ("🚫 این نجوا برای تو نیست! اسمت تو لیست فضول‌ها ثبت شد 👀", True)
 
-                # ۳) گیرنده‌ی ثبت‌نام‌نشده پیام کوتاه را می‌خواند و read_count بالا می‌رود
-                q_ok = _FakeQuery(f"wh:r:{w_short.token}", 999999)
+                q_sender = _FakeQuery(f"wh:read:{w_short.token}", 3301)
+                await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_sender), SimpleNamespace(bot=None))
+                assert q_sender.answers[-1] == ("راز کوتاه <script>!", True)
+
+                # ۳) گیرنده‌ی ثبت‌نام‌نشده به /start wh_<key> هدایت می‌شود؛ گیرنده استارت‌شده پیام کوتاه را مستقیم می‌خواند
+                q_unstarted = _FakeQuery(f"wh:read:{w_short.token}", 999999)
+                await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_unstarted), SimpleNamespace(bot=None))
+                assert "start=wh_" in q_unstarted.answers[-1][0] and q_unstarted.answers[-1][1] is False
+
+                await db.create_user(999999, "Target", "t999")
+                q_ok = _FakeQuery(f"wh:read:{w_short.token}", 999999)
                 await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_ok), SimpleNamespace(bot=None))
                 assert q_ok.answers[-1] == ("راز کوتاه <script>!", True)
                 assert (await db.get_whisper_by_token(w_short.token)).read_count == 1
 
-                # ۴) پیام ایموجی‌دار (len > 190 در UTF-16) به پی‌وی ربات می‌رود + بهداشت HTML/RTL کارت پی‌وی
+                # ۴) پیام ایموجی‌دار (len > 195 در UTF-16) به پی‌وی ربات می‌رود + بهداشت HTML/RTL کارت پی‌وی
                 pv_delivered: list[dict] = []
 
                 class _PvBot:
@@ -618,29 +626,29 @@ def test_inline_security_target_only_read_utf16_and_special_card():
                     async def send_message(self, chat_id: int, text: str, **kwargs):
                         pv_delivered.append({"chat_id": chat_id, "text": text, **kwargs})
 
-                q_em = _FakeQuery(f"wh:r:{w_emoji.token}", 999999)
+                q_em = _FakeQuery(f"wh:read:{w_emoji.token}", 999999)
                 await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_em), SimpleNamespace(bot=_PvBot()))
                 assert len(pv_delivered) == 1 and pv_delivered[0]["chat_id"] == 999999
                 assert "&lt;script&gt;" in pv_delivered[0]["text"]
                 _assert_hygiene(pv_delivered[0]["text"], None, "pv_whisper_delivery")
-                assert "به پی‌وی ربات ارسال شد" in q_em.answers[-1][0]
+                assert "متن کامل در پی‌وی ارسال شد" in q_em.answers[-1][0]
 
                 # ۵) fallback به PV وقتی query.answer BadRequest بدهد
-                q_br = _FakeQuery(f"wh:r:{w_popup_fail.token}", 999999)
+                q_br = _FakeQuery(f"wh:read:{w_popup_fail.token}", 999999)
                 q_br.raise_bad_popup = True
                 await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_br), SimpleNamespace(bot=_PvBot()))
-                assert len(pv_delivered) == 2 and "به پی‌وی ربات ارسال شد" in q_br.answers[-1][0]
+                assert len(pv_delivered) == 2 and "متن کامل در پی‌وی ارسال شد" in q_br.answers[-1][0]
 
-                # ۶) اگر گیرنده ربات را استارت نکرده باشد (Forbidden) پیام راهنمای استارت ربات نشان داده شود
+                # ۶) اگر PV مسدود باشد (Forbidden) به لینک استارت ربات هدایت شود
                 class _PvForbidden:
                     username = "selfer_pro_bot"
 
                     async def send_message(self, chat_id: int, text: str, **kwargs):
                         raise Forbidden("bot was blocked by user")
 
-                q_forb = _FakeQuery(f"wh:r:{w_emoji.token}", 999999)
+                q_forb = _FakeQuery(f"wh:read:{w_emoji.token}", 999999)
                 await wh_panel.cb_whisper_read(SimpleNamespace(callback_query=q_forb), SimpleNamespace(bot=_PvForbidden()))
-                assert "@selfer_pro_bot" in q_forb.answers[-1][0] and q_forb.answers[-1][1] is True
+                assert "start=wh_" in q_forb.answers[-1][0] and q_forb.answers[-1][1] is False
 
                 # ۷) کارت ویژه sp:card:whisper در دو حالت قفل و فعال
                 q_sp1 = _FakeQuery("sp:card:whisper", 3301)

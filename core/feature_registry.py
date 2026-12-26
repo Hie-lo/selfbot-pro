@@ -140,12 +140,12 @@ FEATURES: dict[str, FeatureMeta] = {
     ),
     "whisper": FeatureMeta(
         key="whisper",
-        title_fa="پیام ناشناس",
+        title_fa="نجوا (پیام مخفی)",
         category="protect",
         is_core=False,
         min_default_tier_order=2,
         plugin_names=("whisper",),
-        help_commands=(".ناشناس",),
+        help_commands=(".نجوا",),
     ),
     "joiner": FeatureMeta(
         key="joiner",
