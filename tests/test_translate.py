@@ -25,7 +25,8 @@ from telegram.error import BadRequest                          # noqa: E402
 from telethon import events                                    # noqa: E402
 
 import bot.translate_panel as tp                               # noqa: E402
-from core import ai_providers, runtime                         # noqa: E402
+from core import runtime                                       # noqa: E402
+from core.translator import TranslationError, TranslationResult  # noqa: E402
 from plugins.translate import TranslatePlugin                  # noqa: E402
 
 
@@ -188,31 +189,21 @@ async def main():
     await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_other})(), None)
     assert q_other.answers[0][1] is True and not q_other.edits
 
-    # 6) کلیک مجاز روی حالت AI → تماس با AI + خروجی blockquote
-    orig_load = ai_providers.load_providers
-    orig_chat = ai_providers.chat
-    orig_db_feat = tp.db.get_features
-    orig_engine = tp.db.get_translation_engine
-    captured_prompts = []
+    # 6) کلیک مجاز ← فراخوانی سرویس غیرAI `core.translator.translate_text` + خروجی blockquote
+    orig_translate = tp.translate_text
+    captured_calls = []
 
-    async def _fake_features(_uid):
-        return []
+    async def _fake_translate(txt, target_lang=None, **kwargs):
+        captured_calls.append((txt, target_lang, kwargs))
+        return TranslationResult(text="سلام <دنیا> و دوستان", target_lang=target_lang or "fa", provider="google")
 
-    async def _fake_chat(messages, **kwargs):
-        captured_prompts.append(messages)
-        return "سلام <دنیا> و دوستان", "mock-ai"
-
-    tp.db.get_features = _fake_features
-    tp.db.get_translation_engine = lambda: asyncio.sleep(0, result="ai")
-    ai_providers.load_providers = lambda _cfg=None: [object()]
-    ai_providers.chat = _fake_chat
+    tp.translate_text = _fake_translate
     try:
         q_ok = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999)
         await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_ok})(), None)
-        assert len(captured_prompts) == 1
-        assert "Persian (Farsi)" in captured_prompts[0][0]["content"]
-        assert "Translate the following text" in captured_prompts[0][0]["content"]
-        assert captured_prompts[0][1]["content"] == "Hello <world> & friends"
+        assert len(captured_calls) == 1
+        assert captured_calls[0][0] == "Hello <world> & friends"
+        assert captured_calls[0][1] == "fa"
         assert len(q_ok.edits) == 1
         edited_html, pmode, markup = q_ok.edits[0]
         assert pmode == "HTML"
@@ -223,54 +214,16 @@ async def main():
         q_same = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999, raise_not_modified=True)
         await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_same})(), None)
 
-        # 8) AI Timeout نباید کرش کند
-        async def _timeout_chat(*_a, **_kw):
-            raise asyncio.TimeoutError()
+        # 8) خطای سرویس ترجمه نباید کرش کند و پیام فارسی امن نشان می‌دهد
+        async def _fail_translate(*_a, **_kw):
+            raise TranslationError("❌ سرویس ترجمه موقتاً در دسترس نیست. لطفاً چند لحظه بعد دوباره امتحان کنید.")
 
-        ai_providers.chat = _timeout_chat
+        tp.translate_text = _fail_translate
         q_to = _FakeCallbackQuery(f"tr:en:{token2}:999", 999)
         await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_to})(), None)
-        assert len(q_to.edits) == 1 and "مهلت" in q_to.edits[0][0]
-
-        # 8.5) حالت Library (deep-translator) با asyncio.to_thread + مدیریت خطای کتابخانه
-        import deep_translator as dt_mod
-        orig_gt = dt_mod.GoogleTranslator
-        tp.db.get_translation_engine = lambda: asyncio.sleep(0, result="library")
-
-        class _FakeGT:
-            def __init__(self, source="auto", target="fa"):
-                self.source = source
-                self.target = target
-
-            def translate(self, txt):
-                assert self.source == "auto" and self.target == "fa"
-                return "سلام کتابخانه‌ای"
-
-        dt_mod.GoogleTranslator = _FakeGT
-        try:
-            q_lib = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999)
-            await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_lib})(), None)
-            assert len(q_lib.edits) == 1
-            assert q_lib.edits[0][0] == "<blockquote>Hello &lt;world&gt; &amp; friends</blockquote>\nسلام کتابخانه‌ای"
-
-            class _FailGT:
-                def __init__(self, **_kw):
-                    pass
-
-                def translate(self, _txt):
-                    raise RuntimeError("translator upstream failed")
-
-            dt_mod.GoogleTranslator = _FailGT
-            q_lib_err = _FakeCallbackQuery(f"tr:fa:{token1}:999", 999)
-            await tp.cb_translate_pick(type("Upd", (), {"callback_query": q_lib_err})(), None)
-            assert len(q_lib_err.edits) == 1 and "خطا" in q_lib_err.edits[0][0]
-        finally:
-            dt_mod.GoogleTranslator = orig_gt
+        assert len(q_to.edits) == 1 and "موقتاً در دسترس نیست" in q_to.edits[0][0]
     finally:
-        ai_providers.load_providers = orig_load
-        ai_providers.chat = orig_chat
-        tp.db.get_features = orig_db_feat
-        tp.db.get_translation_engine = orig_engine
+        tp.translate_text = orig_translate
 
     # 9) بستن پنل و تست توکن منقضی
     q_close = _FakeCallbackQuery(f"tr:x:{token1}:999", 999)
