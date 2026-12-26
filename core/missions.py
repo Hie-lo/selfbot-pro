@@ -26,9 +26,18 @@ from core.economy_config import (
     tehran_day_key,
     tier_order_from_slug,
 )
+from core.channel_missions import (
+    CHANNEL_BOOST_KEY,
+    CHANNEL_JOIN_KEY,
+    DEFAULT_BOOST_REWARD,
+    DEFAULT_JOIN_REWARD,
+    build_promo_channel_urls,
+    get_promo_channel_id,
+)
 from core.economy_settings import get_economy_snapshot, tier_economy_from_snapshot
 from database import db
 from database.models import (
+    ChannelMissionClaim,
     LoyaltyTier,
     User,
     UserDailyGameStat,
@@ -395,6 +404,10 @@ async def get_user_missions_snapshot(
     """دریافت نمای فقط-خواندنی ماموریت‌های روزانه، دستاوردها و شمارنده دکمه (`claimable_count`)."""
     snap = await get_economy_snapshot()
     missions_enabled = bool(snap.get("missions_enabled", 1))
+    promo_channel_id = await get_promo_channel_id()
+    join_url, boost_url = build_promo_channel_urls(promo_channel_id)
+    join_reward = int(snap.get("channel_join_reward", DEFAULT_JOIN_REWARD))
+    boost_reward = int(snap.get("channel_boost_reward", DEFAULT_BOOST_REWARD))
     tg_id = int(telegram_id)
     now_dt = _normalize_utc(now_utc)
     day_key = tehran_day_key(now_dt)
@@ -439,6 +452,19 @@ async def get_user_missions_snapshot(
             .scalars()
             .all()
         )
+        claimed_channel_keys: set[str] = set()
+        if promo_channel_id:
+            claimed_channel_keys = set(
+                (
+                    await s.execute(
+                        select(ChannelMissionClaim.mission_key).where(
+                            ChannelMissionClaim.user_id == uid
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
 
     by_key = {(r.mission_key, r.period_key): r for r in rows}
 
@@ -495,9 +521,29 @@ async def get_user_missions_snapshot(
             }
         )
 
+    channel_missions: list[dict] = []
+    if promo_channel_id:
+        channel_missions.extend([
+            {
+                "key": CHANNEL_JOIN_KEY,
+                "title_fa": "عضویت در کانال رسمی",
+                "coins_reward": join_reward,
+                "url": join_url,
+                "claimed": CHANNEL_JOIN_KEY in claimed_channel_keys,
+            },
+            {
+                "key": CHANNEL_BOOST_KEY,
+                "title_fa": "بوست کانال رسمی",
+                "coins_reward": boost_reward,
+                "url": boost_url,
+                "claimed": CHANNEL_BOOST_KEY in claimed_channel_keys,
+            },
+        ])
+
     claimable_count = (
         sum(1 for item in daily_items if item["claimable"])
         + sum(1 for item in milestone_items if item["claimable"])
+        + sum(1 for item in channel_missions if not item["claimed"])
         if missions_enabled
         else 0
     )
@@ -513,5 +559,7 @@ async def get_user_missions_snapshot(
         "points_earned": points_earned,
         "daily": daily_items,
         "milestones": milestone_items,
+        "promo_channel_id": promo_channel_id,
+        "channel_missions": channel_missions,
         "claimable_count": claimable_count,
     }

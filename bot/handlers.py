@@ -90,6 +90,11 @@ from bot.admin import (
     cb_admin_ai_prompt_access,
     cb_admin_toggle_trans_engine,
     cb_admin_toggle_free_games,
+    cb_admin_promo_channel,
+    cb_admin_promo_set,
+    cb_admin_promo_clear,
+    cb_admin_promo_rw,
+    handle_promo_admin_input,
     handle_reject_reason,
 )
 from bot.admin_entitlements import (
@@ -151,7 +156,9 @@ from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar,
 from bot.translate_panel import cb_translate_pick, inline_translate
 from bot.user_profile import (
     INLINE_LOCK_PATTERN,
+    build_promo_start_prompt_card,
     build_start_shop_view,
+    cb_channel_mission,
     cb_shop_info,
     cb_user_profile,
     cb_user_profile_actions,
@@ -390,6 +397,32 @@ def _clear_user_fsm_state(context: ContextTypes.DEFAULT_TYPE | None) -> None:
     ud.pop("_dismiss_picker_on_cmd", None)
 
 
+async def _maybe_send_promo_channel_start_prompt(
+    update: Update,
+    tg_user,
+    user: dict,
+) -> None:
+    """ارسال کارت غیرمسدودکننده عضویت کانال فقط در /start عادی یا رفرال."""
+    msg = getattr(update, "message", None)
+    if msg is None or tg_user is None:
+        return
+    if bool(user.get("is_banned")) and not is_admin_id(tg_user.id):
+        return
+    try:
+        card = await build_promo_start_prompt_card(int(tg_user.id))
+        if card is None:
+            return
+        promo_text, promo_kb = card
+        await msg.reply_text(
+            promo_text,
+            parse_mode="HTML",
+            reply_markup=promo_kb,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.debug(f"promo start prompt skipped: {exc}")
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = getattr(context, "user_data", None)
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
@@ -482,6 +515,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    is_normal_or_ref_start = (not raw_start_arg) or bool(_REF_START_RE.match(raw_start_arg))
     show_ob, mark_seen = await should_auto_onboard(
         user, tg_user.id, args=args
     )
@@ -493,6 +527,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=markup,
             disable_web_page_preview=True,
         )
+        if is_normal_or_ref_start:
+            await _maybe_send_promo_channel_start_prompt(update, tg_user, user)
         return
     if mark_seen:
         await db.set_user_onboarding_seen(int(user["id"]), True)
@@ -515,6 +551,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=markup,
         disable_web_page_preview=True,
     )
+    if is_normal_or_ref_start:
+        await _maybe_send_promo_channel_start_prompt(update, tg_user, user)
 
 
 # ═══════════════════════════════════
@@ -1906,6 +1944,11 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if await handle_ae_text_input(update, context):
             return
 
+    # اولویت ۰.۶: ادمین در حال تنظیم کانال ماموریت یا پاداش عضویت/بوست
+    if context.user_data.get("awaiting_promo_channel") or context.user_data.get("awaiting_promo_reward"):
+        if await handle_promo_admin_input(update, context):
+            return
+
     # اولویت ۱: جستجوی چت برای فوروارد
     if context.user_data.get("awaiting_fwd_search"):
         await handle_fwd_search_input(update, context)
@@ -3151,6 +3194,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_whisper_legacy, pattern=r"^wh:r:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_shop_info, pattern=r"^shop:info:([A-Za-z0-9_:-]+)$"))
+    app.add_handler(CallbackQueryHandler(cb_channel_mission, pattern=r"^mission:ch_(?:join:(?:menu|start)|boost:menu)$"))
     app.add_handler(CallbackQueryHandler(cb_user_profile_actions, pattern=r"^up:"))
     app.add_handler(CallbackQueryHandler(cb_profile_editor, pattern=r"^pf:"))
     app.add_handler(CallbackQueryHandler(cb_subscription, pattern="^subscription$"))
@@ -3196,6 +3240,10 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin, pattern="^admin$"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_trans_engine, pattern="^admin_toggle_trans_engine$"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_free_games, pattern="^admin_toggle_free_games$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_promo_channel, pattern=r"^admin_promo_channel$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_promo_set, pattern=r"^admin_promo_set$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_promo_clear, pattern=r"^admin_promo_clear$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_promo_rw, pattern=r"^admin_promo_rw_(join|boost)$"))
     app.add_handler(CallbackQueryHandler(cb_admin_stats, pattern="^admin_stats$"))
     app.add_handler(CallbackQueryHandler(cb_admin_requests, pattern="^admin_requests$"))
     app.add_handler(CallbackQueryHandler(cb_admin_users, pattern=r"^admin_users_\d+$"))

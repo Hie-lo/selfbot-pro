@@ -641,6 +641,17 @@ async def build_econ_scope_view(scope: str) -> tuple[str, InlineKeyboardMarkup] 
                 style="success" if mis_on else "danger",
             )
         ])
+        join_r = snap["channel_join_reward"]
+        boost_r = snap["channel_boost_reward"]
+        lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY["channel_join_reward"], join_r))
+        lines.append(_line_for_spec(ECONOMY_SPECS_BY_KEY["channel_boost_reward"], boost_r))
+        rows.append([
+            styled_button(f"🎁 عضویت کانال: {join_r:,}", callback_data="ae:ec:channel_join_reward"),
+            styled_button(f"🚀 بوست کانال: {boost_r:,}", callback_data="ae:ec:channel_boost_reward"),
+        ])
+        rows.append([
+            styled_button("📢 تنظیم کانال ماموریت", callback_data="admin_promo_channel", style="primary"),
+        ])
         lines.append("\n<b>— پاداش و بوست روزانه ماموریت سطوح —</b>")
         for n in range(1, 7):
             k_dir = f"tier_l{n}_mission_direct_daily"

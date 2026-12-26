@@ -1027,3 +1027,26 @@ class JoinerScheduledLeave(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
+
+
+class ChannelMissionClaim(Base):
+    __tablename__ = "channel_mission_claims"
+    __table_args__ = (
+        UniqueConstraint("user_id", "mission_key", name="uq_channel_mission_claim"),
+        Index("idx_cmc_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    mission_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    channel_id: Mapped[str] = mapped_column(
+        String(64), default="", server_default="", nullable=False
+    )
+    coins_awarded: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    claimed_at_utc: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )

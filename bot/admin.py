@@ -21,7 +21,8 @@ from bot.keyboards import (
 )
 from bot.subscription import is_admin, check_subscription, plan_label
 from core.security import calc_plan_expiry
-from core import access, entitlements, loyalty
+from core import access, channel_missions, economy_settings, entitlements, loyalty
+from bot.ui_theme import styled_button
 from database import db
 
 logger = logging.getLogger("bot.admin")
@@ -34,6 +35,8 @@ def _clear_ae_input(context: ContextTypes.DEFAULT_TYPE | None) -> None:
         context.user_data.pop("ae_input", None)
         context.user_data.pop("bc_draft", None)
         context.user_data.pop("cp_input", None)
+        context.user_data.pop("awaiting_promo_channel", None)
+        context.user_data.pop("awaiting_promo_reward", None)
 
 
 def _guard(update: Update) -> bool:
@@ -62,6 +65,7 @@ async def render_admin_panel_view(
     pending = await db.count_pending_requests()
     engine = await db.get_translation_engine()
     free_games_on = await db.is_free_games_without_session_enabled()
+    promo_channel_id = await channel_missions.get_promo_channel_id()
     try:
         pending_upgrades = len(await loyalty.list_pending_upgrade_requests())
     except Exception:
@@ -73,6 +77,7 @@ async def render_admin_panel_view(
             engine,
             pending_upgrades=pending_upgrades,
             free_games_no_session=free_games_on,
+            promo_channel_id=promo_channel_id,
         ),
     )
 
@@ -807,6 +812,222 @@ async def _handle_admin_ai_entitlement_toggle(
     )
     await query.answer(on_alert if new_state else off_alert, show_alert=True)
     await render_admin_user(query, user["id"])
+
+
+# ═══════════════════════════════════
+# تنظیمات کانال ماموریت و پاداش عضویت/بوست
+# ═══════════════════════════════════
+
+
+async def render_promo_channel_admin_view() -> tuple[str, InlineKeyboardMarkup]:
+    """نمای تنظیمات کانال تبلیغاتی ماموریت‌ها و پاداش‌های یک‌بارمصرف."""
+    ch_id = await channel_missions.get_promo_channel_id()
+    join_r, boost_r = await channel_missions.get_channel_rewards()
+    join_url, boost_url = channel_missions.build_promo_channel_urls(ch_id)
+
+    ch_disp = html.escape(ch_id) if ch_id else "<i>تنظیم‌نشده (غیرفعال)</i>"
+    status_disp = "🟢 فعال" if ch_id else "🔴 غیرفعال"
+    lines = [
+        "📢 <b>تنظیمات کانال ماموریت‌ها</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"• وضعیت: <b>{status_disp}</b>",
+        f"• کانال فعلی: <code>{html.escape(ch_id)}</code>" if ch_id else f"• کانال فعلی: {ch_disp}",
+        f"• پاداش عضویت: <b>{join_r:,} سکه</b>",
+        f"• پاداش بوست: <b>{boost_r:,} سکه</b>",
+    ]
+    if join_url:
+        lines.append(f"• لینک عضویت: <code>{html.escape(join_url)}</code>")
+    if boost_url:
+        lines.append(f"• لینک بوست: <code>{html.escape(boost_url)}</code>")
+    lines.append("\n💡 برای بررسی دقیق عضویت و بوست، ربات باید در کانال ادمین باشد.")
+
+    rows: list[list] = [
+        [styled_button("✏️ تنظیم / تغییر کانال", callback_data="admin_promo_set", style="primary")],
+    ]
+    if ch_id:
+        rows.append([
+            styled_button("🗑 حذف و غیرفعال‌سازی کانال", callback_data="admin_promo_clear", style="danger"),
+        ])
+    rows.append([
+        styled_button(f"🎁 عضویت: {join_r:,}", callback_data="admin_promo_rw_join"),
+        styled_button(f"🚀 بوست: {boost_r:,}", callback_data="admin_promo_rw_boost"),
+    ])
+    rows.append([styled_button("🔙 بازگشت", callback_data="admin")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def cb_admin_promo_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    _clear_ae_input(context)
+    await query.answer()
+    text, kb = await render_promo_channel_admin_view()
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def cb_admin_promo_set(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    _clear_ae_input(context)
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data["awaiting_promo_channel"] = True
+    await query.answer()
+    kb = InlineKeyboardMarkup([
+        [styled_button("❌ انصراف", callback_data="admin_promo_channel", style="danger")]
+    ])
+    await query.edit_message_text(
+        "✏️ <b>تنظیم کانال ماموریت‌ها</b>\n\n"
+        "آیدی یا لینک کانال را ارسال کنید:\n"
+        "• آیدی عمومی: <code>@ChannelName</code>\n"
+        "• لینک عمومی: <code>https://t.me/ChannelName</code>\n"
+        "• شناسه عددی: <code>-1001234567890</code>\n\n"
+        "برای لغو، دکمه زیر را بزنید یا <code>/cancel</code> بفرستید:",
+        parse_mode="HTML",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+async def cb_admin_promo_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    _clear_ae_input(context)
+    await channel_missions.clear_promo_channel_id()
+    await query.answer("🗑 کانال ماموریت حذف و غیرفعال شد.", show_alert=True)
+    text, kb = await render_promo_channel_admin_view()
+    try:
+        await query.edit_message_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def cb_admin_promo_rw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    _clear_ae_input(context)
+    data = str(query.data or "")
+    key = (
+        "channel_join_reward"
+        if data.endswith("_join")
+        else "channel_boost_reward"
+    )
+    join_r, boost_r = await channel_missions.get_channel_rewards()
+    cur = join_r if key == "channel_join_reward" else boost_r
+    label = "پاداش عضویت در کانال" if key == "channel_join_reward" else "پاداش بوست کانال"
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data["awaiting_promo_reward"] = key
+    await query.answer()
+    kb = InlineKeyboardMarkup([
+        [styled_button("❌ انصراف", callback_data="admin_promo_channel", style="danger")]
+    ])
+    await query.edit_message_text(
+        f"🪙 <b>ویرایش {label}</b>\n\n"
+        f"مقدار فعلی: <b>{cur:,} سکه</b>\n"
+        "مقدار جدید را بین <code>1</code> تا <code>100000</code> ارسال کنید:",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
+async def handle_promo_admin_input(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> bool:
+    """پردازش ورودی متنی ادمین برای تنظیم کانال یا پاداش ماموریت کانال."""
+    ud = getattr(context, "user_data", None) if context else None
+    if not isinstance(ud, dict):
+        return False
+    wait_ch = bool(ud.get("awaiting_promo_channel"))
+    wait_rw = ud.get("awaiting_promo_reward")
+    if not wait_ch and not wait_rw:
+        return False
+    if not _guard(update):
+        ud.pop("awaiting_promo_channel", None)
+        ud.pop("awaiting_promo_reward", None)
+        return False
+
+    msg = update.message
+    if not msg:
+        return False
+    raw = str(getattr(msg, "text", "") or "").strip()
+    cancel_kb = InlineKeyboardMarkup([
+        [styled_button("❌ انصراف", callback_data="admin_promo_channel", style="danger")]
+    ])
+
+    if raw.lower() in ("لغو", "/cancel"):
+        ud.pop("awaiting_promo_channel", None)
+        ud.pop("awaiting_promo_reward", None)
+        text, kb = await render_promo_channel_admin_view()
+        await msg.reply_text(
+            f"❌ ویرایش لغو شد.\n\n{text}",
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+        return True
+
+    if wait_ch:
+        res = await channel_missions.set_promo_channel_id(raw)
+        if not res.get("ok"):
+            err = str(res.get("error") or "آیدی یا لینک کانال نامعتبر است.")
+            await msg.reply_text(
+                f"❌ <b>خطا:</b> {html.escape(err)}\n\nدوباره ارسال کنید یا «انصراف» را بزنید:",
+                parse_mode="HTML",
+                reply_markup=cancel_kb,
+            )
+            return True
+        ud.pop("awaiting_promo_channel", None)
+        text, kb = await render_promo_channel_admin_view()
+        await msg.reply_text(
+            f"✅ <b>کانال ماموریت ذخیره شد:</b> <code>{html.escape(res['channel_id'])}</code>\n\n{text}",
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+        return True
+
+    key = str(wait_rw)
+    res = await economy_settings.set_economy_setting(key, raw)
+    if not res.get("ok"):
+        err = str(res.get("error") or "مقدار نامعتبر است.")
+        await msg.reply_text(
+            f"❌ <b>خطا:</b> {html.escape(err)}\n\nعدد بین <code>1</code> تا <code>100000</code> بفرستید یا «انصراف» را بزنید:",
+            parse_mode="HTML",
+            reply_markup=cancel_kb,
+        )
+        return True
+    ud.pop("awaiting_promo_reward", None)
+    text, kb = await render_promo_channel_admin_view()
+    await msg.reply_text(
+        f"✅ <b>ذخیره شد:</b> <b>{int(res['value']):,} سکه</b>\n\n{text}",
+        parse_mode="HTML",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+    return True
 
 
 async def cb_admin_ai_access(update: Update, context: ContextTypes.DEFAULT_TYPE):

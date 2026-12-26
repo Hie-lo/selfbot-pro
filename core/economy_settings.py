@@ -140,6 +140,24 @@ def _build_specs() -> tuple[EconomySettingSpec, ...]:
             max_val=1,
             title_fa="وضعیت سیستم ماموریت‌ها",
         ),
+        EconomySettingSpec(
+            key="channel_join_reward",
+            scope="missions",
+            value_type="int",
+            default_value=50,
+            min_val=1,
+            max_val=100000,
+            title_fa="پاداش عضویت در کانال",
+        ),
+        EconomySettingSpec(
+            key="channel_boost_reward",
+            scope="missions",
+            value_type="int",
+            default_value=300,
+            min_val=1,
+            max_val=100000,
+            title_fa="پاداش بوست کانال",
+        ),
         # ── Betting ──
         EconomySettingSpec(
             key="pvp_rake_percent",
@@ -600,6 +618,13 @@ async def get_economy_snapshot() -> dict[str, int]:
     """دریافت نقشه کامل مقادیر موثر تنظیمات اقتصاد."""
     effective, _ = await get_economy_state()
     return effective
+
+
+async def get_raw_system_setting_cached(key: str, default: str = "") -> str:
+    """خواندن رشته‌ی یک تنظیم غیر-عددی (مثل promo_channel_id) با استفاده از کش هم‌گام موتور DB."""
+    raw = await _load_raw_settings_cached()
+    val = raw.get(str(key))
+    return str(val) if val is not None else str(default)
 
 
 async def get_setting_int(key: str) -> int:

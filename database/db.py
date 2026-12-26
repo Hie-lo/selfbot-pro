@@ -59,6 +59,7 @@ from database.models import (
     Base,
     BettingEntry,
     BettingSession,
+    ChannelMissionClaim,
     ChannelMonitorRoute,
     ContentPoolConfig,
     ContentPoolItem,

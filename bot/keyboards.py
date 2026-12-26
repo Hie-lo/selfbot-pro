@@ -445,6 +445,7 @@ def admin_menu_kb(
     pending_upgrades: int = 0,
     *,
     free_games_no_session: bool = False,
+    promo_channel_id: str = "",
 ) -> InlineKeyboardMarkup:
     pend_text = f"📥 درخواست‌های اشتراک ({pending})" if pending else "📥 درخواست‌های اشتراک"
     upg_text = (
@@ -454,11 +455,16 @@ def admin_menu_kb(
     )
     engine_label = "AI" if trans_engine == "ai" else "Library"
     fg_label = "🟢 روشن" if free_games_no_session else "🔴 خاموش"
+    ch_badge = promo_channel_id if promo_channel_id else "خاموش"
+    promo_btn_text = f"📢 کانال ماموریت: {ch_badge}"
+    if len(promo_btn_text) > 60:
+        promo_btn_text = promo_btn_text[:59] + "…"
     return InlineKeyboardMarkup([
         [styled_button(pend_text, callback_data="admin_requests", style="primary")],
         [styled_button("👥 مدیریت مشتریان", callback_data="admin_users_0", style="primary")],
         [styled_button(upg_text, callback_data="ae:home", style="primary")],
         [styled_button("💰 تنظیمات اکونومی", callback_data="ae:econ", style="primary")],
+        [styled_button(promo_btn_text, callback_data="admin_promo_channel", style="primary")],
         [styled_button("📢 ارسال پیام همگانی", callback_data="bc:home", style="primary")],
         [styled_button("🗓 صف ارسال خودکار", callback_data="cp:menu", style="primary")],
         [styled_button(

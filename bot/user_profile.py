@@ -24,7 +24,7 @@ from telegram.ext import ContextTypes
 from bot.inline_panel_kit import resolve_inline_actor
 from bot.subscription import check_subscription
 from bot.ui_theme import styled_button
-from core import entitlements, loyalty, missions, runtime
+from core import channel_missions, entitlements, loyalty, missions, runtime
 from core.betting_engine import get_session_lock
 from core.economy_config import (
     AI_TOKEN_COIN_PRICE,
@@ -485,11 +485,187 @@ async def render_missions_view(telegram_id: int) -> tuple[str, InlineKeyboardMar
                 )
             ])
 
+    ch_missions = snap.get("channel_missions") or []
+    if ch_missions:
+        lines.extend(["", "📢 <b>ماموریت‌های کانال رسمی:</b>"])
+        for ch_item in ch_missions:
+            ch_key = str(ch_item.get("key") or "")
+            ch_coins = int(ch_item.get("coins_reward") or 0)
+            ch_claimed = bool(ch_item.get("claimed"))
+            ch_url = ch_item.get("url")
+            if ch_key == channel_missions.CHANNEL_JOIN_KEY:
+                label = f"📢 عضویت در کانال (+{ch_coins:,}🪙)"
+                state_txt = "✅ دریافت شده" if ch_claimed else "⏳ آماده بررسی"
+                lines.append(f"{'✅' if ch_claimed else '📢'} {label} — {state_txt}")
+                if not ch_claimed:
+                    if ch_url:
+                        rows.append([styled_button("📢 ورود به کانال", url=ch_url, style="primary")])
+                    rows.append([
+                        styled_button(
+                            "✅ بررسی و دریافت جایزه",
+                            callback_data="mission:ch_join:menu",
+                            style="success",
+                        )
+                    ])
+            elif ch_key == channel_missions.CHANNEL_BOOST_KEY:
+                label = f"🚀 بوست کانال (+{ch_coins:,}🪙)"
+                state_txt = "✅ دریافت شده" if ch_claimed else "⏳ آماده بررسی"
+                lines.append(f"{'✅' if ch_claimed else '🚀'} {label} — {state_txt}")
+                if not ch_claimed:
+                    if ch_url:
+                        rows.append([styled_button("⚡ بوست کانال", url=ch_url, style="primary")])
+                    rows.append([
+                        styled_button(
+                            "✅ بررسی و دریافت جایزه",
+                            callback_data="mission:ch_boost:menu",
+                            style="success",
+                        )
+                    ])
+
     rows.append([
         styled_button("🔄 بروزرسانی", callback_data="up:missions"),
         styled_button("🔙 بازگشت", callback_data="up:home"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def build_promo_start_prompt_card(
+    telegram_id: int,
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    """کارت غیرمسدودکننده دعوت به عضویت در کانال هنگام /start عادی یا رفرال."""
+    state = await channel_missions.get_user_channel_mission_state(int(telegram_id))
+    if (
+        not state.get("ok")
+        or not state.get("missions_enabled")
+        or not state.get("channel_id")
+        or state.get("join_claimed")
+    ):
+        return None
+
+    reward = int(state.get("join_reward") or channel_missions.DEFAULT_JOIN_REWARD)
+    join_url = state.get("join_url")
+    if join_url:
+        hint = "ابتدا وارد کانال شوید و سپس دکمه‌ی زیر را بزنید:"
+    else:
+        hint = "پس از عضویت در کانال رسمی، دکمه‌ی زیر را بزنید:"
+
+    text = (
+        "📢 <b>ماموریت ویژه عضویت در کانال!</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"با عضویت در کانال رسمی <b>Xp</b>، <b>+{reward:,} 🪙 سکه</b> هدیه فوری دریافت کنید.\n\n"
+        f"{hint}"
+    )
+    rows: list[list] = []
+    if join_url:
+        rows.append([styled_button("📢 ورود به کانال", url=join_url, style="primary")])
+    rows.append([
+        styled_button(
+            "✅ عضو شدم، دریافت جایزه",
+            callback_data="mission:ch_join:start",
+            style="success",
+        )
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def cb_channel_mission(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """هندلر بررسی و دریافت اتمیک جایزه عضویت و بوست کانال (`mission:ch_*`)."""
+    query = update.callback_query
+    if not query:
+        return
+    if context and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("ae_input", None)
+        context.user_data.pop("bc_draft", None)
+
+    tg_user = update.effective_user
+    user = await db.get_user(tg_user.id) if tg_user else None
+    if user is None:
+        await query.answer("ابتدا ربات را با /start راه‌اندازی کنید.", show_alert=True)
+        return
+    if bool(user.get("is_banned")):
+        await query.answer("⛔ حساب شما مسدود است.", show_alert=True)
+        return
+
+    data = str(query.data or "")
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    source = parts[2] if len(parts) > 2 else "menu"
+    if action == "ch_join" and source in ("menu", "start"):
+        mkey = channel_missions.CHANNEL_JOIN_KEY
+    elif action == "ch_boost" and source == "menu":
+        mkey = channel_missions.CHANNEL_BOOST_KEY
+    else:
+        await query.answer("❌ دستور نامعتبر است.", show_alert=True)
+        return
+
+    bot_obj = getattr(context, "bot", None) if context else None
+    async with get_session_lock(f"ch_mis:{tg_user.id}:{mkey}"):
+        res = await channel_missions.claim_channel_mission(bot_obj, tg_user.id, mkey)
+        if res.get("ok"):
+            reward = int(res.get("coins_awarded") or 0)
+            if source == "start":
+                done_txt = f"✅ عضویت شما تایید شد و +{reward:,} سکه به حسابتان اضافه شد!"
+                try:
+                    await query.edit_message_text(done_txt, reply_markup=None)
+                except BadRequest:
+                    pass
+            else:
+                text, kb = await render_missions_view(tg_user.id)
+                await _safe_edit(query, text, kb, context=context)
+            await query.answer(
+                _truncate_utf16(f"🎉 تبریک! +{reward:,} سکه به حسابتان اضافه شد!", 195),
+                show_alert=True,
+            )
+            return
+
+        err = res.get("error")
+        if err == "already_claimed":
+            if source == "start":
+                try:
+                    await query.edit_message_text(
+                        "✅ جایزه عضویت در کانال قبلاً دریافت شده است.",
+                        reply_markup=None,
+                    )
+                except BadRequest:
+                    pass
+            else:
+                text, kb = await render_missions_view(tg_user.id)
+                await _safe_edit(query, text, kb, context=context)
+            await query.answer("جایزه این ماموریت قبلاً دریافت شده است.", show_alert=True)
+            return
+
+        if err == "not_verified":
+            if mkey == channel_missions.CHANNEL_JOIN_KEY:
+                msg = "❌ هنوز عضو کانال نشده‌اید! ابتدا در کانال عضو شوید و دوباره دکمه بررسی را بزنید."
+            else:
+                msg = "❌ هنوز کانال را بوست نکرده‌اید! ابتدا کانال را بوست کنید و دوباره دکمه بررسی را بزنید."
+            await query.answer(_truncate_utf16(msg, 195), show_alert=True)
+            return
+
+        if err == "api_error":
+            msg = str(
+                res.get("message")
+                or "⚠️ بررسی عضویت/بوست موقتاً ممکن نیست. لطفاً کمی بعد دوباره تلاش کنید."
+            )
+            await query.answer(_truncate_utf16(msg, 195), show_alert=True)
+            return
+
+        if err in ("missions_disabled", "channel_not_configured"):
+            if source == "start":
+                try:
+                    await query.edit_message_text(
+                        "⛔ این ماموریت در حال حاضر غیرفعال است.",
+                        reply_markup=None,
+                    )
+                except BadRequest:
+                    pass
+            else:
+                text, kb = await render_missions_view(tg_user.id)
+                await _safe_edit(query, text, kb, context=context)
+            await query.answer("⛔ این ماموریت در حال حاضر غیرفعال است.", show_alert=True)
+            return
+
+        await query.answer("❌ خطایی رخ داد؛ لطفاً کمی بعد دوباره تلاش کنید.", show_alert=True)
 
 
 _SHOP_UNKNOWN_FALLBACK = "توضیحی برای این مورد ثبت نشده است."
