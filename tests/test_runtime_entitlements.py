@@ -181,6 +181,7 @@ async def test_silent_fail_closed_and_instant_activation():
     # 1) anti_delete: disallowed on starter -> silent; allow -> live immediately without restart!
     sb_ad = _FakeClient()
     ad = AntiDeletePlugin(sb_ad, uid)
+    ad._delete_debounce_seconds = 0.0
     await ad.start()
     cache_h = next(fn for fn, ev in sb_ad.handlers if ev is events.NewMessage)
     del_h = next(fn for fn, ev in sb_ad.handlers if ev is events.MessageDeleted)

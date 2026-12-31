@@ -164,6 +164,7 @@ async def send_media_clean(
     orig_kind: str = "",
     source_msg=None,
     source_chat=None,
+    parse_mode: str | None = None,
 ):
     """
     ارسال مدیا (تکی یا آلبوم/اسلاید) با پاکسازی مدیای غیرقابل‌ارسال،
@@ -181,6 +182,8 @@ async def send_media_clean(
             )
             if text_fallback:
                 msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+                if parse_mode:
+                    msg_kwargs["parse_mode"] = parse_mode
                 return await client.send_message(dest, text_fallback, **msg_kwargs)
             return None
         if len(media) == 1:
@@ -193,6 +196,8 @@ async def send_media_clean(
         if media is None:
             if caption:
                 msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+                if parse_mode:
+                    msg_kwargs["parse_mode"] = parse_mode
                 return await client.send_message(dest, caption, **msg_kwargs)
             return None
 
@@ -208,6 +213,8 @@ async def send_media_clean(
         kwargs["caption"] = caption
     if reply_to:
         kwargs["reply_to"] = reply_to
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
 
     if protect and mode == "document":
         # برای فایل‌های دیسکی واقعاً «فایل» می‌شود؛ برای مرجع‌ها بی‌اثر است
@@ -247,6 +254,8 @@ async def send_media_clean(
             text_fallback = getattr(first_src, "text", None) or ""
         if text_fallback:
             msg_kwargs = {"reply_to": reply_to} if reply_to is not None else {}
+            if parse_mode:
+                msg_kwargs["parse_mode"] = parse_mode
             return await client.send_message(dest, text_fallback, **msg_kwargs)
         return None
 

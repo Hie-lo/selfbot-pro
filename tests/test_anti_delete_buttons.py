@@ -85,7 +85,7 @@ async def main():
                  "config_json": {"quick_buttons": False}}]
 
     async def owner(uid):
-        return {"telegram_id": 42}
+        return {"telegram_id": 42, "antidelete_pv_notify": True}
 
     remembered = []
 

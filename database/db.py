@@ -173,6 +173,7 @@ _USER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("renewal_notified_expiry_utc", "TEXT"),
     ("ai_token_shop_day", "VARCHAR(10) DEFAULT ''"),
     ("ai_token_shop_count", "INTEGER DEFAULT 0"),
+    ("antidelete_pv_notify", "BOOLEAN DEFAULT 0"),
 )
 
 _TIER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
@@ -1320,6 +1321,7 @@ _USER_COLUMNS = {
     "trial_used", "referred_by_user_id", "referral_rewarded",
     "referral_profile_rewarded", "referral_profile_month",
     "referral_profile_month_count", "profile_bonus_claimed",
+    "antidelete_pv_notify",
 }
 
 _ENTITLEMENT_USER_FIELDS = {
@@ -1517,6 +1519,11 @@ async def _toggle_user_flag(
     if found:
         _notify_entitlement_change(user_id)
     return new_val
+
+
+async def toggle_user_antidelete_pv_notify(user_id: int) -> bool:
+    """تغییر وضعیت اعلان پی‌وی ضدحذف برای یک کاربر (فقط پنل ادمین)."""
+    return await _toggle_user_flag(int(user_id), "antidelete_pv_notify")
 
 
 async def toggle_ai_access(user_id: int) -> bool:

@@ -88,6 +88,7 @@ from bot.admin import (
     cb_admin_ban,
     cb_admin_ai_access,
     cb_admin_ai_prompt_access,
+    cb_admin_antidelete_pv_notify,
     cb_admin_toggle_trans_engine,
     cb_admin_toggle_free_games,
     cb_admin_promo_channel,
@@ -3390,6 +3391,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_admin_ban, pattern=r"^admbanc?_"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_access, pattern=r"^admai_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_ai_prompt_access, pattern=r"^adm_ai_prompt:\d+$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_antidelete_pv_notify, pattern=r"^adm_adpv:\d+$"))
     app.add_handler(CallbackQueryHandler(cb_admin_entitlements, pattern=r"^ae:"))
     app.add_handler(CallbackQueryHandler(cb_admin_broadcast, pattern=r"^bc:"))
     app.add_handler(CallbackQueryHandler(cb_admin_content_pool, pattern=r"^cp:"))

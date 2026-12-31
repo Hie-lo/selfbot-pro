@@ -597,6 +597,7 @@ def admin_user_kb(
     has_ai_access: bool = False,
     user_id: int | None = None,
     has_ai_prompt_access: bool = False,
+    has_antidelete_pv_notify: bool = False,
 ) -> InlineKeyboardMarkup:
     """دکمه‌های مدیریت یک مشتری"""
     buttons = []
@@ -623,6 +624,14 @@ def admin_user_kb(
             f"✨ دسترسی پرامپت AI: {prompt_state}",
             callback_data=f"adm_ai_prompt:{ai_target}",
             style="success" if has_ai_prompt_access else None,
+        ),
+    ])
+    ad_pv_state = "🟢 روشن" if has_antidelete_pv_notify else "🔴 خاموش"
+    buttons.append([
+        styled_button(
+            f"🔔 اعلان پی‌وی ضدحذف: {ad_pv_state}",
+            callback_data=f"adm_adpv:{ai_target}",
+            style="success" if has_antidelete_pv_notify else None,
         ),
     ])
     buttons.append([

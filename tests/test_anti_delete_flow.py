@@ -145,7 +145,7 @@ async def main():
                  "config_json": {}}]
 
     async def owner(uid):
-        return {"telegram_id": 42}
+        return {"telegram_id": 42, "antidelete_pv_notify": True}
 
     async def remember(user_id, tg_id, **kw):
         remembered.append((tg_id, kw))
@@ -165,6 +165,7 @@ async def main():
     runtime.bot = bot
     sb = FakeSBClient()
     plugin = AntiDeletePlugin(sb, 1)
+    plugin._delete_debounce_seconds = 0.0
     await plugin.start()
 
     check("هندلر کش‌کردن پیام پیوی ثبت شد",

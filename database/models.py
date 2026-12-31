@@ -151,6 +151,9 @@ class User(Base):
     renewal_notified_expiry_utc: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     ai_token_shop_day: Mapped[str] = mapped_column(String(10), default="", server_default="")
     ai_token_shop_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    antidelete_pv_notify: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
     language: Mapped[str | None] = mapped_column(String(5), default="fa")
     created_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen_at: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)

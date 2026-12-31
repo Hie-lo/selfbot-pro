@@ -551,6 +551,7 @@ async def render_admin_user(query, db_user_id: int, *, answer_query: bool = Fals
                 has_ai_access=ai_reply_on,
                 user_id=user["id"],
                 has_ai_prompt_access=ai_prompt_on,
+                has_antidelete_pv_notify=bool(user.get("antidelete_pv_notify", False)),
             ),
             parse_mode="HTML",
         )
@@ -1054,3 +1055,34 @@ async def cb_admin_ai_prompt_access(update: Update, context: ContextTypes.DEFAUL
         "✨ دسترسی پرامپت AI فعال شد",
         "🔴 دسترسی پرامپت AI غیرفعال شد",
     )
+
+
+async def cb_admin_antidelete_pv_notify(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تغییر وضعیت اعلان پی‌وی ضدحذف برای یک کاربر (مخفی — فقط ادمین)."""
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+    try:
+        target_id = int((query.data or "").replace("adm_adpv:", "", 1))
+    except ValueError:
+        await query.answer("❌ شناسه نامعتبر", show_alert=True)
+        return
+    user = await db.get_user_by_db_id(target_id) or await db.get_user(target_id)
+    if not user:
+        await query.answer("❌ کاربر پیدا نشد", show_alert=True)
+        return
+
+    new_state = await db.toggle_user_antidelete_pv_notify(user["id"])
+    await db.audit_log(
+        user["id"],
+        "admin_ad_pv_notify",
+        f"new_state={new_state} by {update.effective_user.id}",
+    )
+    await query.answer(
+        "🔔 اعلان پی‌وی ضدحذف برای کاربر فعال شد"
+        if new_state
+        else "🔕 اعلان پی‌وی ضدحذف برای کاربر خاموش شد",
+        show_alert=True,
+    )
+    await render_admin_user(query, user["id"])
