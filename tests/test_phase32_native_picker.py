@@ -198,6 +198,8 @@ def test_native_picker_kb_structure_and_unique_request_ids():
         chat_picker.MON_DST_PICKER_REQUEST_IDS,
         chat_picker.FWD_SRC_PICKER_REQUEST_IDS,
         chat_picker.FWD_DST_PICKER_REQUEST_IDS,
+        chat_picker.AB_SRC_PICKER_REQUEST_IDS,
+        chat_picker.AB_DST_PICKER_REQUEST_IDS,
     )
     flat = [rid for grp in all_groups for rid in grp]
     assert len(flat) == len(set(flat))

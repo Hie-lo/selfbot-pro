@@ -164,6 +164,7 @@ def special_home_kb(
     *,
     user_info_ok: bool = True,
     forward_ok: bool = False,
+    vip_backup_ok: bool = False,
     cards: list[tuple[str, str, bool]] | None = None,
 ) -> InlineKeyboardMarkup:
     """منوی خانه‌ی «قابلیت‌های ویژه» — اکشن‌های مستقیم + کارت‌های هوشمند قابلیت‌های غیرسوئیچی."""
@@ -172,6 +173,8 @@ def special_home_kb(
         rows.append([styled_button("🏷 شناسنامه‌ی گروه و کانال", callback_data="sp:own", style="primary")])
     if forward_ok:
         rows.append([styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary")])
+    if vip_backup_ok:
+        rows.append([styled_button("💾 بکاپ خودکار", callback_data="ab:list", style="primary")])
 
     card_list = cards if cards is not None else []
     for i in range(0, len(card_list), 2):
@@ -495,11 +498,14 @@ async def _not_ready(
                else "❌ خواندن لیست چت‌ها ناموفق بود. چند لحظه بعد دوباره امتحان کن.")
         try:
             from core import entitlements
+            from database import db
             allowed = await entitlements.get_effective_features(user_id)
             cards, _ = await _resolve_special_home_cards(user_id, allowed)
+            u_row = await db.get_user_by_db_id(user_id)
             kb = special_home_kb(
                 user_info_ok=("user_info" in allowed),
                 forward_ok=("forward_channel" in allowed),
+                vip_backup_ok=db.is_active_vip(u_row),
                 cards=cards,
             )
         except Exception:
@@ -573,6 +579,9 @@ async def route_special_callbacks(update: Update,
             should_dismiss_picker = True
         if not (action == "mn" or (action == "card" and len(parts) > 2 and parts[2] == "channel_monitor")):
             ud.pop("mon_back_cb", None)
+        from bot.auto_backup_panel import clear_auto_backup_fsm
+        if clear_auto_backup_fsm(ud):
+            should_dismiss_picker = True
         if should_dismiss_picker:
             await dismiss_reply_picker(getattr(context, "bot", None), _chat_id)
 
@@ -594,14 +603,15 @@ async def route_special_callbacks(update: Update,
 
     # ── خانه‌ی قابلیت‌های ویژه (`sp:menu` / `sp:home` حتی بدون `user_info` باز است اگر قابلیت ویژه دیگری مجاز باشد) ──
     if action in ("menu", "home"):
+        vip_ok = db.is_active_vip(user)
         cards, visible_count = await _resolve_special_home_cards(user["id"], allowed)
         has_acct = False
-        if visible_count == 0:
+        if visible_count == 0 and not vip_ok:
             try:
                 has_acct = (await db.get_session(user["id"])) is not None
             except Exception:
                 has_acct = False
-        if not has_acct and visible_count == 0:
+        if not has_acct and visible_count == 0 and not vip_ok:
             await _reject_closed()
             return
         await q.answer()
@@ -611,6 +621,7 @@ async def route_special_callbacks(update: Update,
             kb=special_home_kb(
                 user_info_ok=("user_info" in allowed),
                 forward_ok=("forward_channel" in allowed),
+                vip_backup_ok=vip_ok,
                 cards=cards,
             ),
         )

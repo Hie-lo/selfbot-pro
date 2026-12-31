@@ -74,6 +74,20 @@ FWD_DST_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
     PICK_FWD_DST_GROUP,
 })
 
+PICK_AUTO_BACKUP_SRC_USER = 3301
+PICK_AUTO_BACKUP_SRC_CHANNEL = 3302
+PICK_AUTO_BACKUP_DST_CHANNEL = 3303
+PICK_AUTO_BACKUP_DST_GROUP = 3304
+AB_SRC_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
+    PICK_AUTO_BACKUP_SRC_USER,
+    PICK_AUTO_BACKUP_SRC_CHANNEL,
+})
+AB_DST_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
+    PICK_AUTO_BACKUP_DST_CHANNEL,
+    PICK_AUTO_BACKUP_DST_GROUP,
+})
+AB_DEFAULT_DEST_TEXT = "💾 مسیر ذخیره پیش‌فرض"
+
 ALL_PICKER_REQUEST_IDS: frozenset[int] = (
     JOINER_PICKER_REQUEST_IDS
     | STORAGE_PICKER_REQUEST_IDS
@@ -81,6 +95,8 @@ ALL_PICKER_REQUEST_IDS: frozenset[int] = (
     | MON_DST_PICKER_REQUEST_IDS
     | FWD_SRC_PICKER_REQUEST_IDS
     | FWD_DST_PICKER_REQUEST_IDS
+    | AB_SRC_PICKER_REQUEST_IDS
+    | AB_DST_PICKER_REQUEST_IDS
 )
 
 
@@ -210,6 +226,49 @@ def build_forward_dest_picker_keyboard() -> ReplyKeyboardMarkup:
     return build_chat_picker_keyboard(
         channel_req_id=PICK_FWD_DST_CHANNEL,
         group_req_id=PICK_FWD_DST_GROUP,
+    )
+
+
+def build_auto_backup_source_picker_keyboard() -> ReplyKeyboardMarkup:
+    """کیبورد انتخابگر بومی مبدأ بکاپ خودکار (فقط پی‌وی یا کانال — بدون دکمه گروه)."""
+    return build_chat_picker_keyboard(
+        channel_req_id=PICK_AUTO_BACKUP_SRC_CHANNEL,
+        user_req_id=PICK_AUTO_BACKUP_SRC_USER,
+        user_label="👤 انتخاب کاربر (پی‌وی)",
+    )
+
+
+def build_auto_backup_dest_picker_keyboard() -> ReplyKeyboardMarkup:
+    """کیبورد انتخابگر بومی مقصد بکاپ خودکار (کانال، گروه یا مسیر ذخیره پیش‌فرض)."""
+    rows = [
+        [
+            KeyboardButton(
+                "📢 انتخاب کانال",
+                request_chat=KeyboardButtonRequestChat(
+                    request_id=PICK_AUTO_BACKUP_DST_CHANNEL,
+                    chat_is_channel=True,
+                    request_title=True,
+                    request_username=True,
+                ),
+            ),
+            KeyboardButton(
+                "👥 انتخاب گروه",
+                request_chat=KeyboardButtonRequestChat(
+                    request_id=PICK_AUTO_BACKUP_DST_GROUP,
+                    chat_is_channel=False,
+                    request_title=True,
+                    request_username=True,
+                ),
+            ),
+        ],
+        [KeyboardButton(AB_DEFAULT_DEST_TEXT)],
+        [KeyboardButton(PICK_CANCEL_TEXT)],
+    ]
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        one_time_keyboard=False,
+        is_persistent=True,
     )
 
 

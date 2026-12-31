@@ -122,6 +122,13 @@ from core.security import (
     check_rate_limit,
     hash_phone,
 )
+from bot.auto_backup_panel import (
+    VIP_ONLY_ALERT_TEXT,
+    cb_auto_backup,
+    clear_auto_backup_fsm,
+    finalize_ab_destination,
+    render_interval_picker,
+)
 from bot.help_panel import cb_help, cmd_help, cb_help_nav, inline_help
 from bot.inline_games import (
     INLINE_GAME_FILTER_PATTERN,
@@ -349,6 +356,11 @@ _TRANSIENT_FSM_KEYS: tuple[str, ...] = (
     "user_msg_text",
     "joiner_picker_open",
     "storage_picker_open",
+    "awaiting_ab_src",
+    "awaiting_ab_dest",
+    "ab_picker_open",
+    "ab_wizard",
+    "ab_edit_dest_id",
 )
 
 
@@ -362,11 +374,13 @@ def _has_active_picker_or_awaiting(ud: dict | None) -> bool:
             "storage_picker_open",
             "mon_picker_open",
             "fwd_picker_open",
+            "ab_picker_open",
             "mon_source_ref",
             "mon_source_title",
             "mon_source_info",
             "fwd",
             "fwd_pending_join",
+            "ab_wizard",
         )
     ):
         return True
@@ -382,7 +396,13 @@ async def _dismiss_joiner_picker_if_open(
         return False
     was_open = any(
         ud.pop(k, None)
-        for k in ("joiner_picker_open", "storage_picker_open", "mon_picker_open", "fwd_picker_open")
+        for k in (
+            "joiner_picker_open",
+            "storage_picker_open",
+            "mon_picker_open",
+            "fwd_picker_open",
+            "ab_picker_open",
+        )
     )
     if was_open:
         from bot.chat_picker import dismiss_reply_picker
@@ -1331,6 +1351,9 @@ async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAUL
     msg = getattr(update, "effective_message", None) or getattr(update, "message", None)
     if msg is None:
         return
+    chat_obj = getattr(update, "effective_chat", None) or getattr(msg, "chat", None)
+    if chat_obj is not None and getattr(chat_obj, "type", "private") != "private":
+        return
 
     chat_shared = getattr(msg, "chat_shared", None)
     users_shared = getattr(msg, "users_shared", None)
@@ -1338,7 +1361,10 @@ async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAUL
         return
 
     from telegram import InlineKeyboardMarkup, ReplyKeyboardRemove
+    from telethon.tl import types as tl_types
     from bot.chat_picker import (
+        AB_DST_PICKER_REQUEST_IDS,
+        AB_SRC_PICKER_REQUEST_IDS,
         ALL_PICKER_REQUEST_IDS,
         FWD_DST_PICKER_REQUEST_IDS,
         FWD_SRC_PICKER_REQUEST_IDS,
@@ -1680,6 +1706,130 @@ async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAUL
             str(target_title),
             remove_reply_kb=True,
         )
+        return
+
+    # ── ۴) مبدأ بکاپ خودکار VIP (فقط پی‌وی یا کانال — بدون گروه) ──
+    if req_id in AB_SRC_PICKER_REQUEST_IDS:
+        if not isinstance(ud, dict) or not ud.get("awaiting_ab_src"):
+            if isinstance(ud, dict):
+                ud.pop("ab_picker_open", None)
+            await msg.reply_text(
+                "⏱ این انتخاب منقضی شده است؛ دوباره از بخش «💾 بکاپ خودکار» اقدام کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        if not db.is_active_vip(user):
+            clear_auto_backup_fsm(ud)
+            await msg.reply_text(VIP_ONLY_ALERT_TEXT, reply_markup=ReplyKeyboardRemove())
+            menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+            await msg.reply_text(menu_text, parse_mode="HTML", reply_markup=menu_kb, disable_web_page_preview=True)
+            return
+
+        client = client_manager.active_clients.get(user["id"]) or await client_manager.get_client(user["id"])
+        if not client:
+            clear_auto_backup_fsm(ud)
+            await msg.reply_text(
+                "⚠️ اکانت سلف‌باتت متصل نیست؛ اول اکانت را وصل کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+            await msg.reply_text(menu_text, parse_mode="HTML", reply_markup=menu_kb, disable_web_page_preview=True)
+            return
+
+        if shared_user is not None:
+            ok, entity, target_id, target_title, err_msg = await resolve_shared_user_destination(
+                client, shared_user
+            )
+        else:
+            ok, entity, target_id, target_title, err_msg = await resolve_shared_chat_with_entity(
+                client, chat_shared
+            )
+
+        if not ok or entity is None or target_id is None:
+            await msg.reply_text(
+                f"{err_msg}\n\nمی‌توانی پی‌وی یا کانال دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
+            )
+            return
+
+        if isinstance(entity, tl_types.Chat) or bool(getattr(entity, "megagroup", False)):
+            await msg.reply_text(
+                "❌ بکاپ خودکار فقط برای پی‌وی و کانال‌هاست؛ گروه‌ها پشتیبانی نمی‌شوند.\n"
+                "لطفاً یک کاربر یا کانال انتخاب کن یا «❌ انصراف» را بزن."
+            )
+            return
+
+        existing_sched = await db.get_auto_backup_schedule_by_source(user["id"], int(target_id))
+        if existing_sched is not None:
+            await msg.reply_text(
+                "⚠️ برای این مبدأ قبلاً بکاپ خودکار ثبت شده است.\n"
+                "مبدأ دیگری انتخاب کن یا «❌ انصراف» را بزن."
+            )
+            return
+
+        ud.pop("awaiting_ab_src", None)
+        ud.pop("ab_picker_open", None)
+        ud["ab_wizard"] = {
+            "mode": "create",
+            "source_chat_id": int(target_id),
+            "source_title": str(target_title)[:255],
+            "interval_hours": 24,
+            "filters": db.normalize_auto_backup_filters(None),
+        }
+        await msg.reply_text(
+            f"✅ <b>مبدأ بکاپ انتخاب شد:</b> \u2068{html.escape(str(target_title))}\u2069 (<code>{int(target_id)}</code>)",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        i_txt, i_kb = render_interval_picker(str(target_title))
+        await msg.reply_text(
+            i_txt,
+            parse_mode="HTML",
+            reply_markup=i_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
+    # ── ۵) مقصد بکاپ خودکار VIP (کانال یا گروه) ──
+    if req_id in AB_DST_PICKER_REQUEST_IDS:
+        if not isinstance(ud, dict) or not ud.get("awaiting_ab_dest"):
+            if isinstance(ud, dict):
+                ud.pop("ab_picker_open", None)
+            await msg.reply_text(
+                "⏱ این انتخاب منقضی شده است؛ دوباره از بخش «💾 بکاپ خودکار» اقدام کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        if not db.is_active_vip(user):
+            clear_auto_backup_fsm(ud)
+            await msg.reply_text(VIP_ONLY_ALERT_TEXT, reply_markup=ReplyKeyboardRemove())
+            menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+            await msg.reply_text(menu_text, parse_mode="HTML", reply_markup=menu_kb, disable_web_page_preview=True)
+            return
+
+        client = client_manager.active_clients.get(user["id"]) or await client_manager.get_client(user["id"])
+        if not client:
+            clear_auto_backup_fsm(ud)
+            await msg.reply_text(
+                "⚠️ اکانت سلف‌باتت متصل نیست؛ اول اکانت را وصل کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+            await msg.reply_text(menu_text, parse_mode="HTML", reply_markup=menu_kb, disable_web_page_preview=True)
+            return
+
+        ok, entity, target_id, target_title, err_msg = await resolve_shared_chat_with_entity(
+            client, chat_shared
+        )
+        if not ok or entity is None or target_id is None:
+            await msg.reply_text(
+                f"{err_msg}\n\nمی‌توانی چت دیگری انتخاب کنی، «💾 مسیر ذخیره پیش‌فرض» یا «❌ انصراف» را بزنی.",
+            )
+            return
+
+        await finalize_ab_destination(msg, context, user, int(target_id), str(target_title))
+        return
 
 
 # ═══════════════════════════════════
@@ -1999,7 +2149,7 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     بر اساس state در user_data تصمیم می‌گیره
     """
     from telegram import ReplyKeyboardRemove
-    from bot.chat_picker import PICK_CANCEL_ALL_TEXTS
+    from bot.chat_picker import AB_DEFAULT_DEST_TEXT, PICK_CANCEL_ALL_TEXTS
 
     raw_msg_text = (getattr(getattr(update, "message", None), "text", None) or "").strip()
     if raw_msg_text in PICK_CANCEL_ALL_TEXTS:
@@ -2052,6 +2202,34 @@ async def handle_text_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 parse_mode="HTML",
                 reply_markup=menu_kb,
                 disable_web_page_preview=True,
+            )
+        return
+
+    if raw_msg_text == AB_DEFAULT_DEST_TEXT:
+        ud = getattr(context, "user_data", None)
+        if isinstance(ud, dict) and ud.get("awaiting_ab_dest"):
+            user = await get_or_create_user(update)
+            if not db.is_active_vip(user):
+                clear_auto_backup_fsm(ud)
+                if getattr(update, "message", None) is not None:
+                    await update.message.reply_text(VIP_ONLY_ALERT_TEXT, reply_markup=ReplyKeyboardRemove())
+                    menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+                    await update.message.reply_text(
+                        menu_text, parse_mode="HTML", reply_markup=menu_kb, disable_web_page_preview=True
+                    )
+                return
+            await finalize_ab_destination(
+                update.message,
+                context,
+                user,
+                None,
+                "مسیر ذخیره پیش‌فرض",
+            )
+            return
+        if getattr(update, "message", None) is not None:
+            await update.message.reply_text(
+                "⏱ این انتخاب منقضی شده است.",
+                reply_markup=ReplyKeyboardRemove(),
             )
         return
 
@@ -3133,6 +3311,8 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("mon_source_info", None)
                 context.user_data.pop("mon_picker_open", None)
                 context.user_data.pop("mon_back_cb", None)
+            if cb and not (cb.data or "").startswith("ab:"):
+                clear_auto_backup_fsm(context.user_data)
 
     tg_user = update.effective_user
     if not tg_user or is_admin_id(tg_user.id):
@@ -3324,6 +3504,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_inline_games, pattern=r"^gm:"))
     app.add_handler(CallbackQueryHandler(cb_betting_games, pattern=r"^bet:"))
     app.add_handler(CallbackQueryHandler(cb_dice_arcade, pattern=r"^da:"))
+    app.add_handler(CallbackQueryHandler(cb_auto_backup, pattern=r"^ab:"))
     app.add_handler(CallbackQueryHandler(cb_whisper_read, pattern=r"^wh:read:"))
     app.add_handler(CallbackQueryHandler(cb_whisper_snoop, pattern=r"^wh:snoop:"))
     app.add_handler(CallbackQueryHandler(cb_whisper_legacy, pattern=r"^wh:r:"))

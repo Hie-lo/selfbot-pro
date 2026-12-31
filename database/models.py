@@ -1053,3 +1053,55 @@ class ChannelMissionClaim(Base):
     claimed_at_utc: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
+
+
+class AutoBackupSchedule(Base):
+    __tablename__ = "auto_backup_schedules"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "source_chat_id", name="uq_auto_backup_owner_src"),
+        Index("idx_auto_backup_due", "is_active", "next_run_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    source_chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_title: Mapped[str] = mapped_column(
+        String(255), default="", server_default="", nullable=False
+    )
+    dest_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    dest_title: Mapped[str] = mapped_column(
+        String(255), default="", server_default="", nullable=False
+    )
+    interval_hours: Mapped[int] = mapped_column(
+        Integer, default=24, server_default="24", nullable=False
+    )
+    filters_json: Mapped[dict] = mapped_column(
+        JSONEncodedText(dict),
+        default=lambda: {
+            "text": True,
+            "photos": False,
+            "videos": False,
+            "gifs": False,
+            "stickers": False,
+        },
+        nullable=False,
+    )
+    last_msg_id: Mapped[int] = mapped_column(
+        BigInteger, default=0, server_default="0", nullable=False
+    )
+    next_run_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="1", nullable=False
+    )
+    fail_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )

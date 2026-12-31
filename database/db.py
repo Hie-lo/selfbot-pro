@@ -54,6 +54,7 @@ from database.models import (
     AiMemory,
     AiProfile,
     AuditLog,
+    AutoBackupSchedule,
     AutoResponseRule,
     Banner,
     Base,
@@ -375,6 +376,18 @@ async def init_db() -> None:
             sa_text(
                 "CREATE INDEX IF NOT EXISTS idx_whisper_messages_status_cat "
                 "ON whisper_messages(status, read_at, created_at)"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_auto_backup_owner_src "
+                "ON auto_backup_schedules(owner_id, source_chat_id)"
+            )
+        )
+        await conn.execute(
+            sa_text(
+                "CREATE INDEX IF NOT EXISTS idx_auto_backup_due "
+                "ON auto_backup_schedules(is_active, next_run_at)"
             )
         )
 
@@ -6969,3 +6982,364 @@ async def list_user_storage_target_ids(user_id: int) -> set[int]:
             )
         )
         return {int(tid) for tid in res.scalars().all() if tid is not None}
+
+
+# ═══════ VIP Scheduled Auto-Backup (Phase 33B) ═══════
+
+AUTO_BACKUP_MAX_ACTIVE: int = 3
+AUTO_BACKUP_VALID_INTERVALS: tuple[int, ...] = (24, 72, 168)
+_AB_FILTER_KEYS: tuple[str, ...] = ("text", "photos", "videos", "gifs", "stickers")
+_AB_UNSET = object()
+
+
+def is_active_vip(user: dict | None, *, now_utc: datetime | None = None) -> bool:
+    """آیا کاربر اشتراک فعال در سطح ویژه (VIP) یا دسترسی ادمین دارد؟"""
+    if not user or bool(user.get("is_banned")) or not bool(user.get("is_active", True)):
+        return False
+    if ADMIN_TELEGRAM_ID and int(user.get("telegram_id") or 0) == int(ADMIN_TELEGRAM_ID):
+        return True
+    if not is_paid_subscriber(user, now_utc=now_utc):
+        return False
+    tier = str(user.get("tier_slug") or "").strip().lower()
+    plan = str(user.get("plan") or "").strip().lower()
+    return tier == "vip" or plan == "vip"
+
+
+def normalize_auto_backup_filters(raw: dict | None) -> dict[str, bool]:
+    """نرمال‌سازی امن فلگ‌های فیلتر بکاپ خودکار."""
+    src = raw if isinstance(raw, dict) else {}
+    out = {
+        "text": bool(src.get("text", True)),
+        "photos": bool(src.get("photos", False)),
+        "videos": bool(src.get("videos", False)),
+        "gifs": bool(src.get("gifs", False)),
+        "stickers": bool(src.get("stickers", False)),
+    }
+    if not any(out.values()):
+        out["text"] = True
+    return out
+
+
+def _auto_backup_to_dict(obj: AutoBackupSchedule | None) -> dict | None:
+    d = row_to_dict(obj)
+    if d is None:
+        return None
+    d["filters_json"] = normalize_auto_backup_filters(d.get("filters_json"))
+    d["is_active"] = bool(d.get("is_active", True))
+    d["fail_count"] = int(d.get("fail_count") or 0)
+    d["last_msg_id"] = int(d.get("last_msg_id") or 0)
+    d["interval_hours"] = int(d.get("interval_hours") or 24)
+    return d
+
+
+async def list_auto_backup_schedules(owner_id: int) -> list[dict]:
+    """فهرست زمان‌بندی‌های بکاپ خودکار یک کاربر."""
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule)
+            .where(AutoBackupSchedule.owner_id == int(owner_id))
+            .order_by(AutoBackupSchedule.id.asc())
+        )
+        return [_auto_backup_to_dict(row) for row in res.scalars().all()]
+
+
+async def count_active_auto_backup_schedules(owner_id: int) -> int:
+    """شمارش زمان‌بندی‌های فعال کاربر (سقف ۳ مورد)."""
+    async with _session() as s:
+        val = await s.scalar(
+            select(func.count(AutoBackupSchedule.id)).where(
+                AutoBackupSchedule.owner_id == int(owner_id),
+                AutoBackupSchedule.is_active.is_(True),
+            )
+        )
+        return int(val or 0)
+
+
+async def get_auto_backup_schedule(
+    schedule_id: int,
+    *,
+    owner_id: int | None = None,
+) -> dict | None:
+    """دریافت یک زمان‌بندی بکاپ خودکار (با بررسی اختیاری مالک)."""
+    conds = [AutoBackupSchedule.id == int(schedule_id)]
+    if owner_id is not None:
+        conds.append(AutoBackupSchedule.owner_id == int(owner_id))
+    async with _session() as s:
+        res = await s.execute(select(AutoBackupSchedule).where(*conds))
+        return _auto_backup_to_dict(res.scalar_one_or_none())
+
+
+async def get_auto_backup_schedule_by_source(
+    owner_id: int,
+    source_chat_id: int,
+) -> dict | None:
+    """جست‌وجوی زمان‌بندی بکاپ براساس مبدأ برای جلوگیری از ثبت تکراری."""
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule).where(
+                AutoBackupSchedule.owner_id == int(owner_id),
+                AutoBackupSchedule.source_chat_id == int(source_chat_id),
+            )
+        )
+        return _auto_backup_to_dict(res.scalar_one_or_none())
+
+
+async def create_auto_backup_schedule(
+    owner_id: int,
+    *,
+    source_chat_id: int,
+    source_title: str,
+    dest_chat_id: int | None = None,
+    dest_title: str = "",
+    interval_hours: int = 24,
+    filters: dict | None = None,
+    next_run_at: datetime | None = None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """ایجاد زمان‌بندی جدید بکاپ خودکار با اعمال سقف ۳ تایی و جلوگیری از تکرار/حلقه."""
+    uid = int(owner_id)
+    src_id = int(source_chat_id)
+    dst_id = int(dest_chat_id) if dest_chat_id is not None else None
+    hrs = int(interval_hours)
+    if hrs not in AUTO_BACKUP_VALID_INTERVALS:
+        raise ValueError("invalid_interval")
+    if dst_id is not None and dst_id == src_id:
+        raise ValueError("same_source_and_dest")
+
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    nxt = (now + timedelta(hours=hrs)) if next_run_at is None else _as_utc_dt(next_run_at)
+    norm_filters = normalize_auto_backup_filters(filters)
+
+    try:
+        async with _session() as s:
+            existing = await s.scalar(
+                select(AutoBackupSchedule.id).where(
+                    AutoBackupSchedule.owner_id == uid,
+                    AutoBackupSchedule.source_chat_id == src_id,
+                )
+            )
+            if existing is not None:
+                raise ValueError("duplicate_source")
+
+            active_cnt = int(
+                await s.scalar(
+                    select(func.count(AutoBackupSchedule.id)).where(
+                        AutoBackupSchedule.owner_id == uid,
+                        AutoBackupSchedule.is_active.is_(True),
+                    )
+                )
+                or 0
+            )
+            if active_cnt >= AUTO_BACKUP_MAX_ACTIVE:
+                raise ValueError("max_active_schedules")
+
+            row = AutoBackupSchedule(
+                owner_id=uid,
+                source_chat_id=src_id,
+                source_title=str(source_title or src_id)[:255],
+                dest_chat_id=dst_id,
+                dest_title=str(dest_title or "")[:255],
+                interval_hours=hrs,
+                filters_json=norm_filters,
+                last_msg_id=0,
+                next_run_at=nxt,
+                last_run_at=None,
+                is_active=True,
+                fail_count=0,
+                last_error=None,
+                created_at=now,
+            )
+            s.add(row)
+            await s.flush()
+            return _auto_backup_to_dict(row)
+    except IntegrityError as exc:
+        raise ValueError("duplicate_source") from exc
+
+
+async def update_auto_backup_schedule(
+    schedule_id: int,
+    owner_id: int,
+    *,
+    dest_chat_id: int | None | object = _AB_UNSET,
+    dest_title: str | object = _AB_UNSET,
+    interval_hours: int | object = _AB_UNSET,
+    filters: dict | object = _AB_UNSET,
+    is_active: bool | object = _AB_UNSET,
+    now_utc: datetime | None = None,
+) -> dict | None:
+    """به‌روزرسانی فیلدهای مجاز یک زمان‌بندی بکاپ خودکار با حفظ محدودیت‌ها."""
+    uid = int(owner_id)
+    sid = int(schedule_id)
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule).where(
+                AutoBackupSchedule.id == sid,
+                AutoBackupSchedule.owner_id == uid,
+            )
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return None
+
+        if dest_chat_id is not _AB_UNSET:
+            new_dst = int(dest_chat_id) if dest_chat_id is not None else None
+            if new_dst is not None and new_dst == int(row.source_chat_id):
+                raise ValueError("same_source_and_dest")
+            row.dest_chat_id = new_dst
+        if dest_title is not _AB_UNSET:
+            row.dest_title = str(dest_title or "")[:255]
+        if interval_hours is not _AB_UNSET:
+            hrs = int(interval_hours)
+            if hrs not in AUTO_BACKUP_VALID_INTERVALS:
+                raise ValueError("invalid_interval")
+            row.interval_hours = hrs
+            base_t = _as_utc_dt(row.last_run_at) if row.last_run_at else now
+            cand_next = base_t + timedelta(hours=hrs)
+            row.next_run_at = cand_next if cand_next > now else (now + timedelta(hours=hrs))
+        if filters is not _AB_UNSET:
+            row.filters_json = normalize_auto_backup_filters(
+                filters if isinstance(filters, dict) else None
+            )
+        if is_active is not _AB_UNSET:
+            want_active = bool(is_active)
+            if want_active and not bool(row.is_active):
+                active_cnt = int(
+                    await s.scalar(
+                        select(func.count(AutoBackupSchedule.id)).where(
+                            AutoBackupSchedule.owner_id == uid,
+                            AutoBackupSchedule.is_active.is_(True),
+                        )
+                    )
+                    or 0
+                )
+                if active_cnt >= AUTO_BACKUP_MAX_ACTIVE:
+                    raise ValueError("max_active_schedules")
+                row.fail_count = 0
+                row.last_error = None
+                if _as_utc_dt(row.next_run_at) <= now:
+                    row.next_run_at = now + timedelta(hours=int(row.interval_hours or 24))
+            row.is_active = want_active
+        await s.flush()
+        return _auto_backup_to_dict(row)
+
+
+async def delete_auto_backup_schedule(schedule_id: int, owner_id: int) -> bool:
+    """حذف یک زمان‌بندی بکاپ خودکار."""
+    async with _session() as s:
+        res = await s.execute(
+            delete(AutoBackupSchedule).where(
+                AutoBackupSchedule.id == int(schedule_id),
+                AutoBackupSchedule.owner_id == int(owner_id),
+            )
+        )
+        return int(res.rowcount or 0) > 0
+
+
+async def list_due_auto_backup_schedules(
+    *,
+    now_utc: datetime | None = None,
+    limit: int = 20,
+) -> list[dict]:
+    """فهرست زمان‌بندی‌های فعال سررسیدشده برای اجرا توسط صف پس‌زمینه."""
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule)
+            .where(
+                AutoBackupSchedule.is_active.is_(True),
+                AutoBackupSchedule.next_run_at <= now,
+            )
+            .order_by(AutoBackupSchedule.next_run_at.asc(), AutoBackupSchedule.id.asc())
+            .limit(max(1, int(limit)))
+        )
+        return [_auto_backup_to_dict(row) for row in res.scalars().all()]
+
+
+async def mark_auto_backup_run_success(
+    schedule_id: int,
+    *,
+    last_msg_id: int,
+    next_run_at: datetime,
+    run_at: datetime | None = None,
+) -> None:
+    """ثبت اجرای موفق و پیش‌برد نشانگر پیام (`last_msg_id`) پس از تحویل کامل."""
+    now = utcnow() if run_at is None else _as_utc_dt(run_at)
+    nxt = _as_utc_dt(next_run_at)
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule).where(AutoBackupSchedule.id == int(schedule_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return
+        row.last_msg_id = max(int(row.last_msg_id or 0), int(last_msg_id or 0))
+        row.last_run_at = now
+        row.next_run_at = nxt
+        row.fail_count = 0
+        row.last_error = None
+
+
+async def mark_auto_backup_no_new_messages(
+    schedule_id: int,
+    *,
+    next_run_at: datetime,
+    last_msg_id: int | None = None,
+    run_at: datetime | None = None,
+) -> None:
+    """پیش‌برد بی‌صدای نوبت بعدی در حالت بدون پیام جدید مطابق فیلترها."""
+    now = utcnow() if run_at is None else _as_utc_dt(run_at)
+    nxt = _as_utc_dt(next_run_at)
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule).where(AutoBackupSchedule.id == int(schedule_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return
+        if last_msg_id is not None:
+            row.last_msg_id = max(int(row.last_msg_id or 0), int(last_msg_id))
+        row.last_run_at = now
+        row.next_run_at = nxt
+        row.fail_count = 0
+        row.last_error = None
+
+
+async def mark_auto_backup_run_failure(
+    schedule_id: int,
+    *,
+    error_text: str,
+    next_run_at: datetime | None = None,
+    pause_on_threshold: int = 3,
+    now_utc: datetime | None = None,
+) -> dict:
+    """ثبت خطا و توقف خودکار زمان‌بندی در رسیدن خطاهای متوالی به سقف مجاز."""
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(AutoBackupSchedule).where(AutoBackupSchedule.id == int(schedule_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return {"fail_count": 0, "paused": False}
+        new_cnt = int(row.fail_count or 0) + 1
+        row.fail_count = new_cnt
+        row.last_error = str(error_text or "error")[:250]
+        paused = new_cnt >= int(pause_on_threshold)
+        if paused:
+            row.is_active = False
+        elif next_run_at is not None:
+            row.next_run_at = _as_utc_dt(next_run_at)
+        else:
+            row.next_run_at = now + timedelta(minutes=15)
+        return {"fail_count": new_cnt, "paused": paused}
+
+
+async def pause_auto_backup_schedule_vip_expired(schedule_id: int) -> None:
+    """توقف بی‌صدای زمان‌بندی در صورت اتمام اشتراک VIP کاربر."""
+    async with _session() as s:
+        await s.execute(
+            update(AutoBackupSchedule)
+            .where(AutoBackupSchedule.id == int(schedule_id))
+            .values(is_active=False)
+        )
