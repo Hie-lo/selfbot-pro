@@ -35,15 +35,24 @@ JOINER_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
     PICK_JOINER_GROUP_REQ_ID,
 })
 
+PICK_STORAGE_CHANNEL_REQ_ID = 3203
+PICK_STORAGE_GROUP_REQ_ID = 3204
+STORAGE_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
+    PICK_STORAGE_CHANNEL_REQ_ID,
+    PICK_STORAGE_GROUP_REQ_ID,
+})
+
 PICK_MON_SRC_CHANNEL = 2601
 PICK_MON_SRC_GROUP = 2602
 PICK_MON_SRC_BOT = 2603
+PICK_MON_SRC_USER = 3211
 PICK_MON_DST_CHANNEL = 2604
 PICK_MON_DST_GROUP = 2605
 MON_SRC_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
     PICK_MON_SRC_CHANNEL,
     PICK_MON_SRC_GROUP,
     PICK_MON_SRC_BOT,
+    PICK_MON_SRC_USER,
 })
 MON_DST_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
     PICK_MON_DST_CHANNEL,
@@ -67,6 +76,7 @@ FWD_DST_PICKER_REQUEST_IDS: frozenset[int] = frozenset({
 
 ALL_PICKER_REQUEST_IDS: frozenset[int] = (
     JOINER_PICKER_REQUEST_IDS
+    | STORAGE_PICKER_REQUEST_IDS
     | MON_SRC_PICKER_REQUEST_IDS
     | MON_DST_PICKER_REQUEST_IDS
     | FWD_SRC_PICKER_REQUEST_IDS
@@ -135,6 +145,7 @@ def build_chat_picker_keyboard(
                 user_label,
                 request_users=KeyboardButtonRequestUsers(
                     request_id=int(user_req_id),
+                    max_quantity=1,
                     request_name=True,
                     request_username=True,
                 ),
@@ -159,11 +170,20 @@ def build_joiner_dest_picker_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def build_storage_dest_picker_keyboard() -> ReplyKeyboardMarkup:
+    """کیبورد انتخابگر بومی کانال/گروه برای مسیر ذخیره‌سازی."""
+    return build_chat_picker_keyboard(
+        channel_req_id=PICK_STORAGE_CHANNEL_REQ_ID,
+        group_req_id=PICK_STORAGE_GROUP_REQ_ID,
+    )
+
+
 def build_monitor_source_picker_keyboard() -> ReplyKeyboardMarkup:
-    """کیبورد انتخابگر بومی مبدأ مانیتور (کانال، گروه یا ربات)."""
+    """کیبورد انتخابگر بومی مبدأ مانیتور (کانال، گروه، ربات یا کاربر)."""
     return build_chat_picker_keyboard(
         channel_req_id=PICK_MON_SRC_CHANNEL,
         group_req_id=PICK_MON_SRC_GROUP,
+        user_req_id=PICK_MON_SRC_USER,
         bot_req_id=PICK_MON_SRC_BOT,
     )
 

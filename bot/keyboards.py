@@ -4,8 +4,87 @@
 
 from typing import AbstractSet
 
-from telegram import InlineKeyboardMarkup
+from telegram import (
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestChat,
+    KeyboardButtonRequestUsers,
+    ReplyKeyboardMarkup,
+)
 from bot.ui_theme import styled_button
+
+
+def native_picker_kb(
+    channel_req_id: int | None = None,
+    group_req_id: int | None = None,
+    user_req_id: int | None = None,
+    *,
+    bot_req_id: int | None = None,
+    one_time_keyboard: bool = True,
+) -> ReplyKeyboardMarkup:
+    """کیبورد بومی انتخاب کانال، گروه و کاربر/ربات با دکمه‌ی انصراف."""
+    rows: list[list[KeyboardButton]] = []
+    chat_row: list[KeyboardButton] = []
+    if channel_req_id is not None:
+        chat_row.append(
+            KeyboardButton(
+                "📢 انتخاب کانال",
+                request_chat=KeyboardButtonRequestChat(
+                    request_id=int(channel_req_id),
+                    chat_is_channel=True,
+                    request_title=True,
+                    request_username=True,
+                ),
+            )
+        )
+    if group_req_id is not None:
+        chat_row.append(
+            KeyboardButton(
+                "👥 انتخاب گروه",
+                request_chat=KeyboardButtonRequestChat(
+                    request_id=int(group_req_id),
+                    chat_is_channel=False,
+                    request_title=True,
+                    request_username=True,
+                ),
+            )
+        )
+    if chat_row:
+        rows.append(chat_row)
+    user_row: list[KeyboardButton] = []
+    if bot_req_id is not None:
+        user_row.append(
+            KeyboardButton(
+                "🤖 انتخاب ربات",
+                request_users=KeyboardButtonRequestUsers(
+                    request_id=int(bot_req_id),
+                    user_is_bot=True,
+                    max_quantity=1,
+                    request_name=True,
+                    request_username=True,
+                ),
+            )
+        )
+    if user_req_id is not None:
+        user_row.append(
+            KeyboardButton(
+                "👤 انتخاب کاربر",
+                request_users=KeyboardButtonRequestUsers(
+                    request_id=int(user_req_id),
+                    max_quantity=1,
+                    request_name=True,
+                    request_username=True,
+                ),
+            )
+        )
+    if user_row:
+        rows.append(user_row)
+    rows.append([KeyboardButton("❌ انصراف")])
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        one_time_keyboard=one_time_keyboard,
+    )
 
 
 # ═══════ منوی اصلی ═══════

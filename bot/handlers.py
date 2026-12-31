@@ -347,6 +347,7 @@ _TRANSIENT_FSM_KEYS: tuple[str, ...] = (
     "user_msg_target",
     "user_msg_text",
     "joiner_picker_open",
+    "storage_picker_open",
 )
 
 
@@ -357,6 +358,7 @@ def _has_active_picker_or_awaiting(ud: dict | None) -> bool:
         ud.get(k)
         for k in (
             "joiner_picker_open",
+            "storage_picker_open",
             "mon_picker_open",
             "fwd_picker_open",
             "mon_source_ref",
@@ -377,7 +379,10 @@ async def _dismiss_joiner_picker_if_open(
     ud = getattr(context, "user_data", None)
     if not isinstance(ud, dict):
         return False
-    was_open = any(ud.pop(k, None) for k in ("joiner_picker_open", "mon_picker_open", "fwd_picker_open"))
+    was_open = any(
+        ud.pop(k, None)
+        for k in ("joiner_picker_open", "storage_picker_open", "mon_picker_open", "fwd_picker_open")
+    )
     if was_open:
         from bot.chat_picker import dismiss_reply_picker
 
@@ -739,6 +744,14 @@ async def cb_storage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = getattr(context, "user_data", None)
     if isinstance(ud, dict):
         ud.pop("mon_back_cb", None)
+        ud.pop("awaiting_storage_target", None)
+        if ud.pop("storage_picker_open", None):
+            from bot.chat_picker import dismiss_reply_picker
+
+            _cid = getattr(getattr(query, "message", None), "chat_id", None) or (
+                update.effective_user.id if update.effective_user else None
+            )
+            await dismiss_reply_picker(getattr(context, "bot", None), _cid)
     user = await get_or_create_user(update)
     session = await db.get_session(user["id"])
     if not access.is_session_usable(session):
@@ -846,23 +859,47 @@ async def cb_storage_target_custom(update: Update, context: ContextTypes.DEFAULT
     await query.answer()  # پاسخ فوری به تلگرام برای جلوگیری از لودینگ دکمه
 
     context.user_data["awaiting_storage_target"] = feature_name
-    safe_feature = html.escape(feature_name)
+    context.user_data["storage_picker_open"] = True
+    safe_feature = html.escape(str(ALL_FEATURES.get(feature_name, feature_name)))
 
     # استفاده از HTML امن به جای Markdown
     text = (
         f"📢 <b>تنظیم مقصد برای «{safe_feature}»</b>\n\n"
-        f"آیدی عددی یا یوزرنیم مقصد را بفرستید:\n\n"
+        f"می‌توانی با دکمه‌های پایین مستقیم 📢 کانال یا 👥 گروه را انتخاب کنی،\n"
+        f"یا آیدی عددی / یوزرنیم مقصد را بفرستی:\n\n"
         f"مثال:\n"
         f"<code>-1001234567890</code>\n"
         f"<code>@my_channel</code>\n\n"
-        f"برای انصراف /cancel بزنید."
+        f"برای انصراف «❌ انصراف» را بزن یا /cancel بفرست."
     )
-    
+
     await query.edit_message_text(
         text,
         reply_markup=back_kb("storage"),
-        parse_mode="HTML"
+        parse_mode="HTML",
     )
+    _bot = getattr(context, "bot", None)
+    _chat_id = getattr(getattr(query, "message", None), "chat_id", None) or (
+        update.effective_user.id if update.effective_user else None
+    )
+    if _bot is not None and callable(getattr(_bot, "send_message", None)) and _chat_id:
+        try:
+            from bot.chat_picker import build_storage_dest_picker_keyboard
+
+            await _bot.send_message(
+                chat_id=int(_chat_id),
+                text="👇 از دکمه‌های زیر انتخاب کن یا روی «❌ انصراف» بزن:",
+                reply_markup=build_storage_dest_picker_keyboard(),
+            )
+        except Exception as exc:
+            logger.debug(f"storage picker send failed: {exc}")
+    elif getattr(query, "message", None) is not None and callable(getattr(query.message, "reply_text", None)):
+        from bot.chat_picker import build_storage_dest_picker_keyboard
+
+        await query.message.reply_text(
+            "👇 از دکمه‌های زیر انتخاب کن یا روی «❌ انصراف» بزن:",
+            reply_markup=build_storage_dest_picker_keyboard(),
+        )
 
 
 # ============================================================
@@ -1108,9 +1145,18 @@ async def handle_storage_target_input(update: Update, context: ContextTypes.DEFA
         logger.error(f"DB storage save failed: {e}")
         await update.message.reply_text("❌ خطا در ذخیره اطلاعات در دیتابیس.")
         context.user_data.pop("awaiting_storage_target", None)
+        context.user_data.pop("storage_picker_open", None)
         return
 
     context.user_data.pop("awaiting_storage_target", None)
+    was_picker = bool(context.user_data.pop("storage_picker_open", None))
+    if was_picker:
+        from telegram import ReplyKeyboardRemove
+
+        await update.message.reply_text(
+            "✅ مقصد ذخیره تنظیم شد.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
 
     await update.message.reply_text(
         f"✅ مسیر ذخیره «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
@@ -1298,6 +1344,7 @@ async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAUL
         JOINER_PICKER_REQUEST_IDS,
         MON_DST_PICKER_REQUEST_IDS,
         MON_SRC_PICKER_REQUEST_IDS,
+        STORAGE_PICKER_REQUEST_IDS,
         build_forward_dest_picker_keyboard,
         build_monitor_dest_picker_keyboard,
         resolve_shared_chat_destination,
@@ -1320,6 +1367,9 @@ async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAUL
         return
 
     user = await get_or_create_user(update)
+    if bool(user.get("is_banned")) and not is_admin_id(update.effective_user.id):
+        _clear_user_fsm_state(context)
+        return
     ud = getattr(context, "user_data", None)
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None) or getattr(msg, "chat_id", None)
 
@@ -1381,6 +1431,87 @@ async def handle_shared_chat_picker(update: Update, context: ContextTypes.DEFAUL
             j_txt,
             parse_mode="HTML",
             reply_markup=j_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
+    # ── ۱.۵) مسیر ذخیره‌سازی (📂 مسیر ذخیره) ──
+    if req_id in STORAGE_PICKER_REQUEST_IDS:
+        if not isinstance(ud, dict) or not ud.get("awaiting_storage_target"):
+            if isinstance(ud, dict):
+                ud.pop("storage_picker_open", None)
+            await msg.reply_text(
+                "⏱ این انتخاب منقضی شده است؛ اگر قصد تغییر مسیر ذخیره را داری، دوباره از بخش «📂 مسیر ذخیره» اقدام کن.",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        feature_name = str(ud.get("awaiting_storage_target") or "")
+        if not await entitlements.is_feature_allowed(user["id"], feature_name):
+            ud.pop("awaiting_storage_target", None)
+            ud.pop("storage_picker_open", None)
+            session = await db.get_session(user["id"])
+            await msg.reply_text("⛔ این بخش در دسترس نیست.", reply_markup=ReplyKeyboardRemove())
+            await msg.reply_text(
+                "منوی اصلی:",
+                reply_markup=await main_kb_for_user(
+                    update.effective_user.id, session is not None, db_user_id=user["id"]
+                ),
+            )
+            return
+
+        ok, target_id, target_title, err_msg = await resolve_shared_chat_destination(
+            user["id"], chat_shared
+        )
+        if not ok or target_id is None:
+            await msg.reply_text(
+                f"{err_msg}\n\nمی‌توانی چت دیگری انتخاب کنی یا «❌ انصراف» را بزنی.",
+                reply_markup=InlineKeyboardMarkup([
+                    [styled_button("❌ انصراف", callback_data="storage", style="danger")]
+                ]),
+            )
+            return
+
+        try:
+            await db.set_storage_target(
+                user["id"],
+                feature_name,
+                "custom",
+                int(target_id),
+                str(target_title)[:255],
+            )
+            from core.plugin_manager import get_active_plugins
+            for p in get_active_plugins(user["id"]).values():
+                if hasattr(p, "invalidate_storage_cache"):
+                    p.invalidate_storage_cache(feature_name)
+            await db.audit_log(
+                user["id"],
+                "storage_set",
+                f"{feature_name} -> {target_title} ({target_id}) [picker]",
+            )
+        except Exception as exc:
+            logger.error(f"DB storage save failed (picker): {exc}")
+            await msg.reply_text("❌ خطا در ذخیره اطلاعات در دیتابیس.", reply_markup=ReplyKeyboardRemove())
+            ud.pop("awaiting_storage_target", None)
+            ud.pop("storage_picker_open", None)
+            return
+
+        ud.pop("awaiting_storage_target", None)
+        ud.pop("storage_picker_open", None)
+        safe_title = html.escape(str(target_title))
+        safe_feature = html.escape(str(ALL_FEATURES.get(feature_name, feature_name)))
+        await msg.reply_text(
+            f"✅ مسیر ذخیره «<b>{safe_feature}</b>» با موفقیت تنظیم شد:\n\n"
+            f"📂 نام مقصد: <b>{safe_title}</b>\n"
+            f"🔖 آیدی عددی: <code>{int(target_id)}</code>",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        menu_text, menu_kb = await render_main_menu_for_user(update.effective_user, user)
+        await msg.reply_text(
+            menu_text,
+            parse_mode="HTML",
+            reply_markup=menu_kb,
             disable_web_page_preview=True,
         )
         return
@@ -2612,7 +2743,7 @@ async def cb_mon_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.edit_message_text(
         "📡 <b>اضافه کردن مسیر جدید</b>\n\n"
-        "از دکمه‌های پایین مستقیم 📢 کانال، 👥 گروه یا 🤖 ربات منبع را انتخاب کن،\n"
+        "از دکمه‌های پایین مستقیم 📢 کانال، 👥 گروه، 🤖 ربات یا 👤 کاربر منبع را انتخاب کن،\n"
         "یا یوزرنیم (<code>@channel</code> / <code>@SomeBot</code>)، لینک <code>t.me/...</code> "
         "یا آیدی عددی (<code>-100...</code>) را بفرست:\n\n"
         "برای لغو «❌ انصراف» را بزن یا /cancel بفرست.",
@@ -2990,6 +3121,9 @@ async def ban_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("awaiting_fwd_search", None)
                 context.user_data.pop("awaiting_fwd_manual", None)
                 context.user_data.pop("fwd_picker_open", None)
+            if cb and not ((cb.data or "").startswith("starget_") or (cb.data or "").startswith("storage")):
+                context.user_data.pop("awaiting_storage_target", None)
+                context.user_data.pop("storage_picker_open", None)
             if cb and not ((cb.data or "").startswith("mon") or (cb.data or "").startswith("storage_monitor") or (cb.data or "").startswith("sp:")):
                 context.user_data.pop("awaiting_mon_source", None)
                 context.user_data.pop("awaiting_mon_dest", None)
