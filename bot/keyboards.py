@@ -557,6 +557,7 @@ def admin_menu_kb(
             style="success" if free_games_no_session else "primary",
         )],
         [styled_button("♻️ ریست تنظیمات اکونومی", callback_data="ae:rst:all:adm", style="danger")],
+        [styled_button("🗄 بکاپ کامل سرور", callback_data="adm_server_snapshot", style="primary")],
         [styled_button("📊 آمار", callback_data="admin_stats")],
         [styled_button("🔙 بازگشت", callback_data="back_main")],
     ])

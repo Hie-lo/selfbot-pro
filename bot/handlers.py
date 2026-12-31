@@ -95,6 +95,7 @@ from bot.admin import (
     cb_admin_promo_set,
     cb_admin_promo_clear,
     cb_admin_promo_rw,
+    cb_admin_server_snapshot,
     handle_promo_admin_input,
     handle_reject_reason,
 )
@@ -3554,6 +3555,8 @@ def register_handlers(app: Application):
 
     # ── 4. پنل ادمین ──
     app.add_handler(CallbackQueryHandler(cb_admin, pattern="^admin$"))
+    app.add_handler(CallbackQueryHandler(cb_admin, pattern=r"^admin_back$"))
+    app.add_handler(CallbackQueryHandler(cb_admin_server_snapshot, pattern=r"^adm_server_snapshot(?::confirm)?$"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_trans_engine, pattern="^admin_toggle_trans_engine$"))
     app.add_handler(CallbackQueryHandler(cb_admin_toggle_free_games, pattern="^admin_toggle_free_games$"))
     app.add_handler(CallbackQueryHandler(cb_admin_promo_channel, pattern=r"^admin_promo_channel$"))

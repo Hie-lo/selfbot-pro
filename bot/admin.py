@@ -4,6 +4,7 @@
 
 import html
 import logging
+import time
 from datetime import datetime, timezone
 
 from telegram import InlineKeyboardMarkup, Update
@@ -21,7 +22,7 @@ from bot.keyboards import (
 )
 from bot.subscription import is_admin, check_subscription, plan_label
 from core.security import calc_plan_expiry
-from core import access, channel_missions, economy_settings, entitlements, loyalty
+from core import access, channel_missions, economy_settings, entitlements, loyalty, server_snapshot
 from bot.ui_theme import styled_button
 from database import db
 
@@ -1086,3 +1087,119 @@ async def cb_admin_antidelete_pv_notify(update: Update, context: ContextTypes.DE
         show_alert=True,
     )
     await render_admin_user(query, user["id"])
+
+
+_LAST_SNAPSHOT_MONO: float = 0.0
+
+
+async def cb_admin_server_snapshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ساخت و ارسال آرشیو کامل انتقال سرور (دیتابیس اتمیک، سشن‌ها و .env) فقط برای ادمین در پی‌وی."""
+    global _LAST_SNAPSHOT_MONO
+    query = update.callback_query
+    if not _guard(update):
+        await query.answer(t("admin_only"), show_alert=True)
+        return
+
+    chat_obj = getattr(update, "effective_chat", None) or getattr(getattr(query, "message", None), "chat", None)
+    chat_type = getattr(chat_obj, "type", None)
+    if chat_type != "private":
+        await query.answer("❌ بکاپ کامل سرور فقط در چت خصوصی ادمین مجاز است.", show_alert=True)
+        return
+
+    _clear_ae_input(context)
+    data = str(query.data or "")
+
+    if data == "adm_server_snapshot":
+        await query.answer()
+        kb = InlineKeyboardMarkup([
+            [styled_button("📦 ساخت و ارسال بکاپ کامل", callback_data="adm_server_snapshot:confirm", style="danger")],
+            [styled_button("🔙 بازگشت", callback_data="admin_back")],
+        ])
+        confirm_text = (
+            "🗄 <b>بکاپ کامل و انتقال سرور</b>\n\n"
+            "موارد داخل این آرشیو:\n"
+            "• دیتابیس اصلی با بکاپ اتمیک و بدون خطای WAL\n"
+            "• فایل‌های سشن و داده‌های ماندگار <code>data</code>\n"
+            "• فایل تنظیمات <code>.env</code> و راهنمای انتقال روی سرور جدید\n\n"
+            "⚠️ <b>هشدار امنیتی:</b> این آرشیو حاوی کلیدهای حساس <code>.env</code> و سشن‌ها است؛ آن را در اختیار دیگران قرار ندهید."
+        )
+        await query.edit_message_text(confirm_text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if data != "adm_server_snapshot:confirm":
+        await query.answer()
+        return
+
+    if server_snapshot.is_snapshot_in_flight():
+        await query.answer("⏳ ساخت بکاپ در حال انجام است؛ لطفاً صبر کنید.", show_alert=True)
+        return
+
+    now_mono = time.monotonic()
+    if _LAST_SNAPSHOT_MONO > 0 and (now_mono - _LAST_SNAPSHOT_MONO) < server_snapshot.SNAPSHOT_COOLDOWN_SECONDS:
+        rem = int(server_snapshot.SNAPSHOT_COOLDOWN_SECONDS - (now_mono - _LAST_SNAPSHOT_MONO) + 0.999)
+        await query.answer(f"⏳ برای ساخت بکاپ بعدی {rem} ثانیه صبر کنید.", show_alert=True)
+        return
+
+    await query.answer("⏳ در حال ساخت بکاپ کامل سرور…")
+    try:
+        await query.edit_message_text(
+            "⏳ <b>در حال ساخت بکاپ اتمیک سرور…</b>\n<i>لطفاً تا پایان ارسال فایل منتظر بمانید.</i>",
+            parse_mode="HTML",
+        )
+    except BadRequest:
+        pass
+
+    snap: server_snapshot.SnapshotResult | None = None
+    try:
+        snap = await server_snapshot.create_server_snapshot()
+        _LAST_SNAPSHOT_MONO = time.monotonic()
+        users_cnt = int(snap.table_counts.get("users") or 0)
+        sess_cnt = int(snap.table_counts.get("account_sessions") or 0)
+        size_mb = snap.total_bytes / (1024 * 1024)
+        env_lbl = "✅ موجود" if snap.has_env else "⚠️ ناموجود"
+        stamp_fa = server_snapshot.format_tehran_stamp(snap.created_at_utc)
+        total_parts = len(snap.parts)
+
+        for idx, part_path in enumerate(snap.parts, 1):
+            part_line = f"\n• <b>پارت:</b> <code>{idx}/{total_parts}</code>" if total_parts > 1 else ""
+            caption = (
+                "🗄 <b>بکاپ کامل انتقال سرور</b>\n\n"
+                f"• <b>تاریخ و ساعت:</b> <code>{stamp_fa}</code>{part_line}\n"
+                f"• <b>حجم کل آرشیو:</b> <code>{size_mb:.2f} MB</code> ({snap.file_count} فایل)\n"
+                f"• <b>کاربران / سشن‌ها:</b> <code>{users_cnt}</code> / <code>{sess_cnt}</code>\n"
+                f"• <b>وضعیت .env:</b> {env_lbl}\n"
+                "• <b>دستور سریع بازیابی:</b> <code>unzip -o ARCHIVE.zip -d .</code>"
+            )
+            with open(part_path, "rb") as fh:
+                await context.bot.send_document(
+                    chat_id=chat_obj.id,
+                    document=fh,
+                    filename=part_path.name,
+                    caption=caption,
+                    parse_mode="HTML",
+                    write_timeout=180,
+                    read_timeout=180,
+                )
+
+        await query.edit_message_text(
+            f"✅ <b>بکاپ کامل سرور آماده و ارسال شد</b> ({total_parts} فایل · <code>{size_mb:.2f} MB</code>).",
+            reply_markup=back_kb("admin_back"),
+            parse_mode="HTML",
+        )
+    except server_snapshot.SnapshotError as exc:
+        logger.warning(f"Server snapshot aborted: {exc}")
+        await query.edit_message_text(
+            f"❌ <b>خطا در ساخت بکاپ:</b> {html.escape(str(exc))}",
+            reply_markup=back_kb("admin_back"),
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        logger.error(f"Server snapshot failed: {type(exc).__name__}: {exc}")
+        await query.edit_message_text(
+            "❌ <b>ساخت یا ارسال بکاپ کامل با خطا مواجه شد.</b> لطفاً لاگ سرور را بررسی کنید.",
+            reply_markup=back_kb("admin_back"),
+            parse_mode="HTML",
+        )
+    finally:
+        if snap is not None:
+            snap.cleanup()
