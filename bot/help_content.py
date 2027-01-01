@@ -443,7 +443,21 @@ SECTIONS: dict[str, dict] = {
             "✍️ <b>تایپ:</b> <code>.بنویس سلام</code>\n"
             "🔁 <b>اسپم:</b> <code>.اسپم 5 سلام</code> / <code>.spam 5 hi</code> (حداکثر ۱۰۰ بار)\n"
             "🎮 <b>بازی‌ها:</b> <code>.بازی</code> · <code>.جاسوس</code> · <code>.جرات</code> / <code>.حقیقت</code> · <code>.دوز</code> · <code>.سنگ</code> / <code>.دوئل</code> · <code>.اسم فامیل</code> · <code>.مین</code>\n"
+            "🎟 <b>چالش کارت:</b> <code>.کارت</code> · <code>.بلیط</code> · <code>.کارت راهنما</code> (و «⭐ قابلیت‌های ویژه ← 🎟 چالش کارت»)\n"
             "👇 برای دیدن همه‌ی بازی‌های شرطی و قوانین اسکرو، بخش «🎲 بازی‌های شرطی و قوانین» را باز کن."
+        ),
+    },
+    "card_challenge": {
+        "title": "🎟 چالش کارت (.کارت)",
+        "parent": "fun",
+        "text": (
+            "🎟 <b>چالش کارت کاپلی و رفاقتی (.کارت / .بلیط)</b>\n\n"
+            "بازی دوطرفه و کاملاً رایگان برای شما و پارتنر یا رفیق‌تان (حتی بدون سلف‌بات برای طرف مقابل):\n\n"
+            "• <code>.کارت دعوت</code> / <code>.کارت دعوت رفاقتی</code> — ارسال دعوت‌نامه با ریپلای یا در پی‌وی\n"
+            "• <code>.کارت [یادداشت]</code> — ثبت کارت با ریپلای (باز شدن پنل آشتی ۲۴س / ۱۲س / ۶س و قفل مقصر تا بستن پرونده)\n"
+            "• <code>.بلیط [دلیل]</code> — هدیه +۱ بلیط جایزه به طرف مقابل (دوطرفه؛ کسر خودکار در <code>.کارت</code> بعدی)\n"
+            "• <code>.کارت لقب ‹نام›</code> / <code>.کارت اسم ‹نام›</code> و <code>.کارت لقب حذف</code> — تنظیم لقب سفارشی\n"
+            "• <code>.کارت لیست</code> · <code>.کارت ریست</code> (فقط مالک) · <code>.کارت پایان</code> · <code>.کارت راهنما</code>"
         ),
     },
     "betting": {
@@ -560,7 +574,7 @@ COMMANDS: list[tuple[str, str]] = [
     (".سنگ / .دوئل", "سنگ کاغذ قیچی"),
     (".اسم فامیل", "اسم فامیل گروهی"),
     (".مین", "مین‌روب شرطی"),
-    (".کارت / .بلیط ‹متن›", "دعوت، ثبت کارت و بلیط جایزه"),
+    (".کارت / .بلیط", "دعوت، بلیط، لقب، لیست، ریست و پایان"),
     ("هوش مصنوعی", ""),
     (".ai / .پرامپت ‹سوال›", "پرامپت، ویکی‌پدیا و .پرامپت جدید"),
     (".ai روشن / .ai خاموش", "پاسخ خودکار"),
@@ -638,7 +652,7 @@ MAIN_LAYOUT: list[list[str]] = [
 CHILDREN: dict[str, list[list[str]]] = {
     "fw": [["fw_cmd", "fw_panel"], ["fw_speed", "fw_cache"], ["fw_fix"]],
     "protect": [["anti_delete", "anti_edit"], ["timed", "mute"]],
-    "fun": [["betting"]],
+    "fun": [["betting", "card_challenge"]],
 }
 
 ALIASES: dict[str, str] = {
@@ -666,6 +680,8 @@ ALIASES: dict[str, str] = {
     "بنر": "banner",
     "ساعت": "clock", "ساعت کنار اسم": "clock",
     "سرگرمی": "fun", "تاس": "fun", "قلب": "fun", "بازی": "fun", "بازی‌ها": "fun",
+    "کارت": "card_challenge", "چالش کارت": "card_challenge", "بلیط": "card_challenge",
+    "کاپلی": "card_challenge", "رفاقتی": "card_challenge",
     "شرط‌بندی": "betting", "شرطبندی": "betting", "بلک‌جک": "betting", "بلکجک": "betting",
     "پنالتی": "betting", "رولت": "betting", "پل شیشه‌ای": "betting", "بالا پایین": "betting",
     "betting": "betting", "blackjack": "betting", "hilo": "betting",
@@ -848,7 +864,7 @@ _EXACT_CMD_FEATURE_MAP: dict[str, str] = {
     ".سکوت لیست": "mute_user",
     ".نجوا": "whisper",
     ".نجوا ‹متن›": "whisper",
-    ".کارت / .بلیط ‹متن›": "card_challenge",
+    ".کارت / .بلیط": "card_challenge",
 }
 
 _ADMIN_HELP_COMMANDS: tuple[tuple[str, str, str], ...] = (

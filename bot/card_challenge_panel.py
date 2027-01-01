@@ -797,3 +797,232 @@ async def stop() -> None:
             pass
         _timer_task = None
     _timer_stop_event = None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# راهنما و بخش رایگان «🎟 چالش کارت» در «⭐ قابلیت‌های ویژه» (Phase 35D)
+# ═══════════════════════════════════════════════════════════════════
+
+
+def build_card_challenge_guide_text() -> str:
+    """متن راهنمای کامل و خوانای سیستم چالش `.کارت` و `.بلیط`."""
+    return (
+        "🎟 <b>راهنمای چالش کارت کاپلی و رفاقتی (.کارت / .بلیط)</b>\n\n"
+        "یک بازی دوطرفه و کاملاً رایگان بین شما و پارتنر یا رفیق صمیمی‌تان؛ حتی اگر طرف مقابل سلف‌بات نداشته باشد!\n\n"
+        "<b>۱. شروع و مدیریت چالش (مالک):</b>\n"
+        "• <code>.کارت دعوت</code> یا <code>.کارت دعوت رفاقتی</code> — روی پیام مخاطب ریپلای بزن یا در پی‌وی بفرست.\n"
+        "• <code>.کارت لیست</code> — مشاهده چالش‌های فعال، بلیط‌ها و پرونده‌های باز.\n"
+        "• <code>.کارت ریست</code> — ریست امتیازها، استرایک‌ها و آرشیو (با حفظ لقب‌ها؛ فقط سازنده).\n"
+        "• <code>.کارت پایان [شناسه]</code> — اتمام کامل چالش.\n\n"
+        "<b>۲. ثبت کارت، بلیط جایزه و لقب (دوطرفه: مالک و پارتنر):</b>\n"
+        "• <code>.کارت [یادداشت]</code> — با ریپلای روی پیام طرف مقابل. اگر بلیط نداشته باشد پنل آشتی باز می‌شود (کارت اول ۲۴س، دوم ۱۲س، سوم+ ۶ساعت) و تا زمان بستن پرونده توسط شاکی، مقصر قفل است.\n"
+        "• <code>.بلیط [دلیل]</code> — هدیه +۱ بلیط جایزه به طرف مقابل (در پی‌وی یا ریپلای گروه؛ کول‌داون ۶۰ ثانیه). وقتی بعداً روی کسی که بلیط دارد <code>.کارت</code> بزنید ۱ بلیط کم می‌شود!\n"
+        "• <code>.کارت لقب ‹نام›</code> / <code>.کارت اسم ‹نام›</code> — انتخاب لقب دلخواه و <code>.کارت لقب حذف</code> برای بازگشت.\n"
+        "• <code>.کارت راهنما</code> — نمایش سریع همین راهنما در چت.\n\n"
+        "🛡 ۱۴ روز بدون کارت جدید = ریست خودکار استرایک‌ها!"
+    )
+
+
+def _challenge_other_side(ch: dict, viewer_tg_id: int) -> tuple[bool, int, str, int, int]:
+    is_owner = int(ch["owner_id"]) == int(viewer_tg_id)
+    other_id = int(ch["partner_id"] if is_owner else ch["owner_id"])
+    raw_name = ch.get("partner_name") if is_owner else ch.get("owner_name")
+    tg_name = _clean_plain_text(raw_name, fallback=f"کاربر {other_id}", max_len=24)
+    my_tk = int(ch.get("owner_tickets" if is_owner else "partner_tickets") or 0)
+    their_tk = int(ch.get("partner_tickets" if is_owner else "owner_tickets") or 0)
+    return is_owner, other_id, tg_name, my_tk, their_tk
+
+
+def build_special_card_home(tg_id: int, challenges: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+    """داشبورد «🎟 چالش کارت» در پی‌وی ربات برای همه کاربران بدون قفل."""
+    if not challenges:
+        text = (
+            "🎟 <b>چالش کارت کاپلی و رفاقتی</b>\n\n"
+            "📭 هنوز چالش فعال یا در انتظاری نداری!\n\n"
+            "برای شروع، در گروه یا پی‌وی روی پیام پارتنر یا رفیقت ریپلای بزن و بفرست:\n"
+            "<code>.کارت دعوت</code> یا <code>.کارت دعوت رفاقتی</code>"
+        )
+        kb = InlineKeyboardMarkup([
+            [styled_button("❓ راهنمای .کارت", callback_data="sp:cc:help", style="primary")],
+            [styled_button("🔙 بازگشت", callback_data="sp:menu")],
+        ])
+        return text, kb
+
+    lines = ["🎟 <b>داشبورد چالش کارت (.کارت / .بلیط)</b>\n"]
+    rows: list[list] = []
+    for ch in challenges:
+        cid = int(ch["id"])
+        m_emoji, m_label = mode_meta(ch.get("mode"))
+        is_owner, other_id, tg_name, my_tk, their_tk = _challenge_other_side(ch, tg_id)
+        party_lbl = format_party_label(ch, other_id)
+        tg_hint = "" if has_custom_nickname(ch, other_id) else f" (\u2068{html.escape(tg_name)}\u2069)"
+        st_fa = "فعال ✅" if ch.get("status") == "active" else "در انتظار تایید ⏳"
+        open_txt = "🔓 آزاد"
+        if ch.get("open_panel_offender_id") is not None:
+            if int(ch["open_panel_offender_id"]) == int(tg_id):
+                open_txt = "🔒 پرونده باز علیه شما"
+            else:
+                open_txt = "🛡 پرونده باز علیه طرف مقابل"
+        lines.append(
+            f"• <code>#{cid}</code> | {m_emoji} {m_label} با {party_lbl}{tg_hint} ({st_fa})\n"
+            f"  🎟 بلیط: شما <b>{my_tk}</b> — <b>{their_tk}</b> طرف مقابل | {open_txt}"
+        )
+        btn_nick = (
+            _clean_plain_text(
+                ch.get("partner_nickname") if is_owner else ch.get("owner_nickname"),
+                fallback=tg_name,
+                max_len=18,
+            )
+            if has_custom_nickname(ch, other_id)
+            else tg_name
+        )
+        rows.append([
+            styled_button(
+                f"{m_emoji} #{cid} · {btn_nick} ({my_tk}/{their_tk})",
+                callback_data=f"sp:cc:det:{cid}",
+            )
+        ])
+
+    rows.append([styled_button("❓ راهنمای .کارت", callback_data="sp:cc:help", style="primary")])
+    rows.append([styled_button("🔙 بازگشت", callback_data="sp:menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def build_special_card_detail(ch: dict, tg_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """صفحه جزئیات و مدیریت یک چالش کارت در پی‌وی ربات."""
+    cid = int(ch["id"])
+    m_emoji, m_label = mode_meta(ch.get("mode"))
+    is_owner, other_id, tg_name, my_tk, their_tk = _challenge_other_side(ch, tg_id)
+    party_lbl = format_party_label(ch, other_id)
+    my_st = int(ch.get("owner_strikes" if is_owner else "partner_strikes") or 0)
+    their_st = int(ch.get("partner_strikes" if is_owner else "owner_strikes") or 0)
+    st_fa = "فعال ✅" if ch.get("status") == "active" else "در انتظار تایید ⏳"
+
+    if ch.get("open_panel_offender_id") is not None:
+        timer_txt, _ = format_card_remaining_timer(ch.get("open_panel_deadline"))
+        who_locked = "شما" if int(ch["open_panel_offender_id"]) == int(tg_id) else party_lbl
+        panel_line = f"🔒 <b>پرونده باز:</b> علیه {who_locked} ({timer_txt})"
+    else:
+        panel_line = "🔓 <b>پرونده باز:</b> ندارد"
+
+    text = (
+        f"🎟 <b>مدیریت چالش {m_emoji} {m_label}</b> (<code>#{cid}</code>)\n\n"
+        f"👤 <b>طرف مقابل:</b> {party_lbl} (\u2068{html.escape(tg_name)}\u2069)\n"
+        f"📌 <b>وضعیت:</b> {st_fa}\n"
+        f"🎟 <b>بلیط جایزه:</b> شما <b>{my_tk}</b> — <b>{their_tk}</b> {party_lbl}\n"
+        f"⚡ <b>استرایک‌ها:</b> شما <b>{my_st}</b> — <b>{their_st}</b> {party_lbl}\n"
+        f"{panel_line}"
+    )
+
+    rows: list[list] = []
+    if is_owner and ch.get("status") == "active":
+        rows.append([styled_button("🔄 ریست چالش", callback_data=f"sp:cc:rst:{cid}", style="danger")])
+    if ch.get("status") in ("active", "pending"):
+        rows.append([styled_button("🛑 پایان چالش", callback_data=f"sp:cc:end:{cid}", style="danger")])
+    rows.append([styled_button("🔙 بازگشت", callback_data="sp:cc:home")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def handle_special_card_challenge_cb(query, tg_id: int, parts: list[str]) -> None:
+    """مسیریاب کاملاً رایگان بخش «🎟 چالش کارت» (`sp:cc:*`) درون قابلیت‌های ویژه."""
+    sub = parts[2] if len(parts) > 2 else "home"
+
+    if sub == "home":
+        await query.answer()
+        rows = await db.list_user_card_challenges(int(tg_id))
+        txt, kb = build_special_card_home(int(tg_id), rows)
+        await _safe_edit_cb_message(query, txt, kb)
+        return
+
+    if sub == "help":
+        await query.answer()
+        txt = build_card_challenge_guide_text()
+        kb = InlineKeyboardMarkup([[styled_button("🔙 بازگشت", callback_data="sp:cc:home")]])
+        await _safe_edit_cb_message(query, txt, kb)
+        return
+
+    if len(parts) < 4:
+        await query.answer("⚠️ درخواست نامعتبر است.", show_alert=True)
+        return
+    try:
+        cid = int(parts[3])
+    except ValueError:
+        await query.answer("⚠️ شناسه چالش نامعتبر است.", show_alert=True)
+        return
+
+    ch = await db.get_card_challenge_by_id(cid)
+    if not ch or int(tg_id) not in (int(ch["owner_id"]), int(ch["partner_id"])):
+        await query.answer("⛔ این چالش در دسترس نیست.", show_alert=True)
+        return
+
+    if sub == "det":
+        await query.answer()
+        txt, kb = build_special_card_detail(ch, int(tg_id))
+        await _safe_edit_cb_message(query, txt, kb)
+        return
+
+    if sub == "rst":
+        if int(ch["owner_id"]) != int(tg_id):
+            await query.answer("⛔ ریست چالش فقط توسط سازنده‌ی چالش مجاز است.", show_alert=True)
+            return
+        await query.answer()
+        party_lbl = format_party_label(ch, ch["partner_id"])
+        txt = (
+            f"⚠️ <b>تایید ریست چالش</b> (<code>#{cid}</code>)\n\n"
+            f"آیا مطمئنی می‌خواهی چالش با {party_lbl} ریست شود؟\n"
+            "• تمام بلیط‌ها، استرایک‌ها، پنل باز و آرشیو جمله‌ها پاک می‌شوند.\n"
+            "• چالش همچنان فعال می‌ماند و لقب‌های سفارشی حفظ می‌شوند."
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                styled_button("✅ تایید ریست", callback_data=f"sp:cc:rstc:{cid}", style="danger"),
+                styled_button("❌ انصراف", callback_data=f"sp:cc:det:{cid}"),
+            ]
+        ])
+        await _safe_edit_cb_message(query, txt, kb)
+        return
+
+    if sub == "rstc":
+        res = await db.reset_card_challenge(cid, int(tg_id))
+        if not res.get("ok"):
+            err = res.get("error")
+            if err == "not_owner":
+                await query.answer("⛔ فقط سازنده‌ی چالش مجاز به ریست است.", show_alert=True)
+            else:
+                await query.answer("⚠️ ریست چالش ممکن نبود.", show_alert=True)
+            return
+        party_lbl = format_party_label(res["challenge"], res["challenge"]["partner_id"])
+        txt = f"🔄 چالش با {party_lbl} ریست شد (بلیط‌ها، استرایک‌ها، پنل باز و آرشیو پاک شدند؛ لقب‌ها حفظ شدند)."
+        kb = InlineKeyboardMarkup([[styled_button("🔙 بازگشت به لیست", callback_data="sp:cc:home")]])
+        await _safe_edit_cb_message(query, txt, kb, toast="🔄 چالش ریست شد.")
+        return
+
+    if sub == "end":
+        await query.answer()
+        _, other_id, _, _, _ = _challenge_other_side(ch, int(tg_id))
+        party_lbl = format_party_label(ch, other_id)
+        txt = (
+            f"⚠️ <b>تایید پایان چالش</b> (<code>#{cid}</code>)\n\n"
+            f"آیا مطمئنی می‌خواهی چالش با {party_lbl} را ببندی؟\n"
+            "پس از پایان، امکان ثبت کارت یا بلیط تا دعوت مجدد وجود ندارد."
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                styled_button("✅ تایید پایان", callback_data=f"sp:cc:endc:{cid}", style="danger"),
+                styled_button("❌ انصراف", callback_data=f"sp:cc:det:{cid}"),
+            ]
+        ])
+        await _safe_edit_cb_message(query, txt, kb)
+        return
+
+    if sub == "endc":
+        res = await db.end_card_challenge(cid, int(tg_id))
+        if not res.get("ok"):
+            await query.answer("⚠️ بستن چالش ممکن نبود.", show_alert=True)
+            return
+        txt = f"🏁 چالش <code>#{cid}</code> با موفقیت بسته شد."
+        kb = InlineKeyboardMarkup([[styled_button("🔙 بازگشت به لیست", callback_data="sp:cc:home")]])
+        await _safe_edit_cb_message(query, txt, kb, toast="🏁 چالش بسته شد.")
+        return
+
+    await query.answer()

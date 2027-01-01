@@ -133,6 +133,12 @@ EXPECTED = {
     "callback:sp:p:5": (r"^sp:", "route_special_callbacks"),
     "callback:sp:f:5": (r"^sp:", "route_special_callbacks"),
     "callback:sp:mg:5:saved": (r"^sp:", "route_special_callbacks"),
+    "callback:sp:cc:home": (r"^sp:", "route_special_callbacks"),
+    "callback:sp:cc:det:5": (r"^sp:", "route_special_callbacks"),
+    "callback:sp:cc:rst:5": (r"^sp:", "route_special_callbacks"),
+    "callback:sp:cc:rstc:5": (r"^sp:", "route_special_callbacks"),
+    "callback:sp:cc:endc:5": (r"^sp:", "route_special_callbacks"),
+    "callback:sp:cc:help": (r"^sp:", "route_special_callbacks"),
     "text:سلام": (None, "handle_text_router"),
     "text:.ai روشن": (None, "handle_text_router"),
 }
@@ -215,6 +221,12 @@ DATA = {
     "callback:sp:p:5": "sp:p:5",
     "callback:sp:f:5": "sp:f:5",
     "callback:sp:mg:5:saved": "sp:mg:5:saved",
+    "callback:sp:cc:home": "sp:cc:home",
+    "callback:sp:cc:det:5": "sp:cc:det:5",
+    "callback:sp:cc:rst:5": "sp:cc:rst:5",
+    "callback:sp:cc:rstc:5": "sp:cc:rstc:5",
+    "callback:sp:cc:endc:5": "sp:cc:endc:5",
+    "callback:sp:cc:help": "sp:cc:help",
     "callback:sp:jn:menu": "sp:jn:menu",
 }
 

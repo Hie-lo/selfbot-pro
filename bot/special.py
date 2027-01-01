@@ -175,6 +175,7 @@ def special_home_kb(
         rows.append([styled_button("📥 فوروارد محتوا", callback_data="fwd_start", style="primary")])
     if vip_backup_ok:
         rows.append([styled_button("💾 بکاپ خودکار", callback_data="ab:list", style="primary")])
+    rows.append([styled_button("🎟 چالش کارت", callback_data="sp:cc:home", style="primary")])
 
     card_list = cards if cards is not None else []
     for i in range(0, len(card_list), 2):
@@ -631,6 +632,12 @@ async def route_special_callbacks(update: Update,
     if action == "card":
         card_key = parts[2] if len(parts) > 2 else ""
         await _handle_special_card(q, user["id"], card_key, allowed, is_admin=is_adm)
+        return
+
+    # ── چالش کارت رایگان و عمومی (`sp:cc:*`) برای همه کاربران (بدون قفل VIP/فروشگاه) ──
+    if action == "cc":
+        from bot.card_challenge_panel import handle_special_card_challenge_cb
+        await handle_special_card_challenge_cb(q, tg_id, parts)
         return
 
     # ── تنظیمات جوینر خودکار (`sp:jn:*`) ──

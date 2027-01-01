@@ -818,3 +818,166 @@ async def test_phase35c_reward_ticket_command_and_no_auto_ticket():
         assert ch4["owner_tickets"] == 1
         assert ch4["open_panel_offender_id"] is None
         assert any("کارت دوطرفه" in m["text"] and "<b>\u2068آقارضا\u2069</b>" in m["text"] for m in client_owner.sent_messages)
+
+
+@pytest.mark.asyncio
+async def test_phase35d_reset_guide_main_help_and_special_panel_dashboard():
+    await _fresh_db()
+    _PROCESSED_MSG_KEYS.clear()
+
+    from bot import handlers as bot_handlers
+    from bot import keyboards as bot_kb
+    from bot import special as sp_mod
+    from bot.help_content import SECTIONS, resolve_section
+    from telegram.ext import ApplicationHandlerStop
+
+    # 1) Main help coverage & strict CMD_ADMIN_LEN <= 3600
+    cmd_txt = SECTIONS["commands"]["text"]
+    assert len(cmd_txt) <= 3600
+    for kw in (".کارت", ".بلیط", "دعوت", "لقب", "لیست", "ریست", "پایان"):
+        assert kw in cmd_txt
+    assert resolve_section("کارت") == "card_challenge"
+    assert resolve_section("بلیط") == "card_challenge"
+    assert "ریست" in SECTIONS["card_challenge"]["text"]
+    assert ".کارت" in SECTIONS["fun"]["text"]
+
+    # Button is NOT on main /start keyboard; it IS inside Special Features menu for free users
+    main_markup = str(bot_kb.main_menu_kb(has_account=True, allowed_features={"card_challenge"}))
+    assert "sp:cc:home" not in main_markup
+    assert "sp:menu" in main_markup
+
+    # 2) Seed user + challenge with tickets, strikes, quotes, nicknames, and an open panel
+    u_owner = await db.create_user(7001, first_name="نگار")
+    cid = (await db.create_or_reinvite_card_challenge(7001, 8002, owner_name="نگار", partner_name="ماهان", mode="couple"))["challenge"]["id"]
+    await db.respond_card_challenge_invite(cid, 8002, accept=True, responder_name="ماهان")
+    await db.set_card_challenge_nickname(cid, 7001, "ماهانی")
+    await db.set_card_challenge_nickname(cid, 8002, "نگاری")
+    await db.grant_card_challenge_ticket(cid, 8002, 7001, now_utc=datetime.now(timezone.utc) - timedelta(minutes=5))
+    await db.apply_card_challenge_strike(cid, 7001, 8002, note="تاخیر", replied_text="ببخشید", now_utc=datetime.now(timezone.utc) - timedelta(minutes=2))
+    assert (await db.list_card_challenge_quotes(cid))[1] == 1
+
+    bot = _FakeBot()
+    client_owner = _FakeTelethonClient(7001, "نگار")
+    plug_owner = CardChallengePlugin(client_owner, user_id=u_owner["id"])
+    await plug_owner.start()
+
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        # 3) Partner attempting `.کارت ریست` is strictly blocked without touching DB
+        ev_partner_rst = _FakeEvent(
+            raw_text=".کارت ریست",
+            out=False,
+            chat_id=8002,
+            msg_id=901,
+            sender_id=8002,
+            sender_name="ماهان",
+            is_private=True,
+        )
+        await plug_owner._on_incoming_card_cmd(ev_partner_rst)
+        assert any("فقط توسط سازنده‌ی چالش" in r for r in ev_partner_rst.replies)
+        ch_intact = await db.get_card_challenge_by_id(cid)
+        assert ch_intact["owner_tickets"] == 1 and ch_intact["partner_strikes"] == 1
+        assert ch_intact["open_panel_offender_id"] == 8002
+
+        # 4) `.کارت راهنما` works for both partner and owner without creating any CardQuote
+        ev_help_partner = _FakeEvent(
+            raw_text=".کارت راهنما",
+            out=False,
+            chat_id=8002,
+            msg_id=902,
+            sender_id=8002,
+            sender_name="ماهان",
+            is_private=True,
+        )
+        await plug_owner._on_incoming_card_cmd(ev_help_partner)
+        assert any("راهنمای چالش کارت" in r for r in ev_help_partner.replies)
+        assert (await db.list_card_challenge_quotes(cid))[1] == 1
+
+        # 5) Owner `.کارت ریست` in PV resets tickets, strikes, open panel & quotes, preserves status & nicknames
+        ev_owner_rst = _FakeEvent(
+            raw_text=".کارت ریست",
+            out=True,
+            chat_id=8002,
+            msg_id=903,
+            sender_id=7001,
+            is_private=True,
+        )
+        await plug_owner._on_outgoing_card_cmd(ev_owner_rst)
+        assert any("ریست شد" in t and "<b>\u2068ماهانی\u2069</b>" in t and "لقب‌ها حفظ شدند" in t for t in ev_owner_rst.edits)
+        ch_rst = await db.get_card_challenge_by_id(cid)
+        assert ch_rst["status"] == "active"
+        assert ch_rst["owner_tickets"] == 0 and ch_rst["partner_tickets"] == 0
+        assert ch_rst["owner_strikes"] == 0 and ch_rst["partner_strikes"] == 0
+        assert ch_rst["open_panel_offender_id"] is None
+        assert ch_rst["owner_nickname"] == "نگاری" and ch_rst["partner_nickname"] == "ماهانی"
+        assert (await db.list_card_challenge_quotes(cid))[1] == 0
+
+    # 6) Special Features dashboard (`sp:menu` -> `sp:cc:home` -> det -> 2-step reset & 2-step end)
+    await db.grant_card_challenge_ticket(cid, 7001, 8002)
+
+    class _SpecialFakeQuery:
+        def __init__(self, data: str, uid: int) -> None:
+            self.data = data
+            self.from_user = TgUser(id=uid, first_name="نگار", is_bot=False)
+            self.message = SimpleNamespace(chat_id=uid, reply_text=self._reply_text)
+            self.answers: list[tuple[str, bool]] = []
+            self.edits: list[dict] = []
+
+        async def _reply_text(self, *args, **kwargs):
+            return None
+
+        async def answer(self, text: str = "", show_alert: bool = False):
+            self.answers.append((text, show_alert))
+
+        async def edit_message_text(self, text: str = "", **kwargs):
+            self.edits.append({"text": text, **kwargs})
+
+    # Regular free (non-VIP) user accesses sp:menu and sees `🎟 چالش کارت` (`sp:cc:home`)
+    q_menu = _SpecialFakeQuery("sp:menu", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_menu, effective_user=q_menu.from_user), SimpleNamespace(user_data={}))
+    assert "sp:cc:home" in str(q_menu.edits[-1]["reply_markup"])
+
+    q_cc = _SpecialFakeQuery("sp:cc:home", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_cc, effective_user=q_cc.from_user), SimpleNamespace(user_data={}))
+    assert "<b>\u2068ماهانی\u2069</b>" in q_cc.edits[-1]["text"]
+    assert "sp:menu" in str(q_cc.edits[-1]["reply_markup"])
+    assert "sp:cc:help" in str(q_cc.edits[-1]["reply_markup"])
+
+    # Help screen inside dashboard + back
+    q_cc_h = _SpecialFakeQuery("sp:cc:help", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_cc_h, effective_user=q_cc_h.from_user), SimpleNamespace(user_data={}))
+    assert "راهنمای چالش کارت" in q_cc_h.edits[-1]["text"]
+    assert "sp:cc:home" in str(q_cc_h.edits[-1]["reply_markup"])
+
+    # Detail -> 2-step Reset confirm
+    q_det = _SpecialFakeQuery(f"sp:cc:det:{cid}", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_det, effective_user=q_det.from_user), SimpleNamespace(user_data={}))
+    assert f"sp:cc:rst:{cid}" in str(q_det.edits[-1]["reply_markup"])
+    assert f"sp:cc:end:{cid}" in str(q_det.edits[-1]["reply_markup"])
+
+    q_rst1 = _SpecialFakeQuery(f"sp:cc:rst:{cid}", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_rst1, effective_user=q_rst1.from_user), SimpleNamespace(user_data={}))
+    assert f"sp:cc:rstc:{cid}" in str(q_rst1.edits[-1]["reply_markup"])
+    assert (await db.get_card_challenge_by_id(cid))["partner_tickets"] == 1
+
+    q_rst2 = _SpecialFakeQuery(f"sp:cc:rstc:{cid}", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_rst2, effective_user=q_rst2.from_user), SimpleNamespace(user_data={}))
+    ch_after_ui_rst = await db.get_card_challenge_by_id(cid)
+    assert ch_after_ui_rst["partner_tickets"] == 0 and ch_after_ui_rst["status"] == "active"
+
+    # Detail -> 2-step End confirm
+    q_end1 = _SpecialFakeQuery(f"sp:cc:end:{cid}", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_end1, effective_user=q_end1.from_user), SimpleNamespace(user_data={}))
+    assert f"sp:cc:endc:{cid}" in str(q_end1.edits[-1]["reply_markup"])
+
+    q_end2 = _SpecialFakeQuery(f"sp:cc:endc:{cid}", 7001)
+    await sp_mod.route_special_callbacks(SimpleNamespace(callback_query=q_end2, effective_user=q_end2.from_user), SimpleNamespace(user_data={}))
+    assert (await db.get_card_challenge_by_id(cid))["status"] == "ended"
+
+    # Banned user is blocked by ban_gate before reaching sp:cc:home
+    await db.set_user_banned(7001, True)
+    q_banned = _SpecialFakeQuery("sp:cc:home", 7001)
+    with pytest.raises(ApplicationHandlerStop):
+        await bot_handlers.ban_gate(
+            SimpleNamespace(callback_query=q_banned, inline_query=None, effective_message=None, effective_chat=None, effective_user=q_banned.from_user),
+            SimpleNamespace(user_data={}),
+        )

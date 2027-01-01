@@ -101,6 +101,7 @@ _SPECIAL_MAIN_MENU_KEYS: frozenset[str] = frozenset({
     "save_from_link",
     "sticker_convert",
     "inline_games",
+    "card_challenge",
     "panel",
 })
 

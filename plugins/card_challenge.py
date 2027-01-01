@@ -28,6 +28,7 @@ from telethon.errors import ChatSendInlineForbiddenError, ChatWriteForbiddenErro
 from telethon.tl import types as tl_types
 
 from bot.card_challenge_panel import (
+    build_card_challenge_guide_text,
     build_deduct_card_text,
     build_invite_card,
     build_open_panel_card,
@@ -52,6 +53,8 @@ _INVITE_RE = re.compile(r"^\.کارت\s+دعوت(?:\s+([\s\S]+))?$")
 _LIST_RE = re.compile(r"^\.کارت\s+لیست(?:\s+.*)?$")
 _END_RE = re.compile(r"^\.کارت\s+پایان(?:\s+([\s\S]+))?$")
 _NICK_RE = re.compile(r"^\.کارت\s+(?:لقب|اسم)(?:\s+([\s\S]*))?$")
+_RESET_RE = re.compile(r"^\.کارت\s+ریست(?:\s|$)")
+_HELP_RE = re.compile(r"^\.کارت\s+راهنما(?:\s|$)")
 
 _INLINE_TIMEOUT_SECONDS = 10.0
 _DEDUPE_MAX = 512
@@ -325,6 +328,12 @@ class CardChallengePlugin(BasePlugin):
         if _NICK_RE.match(raw):
             await self._handle_nickname(event, raw, owner_tg, owner_name, outgoing=True)
             return
+        if _RESET_RE.match(raw):
+            await self._handle_reset(event, owner_tg, owner_name, outgoing=True)
+            return
+        if _HELP_RE.match(raw):
+            await self._handle_help(event, owner_tg, outgoing=True)
+            return
 
         m = _CARD_PREFIX_RE.match(raw)
         note = (m.group(1) or "").strip() if m else ""
@@ -350,6 +359,14 @@ class CardChallengePlugin(BasePlugin):
 
         if _NICK_RE.match(raw):
             await self._handle_nickname(event, raw, owner_tg, owner_name, outgoing=False)
+            return
+
+        if _RESET_RE.match(raw):
+            await self._handle_reset(event, owner_tg, owner_name, outgoing=False)
+            return
+
+        if _HELP_RE.match(raw):
+            await self._handle_help(event, owner_tg, outgoing=False)
             return
 
         if not getattr(event, "is_reply", False):
@@ -740,6 +757,92 @@ class CardChallengePlugin(BasePlugin):
             reason=res.get("reason", ""),
         )
         await self._reply_or_edit(event, msg)
+
+    async def _handle_reset(
+        self,
+        event,
+        owner_tg: int,
+        owner_name: str,
+        *,
+        outgoing: bool,
+    ) -> None:
+        resolved = await self._resolve_pair_participants(
+            event,
+            owner_tg,
+            owner_name,
+            outgoing=outgoing,
+            group_usage_hint="💡 برای ریست چالش در گروه، روی پیام طرف مقابل ریپلای بزن و بفرست: <code>.کارت ریست</code>",
+        )
+        if resolved is None:
+            return
+        actor_id, target_id, _, _ = resolved
+        ch = await db.get_active_card_challenge_between(actor_id, target_id)
+        if ch is None:
+            if outgoing:
+                await self._reply_or_edit(event, "💡 با این کاربر چالش فعالی نداری.")
+            return
+
+        cid = int(ch["id"])
+        msg_id = int(getattr(getattr(event, "message", None), "id", None) or getattr(event, "id", 0) or 0)
+        chat_id = int(event.chat_id)
+        async with _get_challenge_lock(cid):
+            if msg_id > 0 and _mark_event_seen(cid, chat_id, msg_id):
+                return
+            if not outgoing or int(actor_id) != int(ch["owner_id"]):
+                await self._reply_or_edit(
+                    event,
+                    "⛔ ریست چالش فقط توسط سازنده‌ی چالش امکان‌پذیر است!",
+                )
+                return
+            res = await db.reset_card_challenge(cid, actor_id)
+
+        if not res.get("ok"):
+            await self._reply_or_edit(event, "⚠️ ریست چالش ممکن نبود.")
+            return
+
+        partner_label = format_party_label(res["challenge"], target_id)
+        await self._reply_or_edit(
+            event,
+            f"🔄 چالش با {partner_label} ریست شد (بلیط‌ها، استرایک‌ها، پنل باز و آرشیو پاک شدند؛ لقب‌ها حفظ شدند).",
+        )
+
+    async def _handle_help(self, event, owner_tg: int, *, outgoing: bool) -> None:
+        if not outgoing:
+            is_private = bool(getattr(event, "is_private", False))
+            is_reply = bool(getattr(event, "is_reply", False))
+            sender_ent = None
+            try:
+                sender_ent = await event.get_sender()
+            except Exception:
+                sender_ent = None
+            sender_id = getattr(event, "sender_id", None) or getattr(sender_ent, "id", None)
+            if not sender_id or int(sender_id) <= 0 or int(sender_id) == int(owner_tg):
+                return
+            if sender_ent is not None and (bool(getattr(sender_ent, "bot", False)) or _is_non_user_entity(sender_ent)):
+                return
+            if is_reply:
+                try:
+                    rmsg = await event.get_reply_message()
+                except Exception:
+                    rmsg = None
+                r_id = getattr(rmsg, "sender_id", None)
+                if r_id is None and rmsg is not None:
+                    try:
+                        r_ent = await rmsg.get_sender()
+                        r_id = getattr(r_ent, "id", None)
+                    except Exception:
+                        r_id = None
+                ch_act = await db.get_active_card_challenge_between(int(sender_id), int(owner_tg))
+                if (r_id is None or int(r_id) != int(owner_tg)) and ch_act is None:
+                    return
+            elif not is_private:
+                return
+            chat_id = int(event.chat_id)
+            msg_id = int(getattr(getattr(event, "message", None), "id", None) or getattr(event, "id", 0) or 0)
+            if msg_id > 0 and _mark_event_seen(0, chat_id, msg_id):
+                return
+
+        await self._reply_or_edit(event, build_card_challenge_guide_text())
 
     async def _handle_end(self, event, raw: str, owner_tg: int) -> None:
         m = _END_RE.match(raw)

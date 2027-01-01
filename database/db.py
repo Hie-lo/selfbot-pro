@@ -8233,3 +8233,40 @@ async def grant_card_challenge_ticket(
             "reason": clean_reason,
             "challenge": _card_challenge_to_dict(row),
         }
+
+
+async def reset_card_challenge(challenge_id: int, owner_id: int) -> dict:
+    """ریست کامل امتیازها، استرایک‌ها، پنل باز و آرشیو چالش فقط توسط سازنده (owner) با حفظ لقب‌ها."""
+    o_id = int(owner_id)
+    async with _session() as s:
+        res = await s.execute(
+            select(CardChallenge).where(CardChallenge.id == int(challenge_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        if int(row.owner_id) != o_id:
+            return {"ok": False, "error": "not_owner", "challenge": _card_challenge_to_dict(row)}
+        if row.status != "active":
+            return {"ok": False, "error": "not_active", "challenge": _card_challenge_to_dict(row)}
+
+        row.owner_tickets = 0
+        row.partner_tickets = 0
+        row.owner_strikes = 0
+        row.partner_strikes = 0
+        row.owner_cards_received = 0
+        row.partner_cards_received = 0
+        row.last_card_at = None
+        row.owner_last_ticket_at = None
+        row.partner_last_ticket_at = None
+        row.open_panel_offender_id = None
+        row.open_panel_victim_id = None
+        row.open_panel_deadline = None
+        row.open_panel_inline_msg_id = None
+        row.open_panel_chat_id = None
+        row.open_panel_msg_id = None
+        row.open_panel_last_updated_at = None
+
+        await s.execute(delete(CardQuote).where(CardQuote.challenge_id == int(challenge_id)))
+        await s.flush()
+        return {"ok": True, "challenge": _card_challenge_to_dict(row)}
