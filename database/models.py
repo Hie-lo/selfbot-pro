@@ -481,6 +481,14 @@ class UserDirectory(Base):
     kind: Mapped[str | None] = mapped_column(Text, default="pv")
     last_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_msg_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    name_history_json: Mapped[list] = mapped_column(
+        JSONEncodedText(list), default=list, server_default="[]", nullable=False
+    )
+    username_history_json: Mapped[list] = mapped_column(
+        JSONEncodedText(list), default=list, server_default="[]", nullable=False
+    )
+    last_interaction_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    last_chat_title: Mapped[str | None] = mapped_column(String(160), nullable=True)
     first_seen: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
     last_seen: Mapped[datetime | None] = mapped_column(TZDateTime, default=utcnow)
 

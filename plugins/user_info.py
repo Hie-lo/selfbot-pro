@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import html
 import io
 import re
@@ -62,6 +63,8 @@ LOOKUP_COOLDOWN = 2.0            # ثانیه بین دو جست‌وجو (ضد 
 # جست‌وجو با شماره: هرکدام یک ImportContacts است و تلگرام محدودش می‌کند
 PHONE_COOLDOWN = 45.0            # فاصله‌ی اجباری بین دو جست‌وجوی شماره
 PHONE_DAILY_LIMIT = 25           # سقف روزانه (ضد محدودیت اکانت)
+INTERACTION_CACHE_MAX = 2000     # سقف ردیف کش RAM به ازای هر مالک (LRU)
+INTERACTION_THROTTLE_SECONDS = 600.0  # حداقل فاصله‌ی بازنویسی ردیف تکراری (۱۰ دقیقه)
 DEFAULT_DRAFT = "🤍"             # حتماً از bot/user_panel هم خوانده می‌شود
 # شماره‌های ایرانی: 09xxxxxxxxx ↔ +989xxxxxxxxx
 IRAN_CC = "98"
@@ -138,6 +141,8 @@ class UserInfoPlugin(BasePlugin):
             self._phone_count = 0
         if not hasattr(self, "_seen_recent"):
             self._seen_recent = {}
+        if not hasattr(self, "_interaction_lru"):
+            self._interaction_lru = OrderedDict()
         if not hasattr(self, "_my_msgs"):
             self._my_msgs = {}
         if not hasattr(self, "_report_cache"):
@@ -185,38 +190,128 @@ class UserInfoPlugin(BasePlugin):
 
     # ═══════════ ثبت سابقه‌ی کاربران ═══════════
 
+    def _is_real_target_user(self, peer) -> bool:
+        """فقط کاربر واقعی غیرربات (نه خودِ کاربر، نه کانال/گروه، نه ربات)."""
+        if peer is None or not isinstance(peer, tl.User):
+            return False
+        if bool(getattr(peer, "bot", False)) or bool(getattr(peer, "is_self", False)):
+            return False
+        uid = getattr(peer, "id", None)
+        if not uid or int(uid) <= 0:
+            return False
+        if self._me_id and int(uid) == int(self._me_id):
+            return False
+        return True
+
+    async def _record_interaction(
+        self,
+        user_obj,
+        *,
+        interaction_type: str,
+        chat_id: int | None,
+        chat_title: str | None = None,
+        source: str,
+        kind: str,
+        msg_id: int | None = None,
+        last_text: str | None = None,
+    ) -> bool:
+        """کش هوشمند تعامل با فیلتر LRU (۲۰۰۰ نفر) و بازنویسی فقط در تغییر یا هر ۱۰ دقیقه."""
+        self._ensure_state()
+        if not self._is_real_target_user(user_obj):
+            return False
+
+        uid = int(user_obj.id)
+        fn = getattr(user_obj, "first_name", None)
+        ln = getattr(user_obj, "last_name", None)
+        full_name = " ".join(p for p in (fn, ln) if p).strip()
+        username = (getattr(user_obj, "username", None) or "").strip().lstrip("@")
+        raw_ah = getattr(user_obj, "access_hash", None)
+        clean_ah: int | None = None
+        if raw_ah is not None:
+            try:
+                ah_int = int(raw_ah)
+                if ah_int != 0:
+                    clean_ah = ah_int
+            except (TypeError, ValueError):
+                clean_ah = None
+
+        ctx_key = (full_name, username, clean_ah, interaction_type, chat_id)
+        now_mono = time.monotonic()
+        prev = self._interaction_lru.get(uid)
+        if (
+            prev is not None
+            and prev[:5] == ctx_key
+            and (now_mono - prev[5]) < INTERACTION_THROTTLE_SECONDS
+        ):
+            self._interaction_lru.move_to_end(uid)
+            return False
+
+        from database import db
+        await db.remember_user(
+            self.user_id,
+            uid,
+            access_hash=clean_ah,
+            first_name=fn,
+            last_name=ln,
+            username=username or None,
+            phone=getattr(user_obj, "phone", None),
+            is_bot=False,
+            chat_id=chat_id,
+            source=source,
+            kind=kind,
+            last_text=last_text,
+            last_msg_id=msg_id,
+            last_interaction_type=interaction_type,
+            last_chat_title=chat_title,
+            count_msg=True,
+        )
+
+        self._interaction_lru[uid] = (*ctx_key, now_mono)
+        self._interaction_lru.move_to_end(uid)
+        while len(self._interaction_lru) > INTERACTION_CACHE_MAX:
+            self._interaction_lru.popitem(last=False)
+        return True
+
     async def _remember_event(self, event):
         """
-        سابقه‌گیری هوشمند و سبک.
-
-        قاعده‌ها (خواسته‌ی کاربر):
-          • پیوی: هر کسی که در پیوی پیام بدهد ثبت می‌شود — «همیشه».
-          • گپ/کانال: **فقط** کسی که در همان گپ به پیامِ خودت ریپلای زده باشد،
-            و ثبتش هم موقتی است (چند روز، با `prune_directory` پاک می‌شود).
-            این‌طور سابقه با هر پیام گپ‌ها شلوغ نمی‌شود.
-          • جای دیگر نه.
+        سابقه‌گیری هوشمند و سبک:
+          • پیوی ورودی: هر کاربر واقعی غیرربات ثبت می‌شود.
+          • گپ ورودی: فقط ریپلای به پیام خودم (موقت با kind="group").
         """
         try:
             if not event.message or getattr(event.message, "action", None):
                 return
             if not await self._is_entitled("user_info"):
                 return
-            sender = None
-            try:
-                sender = await event.get_sender()
-            except Exception:
-                sender = None
-            if sender is None or not isinstance(sender, tl.User):
-                return                      # گروه/کانال → کاربر نیست
-            if getattr(sender, "bot", False) or getattr(sender, "is_self", False):
+            sender = getattr(event, "sender", None) or getattr(event.message, "sender", None)
+            if sender is None:
+                try:
+                    sender = await event.get_sender()
+                except Exception:
+                    sender = None
+            if not self._is_real_target_user(sender):
                 return
 
-            uid = sender.id
+            uid = int(sender.id)
             is_pv = bool(getattr(event, "is_private", False))
-            if not is_pv:
-                # در گپ‌ها فقط ریپلای به پیام خودم ارزش ثبت دارد
-                if not self._is_reply_to_me(event):
+            if is_pv:
+                if self._me_id and getattr(event, "chat_id", None) == self._me_id:
                     return
+                await self._record_interaction(
+                    sender,
+                    interaction_type="pv",
+                    chat_id=getattr(event, "chat_id", None),
+                    source="پیام پیوی",
+                    kind="pv",
+                    msg_id=getattr(event.message, "id", None),
+                    last_text=(getattr(event, "raw_text", None) or "")[:400],
+                )
+                await self._fix_numeric_name(uid, sender)
+                return
+
+            # در گپ‌ها (ورودی) فقط ریپلای به پیام خودم با ثبت موقت
+            if not self._is_reply_to_me(event):
+                return
 
             now = time.monotonic()
             last = self._seen_recent.get(uid, 0.0)
@@ -226,10 +321,7 @@ class UserInfoPlugin(BasePlugin):
                 cutoff = now - 3600
                 self._seen_recent = {k: v for k, v in self._seen_recent.items()
                                      if v >= cutoff}
-            # در گپ‌ها فقط هر ۳۰ دقیقه یک‌بار می‌نویسیم (سبک و کم‌هزینه)
-            gap = 600 if is_pv else 1800
-            heavy = first_time or (now - last) > gap
-            if not heavy and not is_pv:
+            if not (first_time or (now - last) > 1800):
                 return
 
             from database import db
@@ -240,13 +332,13 @@ class UserInfoPlugin(BasePlugin):
                 last_name=getattr(sender, "last_name", None),
                 username=getattr(sender, "username", None),
                 phone=getattr(sender, "phone", None),
-                is_bot=bool(getattr(sender, "bot", False)),
+                is_bot=False,
                 chat_id=event.chat_id,
-                source="پیام پیوی" if is_pv else "ریپلای در گپ",
-                kind="pv" if is_pv else "group",
+                source="ریپلای در گپ",
+                kind="group",
                 last_msg_id=getattr(event.message, "id", None),
-                last_text=((event.raw_text or "")[:400] if heavy else None),
-                count_msg=heavy,
+                last_text=(getattr(event, "raw_text", None) or "")[:400],
+                count_msg=True,
             )
             await self._fix_numeric_name(uid, sender)
         except Exception as e:              # noqa: BLE001
@@ -255,12 +347,8 @@ class UserInfoPlugin(BasePlugin):
     async def _remember_own(self, event):
         """
         پیام‌های خودم:
-          • در **پیوی**: اگر طرف را در سابقه نداشته باشیم، همین‌جا با
-            access_hash ذخیره‌اش می‌کنیم. این «مسیر بازیابی» است: وقتی خودت
-            چتی را از لینک/جست‌وجوی تلگرام باز کردی و یک پیام فرستادی، از
-            همان لحظه ربات می‌تواند هر جا پیدایش کند.
-          • در **گپ**: فقط آیدی پیام‌هایم را نگه می‌دارم تا بفهمم کی به آن‌ها
-            ریپلای زده (بدون درخواست به تلگرام/دیتابیس).
+          • پیوی خروجی: هم‌صحبت واقعی را با access_hash کش می‌کند (هرگز خود کاربر/Saved Messages کش نمی‌شود).
+          • گپ/سوپرگپ خروجی: در صورت ریپلای به یک کاربر واقعی غیرربات، او را با نوع `group_reply` کش می‌کند.
         """
         try:
             if not event.message or getattr(event.message, "action", None):
@@ -269,29 +357,23 @@ class UserInfoPlugin(BasePlugin):
                 return
 
             if getattr(event, "is_private", False):
-                peer = None
-                try:
-                    peer = await event.get_chat()
-                except Exception:
-                    peer = None
-                uid = getattr(peer, "id", None)
-                if not uid or getattr(peer, "bot", False):
+                if self._me_id and getattr(event, "chat_id", None) == self._me_id:
                     return
-                now = time.monotonic()
-                last = self._seen_recent.get(uid, 0.0)
-                if uid in self._seen_recent and (now - last) < 600:
-                    return                      # همین چند دقیقه پیش ثبتش کردیم
-                self._seen_recent[uid] = now
-                from database import db
-                await db.remember_user(
-                    self.user_id, uid,
-                    access_hash=getattr(peer, "access_hash", None),
-                    first_name=getattr(peer, "first_name", None),
-                    last_name=getattr(peer, "last_name", None),
-                    username=getattr(peer, "username", None),
-                    chat_id=event.chat_id, source="پیام خودم", kind="pv",
-                    last_msg_id=getattr(event.message, "id", None),
-                    count_msg=True,
+                peer = getattr(event, "chat", None)
+                if peer is None:
+                    try:
+                        peer = await event.get_chat()
+                    except Exception:
+                        peer = None
+                if not self._is_real_target_user(peer):
+                    return
+                await self._record_interaction(
+                    peer,
+                    interaction_type="pv",
+                    chat_id=getattr(event, "chat_id", None),
+                    source="پیام خودم",
+                    kind="pv",
+                    msg_id=getattr(event.message, "id", None),
                 )
                 return
 
@@ -304,6 +386,56 @@ class UserInfoPlugin(BasePlugin):
             if len(self._my_msgs) > 300:
                 for cid_old in list(self._my_msgs)[:-250]:
                     self._my_msgs.pop(cid_old, None)
+
+            is_reply = bool(
+                getattr(event, "is_reply", False)
+                or getattr(event.message, "reply_to", None)
+            )
+            if not is_reply or not callable(getattr(event, "get_reply_message", None)):
+                return
+
+            chat_obj = getattr(event, "chat", None)
+            if chat_obj is None and callable(getattr(event, "get_chat", None)):
+                try:
+                    chat_obj = await event.get_chat()
+                except Exception:
+                    chat_obj = None
+            if (
+                isinstance(chat_obj, tl.Channel)
+                and bool(getattr(chat_obj, "broadcast", False))
+                and not bool(getattr(chat_obj, "megagroup", False))
+            ):
+                return
+
+            try:
+                reply_msg = await event.get_reply_message()
+            except Exception:
+                reply_msg = None
+            if reply_msg is None:
+                return
+
+            target = getattr(reply_msg, "sender", None)
+            if target is None and callable(getattr(reply_msg, "get_sender", None)):
+                try:
+                    target = await reply_msg.get_sender()
+                except Exception:
+                    target = None
+            if not self._is_real_target_user(target):
+                return
+
+            group_title = (
+                (getattr(chat_obj, "title", None) or "").strip()
+                or str(cid or "گروه")
+            )[:160]
+            await self._record_interaction(
+                target,
+                interaction_type="group_reply",
+                chat_id=cid,
+                chat_title=group_title,
+                source=f"ریپلای در {group_title}"[:160],
+                kind="group_reply",
+                msg_id=getattr(reply_msg, "id", None),
+            )
         except Exception:
             pass
 
@@ -1300,6 +1432,10 @@ class UserInfoPlugin(BasePlugin):
             got["phone"] = got.get("phone") or rec.get("phone")
             got["msgs"] = rec.get("msgs")
             got["kind"] = rec.get("kind")
+            got["name_history"] = list(rec.get("name_history_json") or [])
+            got["username_history"] = list(rec.get("username_history_json") or [])
+            got["interaction_type"] = rec.get("last_interaction_type")
+            got["last_chat_title"] = rec.get("last_chat_title")
             # لینک مستقیم پریدن به همان آخرین پیام
             if rec.get("last_msg_id"):
                 got["msg_link"] = (f"tg://openmessage?user_id={uid}"
@@ -1308,6 +1444,36 @@ class UserInfoPlugin(BasePlugin):
                 rec["last_seen"].strftime("%Y-%m-%d %H:%M") if rec.get("last_seen") else None)
             got["from_history"] = True
         return got
+
+    @staticmethod
+    def _format_history_details(r: dict) -> tuple[str, str]:
+        """استخراج برچسب نوع تعامل و تغییر نام/یوزرنیم از رکورد سابقه."""
+        itype = r.get("last_interaction_type") or r.get("kind") or "pv"
+        if itype == "group_reply":
+            ctitle = _esc(r.get("last_chat_title") or r.get("chat_id") or "گروه")
+            ctx_lbl = f"ریپلای در \u2068{ctitle}\u2069"
+        elif r.get("kind") == "group":
+            ctx_lbl = "گپ"
+        else:
+            ctx_lbl = "پی‌وی"
+
+        cur_name = " ".join(x for x in (r.get("first_name"), r.get("last_name")) if x).strip()
+        old_names = [
+            _esc(n) for n in (r.get("name_history_json") or [])
+            if str(n or "").strip() and str(n).strip() != cur_name
+        ]
+        cur_un = str(r.get("username") or "").strip().lstrip("@")
+        old_uns = [
+            f"@{_esc(str(u).lstrip('@'))}"
+            for u in (r.get("username_history_json") or [])
+            if str(u or "").strip().lstrip("@") and str(u).strip().lstrip("@") != cur_un
+        ]
+        hist_bits: list[str] = []
+        if old_names:
+            hist_bits.append("نام‌های قبلی: " + "، ".join(f"\u2068{n}\u2069" for n in old_names))
+        if old_uns:
+            hist_bits.append("یوزرنیم‌های قبلی: " + "، ".join(old_uns))
+        return ctx_lbl, (" · ".join(hist_bits))
 
     @staticmethod
     def _history_kb(page: dict):
@@ -1361,8 +1527,12 @@ class UserInfoPlugin(BasePlugin):
                      "ذخیره می‌شود تا حتی بعد از پاک کردن چت پیدایش کنی."
                      + extra)}
 
-        lines = [f"📇 <b>سابقه‌ی کاربران</b> — صفحه {page + 1} از {pages}",
-                 f"<i>مرتب بر اساس آخرین پیام · مجموع {total} نفر</i>", ""]
+        header = (
+            f"🔎 <b>نتایج جست‌وجو در سابقه</b> — «<code>{_esc(query)}</code>» ({len(rows)} مورد)"
+            if query
+            else f"📇 <b>سابقه‌ی کاربران</b> — صفحه {page + 1} از {pages}\n<i>مرتب بر اساس آخرین تعامل · مجموع {total} نفر</i>"
+        )
+        lines = [header, ""]
         kb_rows = []
         start = page * per_page if not query else 0
         for i, r in enumerate(rows, start=start + 1):
@@ -1371,15 +1541,21 @@ class UserInfoPlugin(BasePlugin):
                     or (f"@{r['username']}" if r.get("username")
                         else f"بی‌نام ({r.get('tg_id')})"))
             when = str(r.get("last_seen") or "")[:16]
-            extra = []
+            ctx_lbl, hist_lbl = self._format_history_details(r)
+            bits = [f"<code>{r.get('tg_id')}</code>"]
+            if r.get("username"):
+                bits.append(f"@{_esc(str(r['username']).lstrip('@'))}")
             if r.get("msgs"):
-                extra.append(f"{r['msgs']} پیام")
-            if (r.get("kind") or "") == "group":
-                extra.append("گپ")
-            lines.append(f"{i}. 👤 <b>{_esc(name)}</b> · "
-                         f"<code>{r.get('tg_id')}</code>"
-                         + (" · " + " · ".join(extra) if extra else "")
-                         + f"\n    🕐 {_esc(when)}")
+                bits.append(f"{r['msgs']} پیام")
+            bits.append(ctx_lbl)
+            entry_line = (
+                f"{i}. 👤 <b>\u2068{_esc(name)}\u2069</b> · "
+                + " · ".join(bits)
+                + f"\n    🕐 {_esc(when)}"
+            )
+            if hist_lbl:
+                entry_line += f"\n    🕒 <i>{hist_lbl}</i>"
+            lines.append(entry_line)
             label = name if len(name) <= 28 else name[:27] + "…"
             kb_rows.append((int(r.get("tg_id")), f"{i}. {label}"))
 
@@ -1433,16 +1609,21 @@ class UserInfoPlugin(BasePlugin):
         for r in rows:
             name = " ".join(x for x in (r.get("first_name"), r.get("last_name")) if x) \
                    or f"بدون نام ({r.get('tg_id')})"
-            bits = [f"👤 <b>{_esc(name)}</b>"]
+            ctx_lbl, hist_lbl = self._format_history_details(r)
+            bits = [f"👤 <b>\u2068{_esc(name)}\u2069</b>"]
             if r.get("username"):
-                bits.append(f"@{_esc(r['username'])}")
+                bits.append(f"@{_esc(str(r['username']).lstrip('@'))}")
             bits.append(f"<code>{r.get('tg_id')}</code>")
             if r.get("phone"):
                 bits.append(f"📞 <code>{_esc(r['phone'])}</code>")
             if r.get("msgs"):
                 bits.append(f"{r['msgs']} پیام")
+            bits.append(ctx_lbl)
             bits.append(f"🕐 {_esc(str(r.get('last_seen') or '')[:16])}")
-            lines.append(" • " + " · ".join(bits))
+            line = " • " + " · ".join(bits)
+            if hist_lbl:
+                line += f"\n   🕒 <i>{hist_lbl}</i>"
+            lines.append(line)
         lines += ["", "برای کارت کامل هر نفر: <code>.کاربر ‹آیدی›</code>"]
         if groups:
             lines.append(f"<i>({groups} نفر از گپ‌ها موقتاً نگه داشته شده‌اند "
@@ -1614,6 +1795,17 @@ class UserInfoPlugin(BasePlugin):
         except Exception as e:                    # noqa: BLE001
             self.logger.debug(f"directory write skipped: {e}")
 
+        try:
+            from database import db
+            rec = await db.get_user_record(self.user_id, uid)
+            if rec:
+                info["name_history"] = list(rec.get("name_history_json") or [])
+                info["username_history"] = list(rec.get("username_history_json") or [])
+                info["interaction_type"] = rec.get("last_interaction_type")
+                info["last_chat_title"] = rec.get("last_chat_title")
+        except Exception:
+            pass
+
         return info
 
     # ═══════════ کارها (API عمومی برای پنل) ═══════════
@@ -1679,20 +1871,57 @@ class UserInfoPlugin(BasePlugin):
         self._ensure_state()
         return await self._entity_for(uid)
 
+    async def _input_peer_fallback(self, uid: int) -> tl.InputPeerUser | None:
+        """ساخت InputPeerUser مستقیم از `access_hash` ذخیره‌شده در DB هنگام نبود در کش تلگرام."""
+        try:
+            from database import db
+            rec = await db.get_user_record(self.user_id, int(uid))
+        except Exception:
+            rec = None
+        if not rec:
+            return None
+        ah = rec.get("access_hash")
+        if ah is None:
+            return None
+        try:
+            ah_int = int(ah)
+        except (TypeError, ValueError):
+            return None
+        if ah_int == 0:
+            return None
+        return tl.InputPeerUser(user_id=int(uid), access_hash=ah_int)
+
     async def prepare_chat(self, uid: int, text: str | None = None) -> dict:
         self._ensure_state()
         """ساخت پیش‌نویس — طرف مقابل هیچ اطلاعی نمی‌گیرد"""
-        ent = await self._entity_for(uid)
-        if ent is None:
-            return {"ok": False, "reason": "کاربر پیدا نشد"}
         draft = (text or DEFAULT_DRAFT).strip() or DEFAULT_DRAFT
+        ent = await self._entity_for(uid)
+        peer = None
+        if ent is not None:
+            try:
+                peer = await self.client.get_input_entity(ent)
+            except ValueError:
+                peer = None
+        if peer is None:
+            peer = await self._input_peer_fallback(int(uid))
+        if peer is None:
+            return {"ok": False, "reason": "کاربر پیدا نشد"}
         try:
-            peer = await self.client.get_input_entity(ent)
             await self.client(functions.messages.SaveDraftRequest(
                 peer=peer, message=draft[:MAX_TEXT], no_webpage=True))
             return {"ok": True, "draft": draft[:MAX_TEXT]}
         except FloodWaitError as e:
             return {"ok": False, "reason": f"محدودیت تلگرام — {e.seconds} ثانیه صبر کن"}
+        except ValueError:
+            fb_peer = await self._input_peer_fallback(int(uid))
+            if fb_peer is not None:
+                try:
+                    await self.client(functions.messages.SaveDraftRequest(
+                        peer=fb_peer, message=draft[:MAX_TEXT], no_webpage=True))
+                    return {"ok": True, "draft": draft[:MAX_TEXT]}
+                except Exception as e2:         # noqa: BLE001
+                    self.logger.debug(f"prepare_chat fallback failed: {type(e2).__name__}: {e2}")
+            return {"ok": False, "reason": "کاربر پیدا نشد"}
         except Exception as e:                   # noqa: BLE001
             self.logger.debug(f"prepare_chat failed: {type(e).__name__}: {e}")
             return {
@@ -1707,14 +1936,25 @@ class UserInfoPlugin(BasePlugin):
         if not body:
             return {"ok": False, "reason": "متن خالی است"}
         ent = await self._entity_for(uid)
-        if ent is None:
+        target_peer = ent if ent is not None else await self._input_peer_fallback(int(uid))
+        if target_peer is None:
             return {"ok": False, "reason": "کاربر پیدا نشد"}
         try:
-            msg = await self.client.send_message(ent, body[:MAX_TEXT])
+            msg = await self.client.send_message(target_peer, body[:MAX_TEXT])
             return {"ok": True, "msg_id": getattr(msg, "id", None),
                     "username": getattr(ent, "username", None)}
         except FloodWaitError as e:
             return {"ok": False, "reason": f"محدودیت تلگرام — {e.seconds} ثانیه صبر کن"}
+        except ValueError:
+            fb_peer = await self._input_peer_fallback(int(uid))
+            if fb_peer is not None and fb_peer is not target_peer:
+                try:
+                    msg = await self.client.send_message(fb_peer, body[:MAX_TEXT])
+                    return {"ok": True, "msg_id": getattr(msg, "id", None),
+                            "username": getattr(ent, "username", None)}
+                except Exception as e2:         # noqa: BLE001
+                    self.logger.debug(f"send_message fallback failed: {type(e2).__name__}: {e2}")
+            return {"ok": False, "reason": "کاربر پیدا نشد"}
         except Exception as e:                   # noqa: BLE001
             self.logger.debug(f"send_message failed: {type(e).__name__}: {e}")
             return {

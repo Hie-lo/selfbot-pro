@@ -137,6 +137,29 @@ def card_text(info: dict, note: str = "") -> str:
     if info.get("how"):
         lines.append(f"🔎 پیدا شد: <i>{_esc(info['how'])}</i>")
 
+    itype = info.get("interaction_type")
+    if itype == "group_reply":
+        ct = _esc(info.get("last_chat_title") or "گروه")
+        lines.append(f"💬 آخرین تعامل: ریپلای در <b>\u2068{ct}\u2069</b>")
+    elif itype == "pv":
+        lines.append("💬 آخرین تعامل: پی‌وی")
+
+    old_names = [
+        _esc(n) for n in (info.get("name_history") or [])
+        if str(n or "").strip() and str(n).strip() != str(name).strip()
+    ]
+    if old_names:
+        lines.append("🕒 نام‌های قبلی: " + "، ".join(f"\u2068{n}\u2069" for n in old_names))
+
+    cur_un = str(info.get("username") or "").strip().lstrip("@")
+    old_uns = [
+        f"@{_esc(str(u).lstrip('@'))}"
+        for u in (info.get("username_history") or [])
+        if str(u or "").strip().lstrip("@") and str(u).strip().lstrip("@") != cur_un
+    ]
+    if old_uns:
+        lines.append("🔗 یوزرنیم‌های قبلی: " + "، ".join(old_uns))
+
     lines += [
         "",
         "🛡 هیچ پیامی خودکار فرستاده نمی‌شود. «آماده‌کردن چت» فقط یک "
@@ -169,9 +192,9 @@ def card_kb(uid: int | None, username: str | None = None,
         rows.append([styled_button(label, url=msg_link)])
     if uid:
         rows.append([styled_button(
-            "📂 آماده‌کردن چت (بدون ارسال پیام)", callback_data=f"u:draft:{uid}", style="primary")])
+            "📂 آماده‌کردن چت (بی‌صدا)", callback_data=f"u:draft:{uid}", style="primary")])
         rows.append([
-            styled_button("✉️ نوشتن پیام", callback_data=f"u:msg:{uid}", style="primary"),
+            styled_button("✉️ پیام بده", callback_data=f"u:msg:{uid}", style="primary"),
             styled_button("🔗 لینک چت", callback_data=f"u:link:{uid}"),
         ])
         if username:
@@ -447,9 +470,27 @@ async def cb_user(update, context, user_id: int) -> bool:
         payload = dict(res)
         if not payload.get("ok"):
             payload["target"] = str(uid)
+            try:
+                from database import db
+                rec = await db.get_user_record(user_id, uid)
+                if rec and int(rec.get("access_hash") or 0) != 0:
+                    payload["id"] = uid
+                    payload["has_access_hash"] = True
+                    payload["username"] = rec.get("username")
+                    payload["name_history"] = list(rec.get("name_history_json") or [])
+                    payload["username_history"] = list(rec.get("username_history_json") or [])
+                    payload["interaction_type"] = rec.get("last_interaction_type")
+                    payload["last_chat_title"] = rec.get("last_chat_title")
+            except Exception:
+                pass
+        card_uid = (
+            payload.get("id")
+            if (payload.get("ok") or payload.get("has_access_hash"))
+            else None
+        )
         await _edit(
             q, card_text(payload),
-            kb=card_kb(payload.get("id") if payload.get("ok") else None,
+            kb=card_kb(card_uid,
                        payload.get("username"), payload.get("msg_link"),
                        back="u:hist:0"))
         return True

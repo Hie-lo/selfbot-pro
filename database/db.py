@@ -193,6 +193,13 @@ _LUR_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("points_reserved", "INTEGER DEFAULT 0"),
 )
 
+_USER_DIRECTORY_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("name_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("username_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("last_interaction_type", "VARCHAR(24)"),
+    ("last_chat_title", "VARCHAR(160)"),
+)
+
 _WHISPER_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
     ("public_key", "VARCHAR(24)"),
     ("sender_username", "VARCHAR(64)"),
@@ -388,6 +395,20 @@ async def init_db() -> None:
             sa_text(
                 "CREATE INDEX IF NOT EXISTS idx_auto_backup_due "
                 "ON auto_backup_schedules(is_active, next_run_at)"
+            )
+        )
+
+        ud_info = await conn.execute(sa_text("PRAGMA table_info(user_directory)"))
+        existing_ud_cols = {row[1] for row in ud_info.fetchall()}
+        for col_name, col_def in _USER_DIRECTORY_MIGRATION_COLS:
+            if col_name not in existing_ud_cols:
+                await conn.execute(
+                    sa_text(f"ALTER TABLE user_directory ADD COLUMN {col_name} {col_def}")
+                )
+        await conn.execute(
+            sa_text(
+                "CREATE INDEX IF NOT EXISTS idx_user_directory_user "
+                "ON user_directory(user_id, last_seen DESC)"
             )
         )
 
@@ -2750,6 +2771,24 @@ async def update_forward_job_phase(
 # ═══════ User Directory ═══════
 
 
+def _append_distinct_capped(
+    existing_list: list | None, *values: str | None, limit: int = 5
+) -> list[str]:
+    out = [str(x).strip() for x in (existing_list or []) if str(x or "").strip()]
+    for raw in values:
+        val = str(raw or "").strip()
+        if not val:
+            continue
+        if val in out:
+            if out[-1] == val:
+                continue
+            out = [x for x in out if x != val]
+        out.append(val)
+    if len(out) > limit:
+        out = out[-limit:]
+    return out
+
+
 async def remember_user(
     user_id: int,
     tg_id: int,
@@ -2765,56 +2804,121 @@ async def remember_user(
     kind: str | None = None,
     last_text: str | None = None,
     last_msg_id: int | None = None,
+    last_interaction_type: str | None = None,
+    last_chat_title: str | None = None,
     count_msg: bool = False,
 ) -> None:
     if not user_id or not tg_id:
         return
+    clean_ah: int | None = None
+    if access_hash is not None:
+        try:
+            ah_int = int(access_hash)
+            if ah_int != 0:
+                clean_ah = ah_int
+        except (TypeError, ValueError):
+            clean_ah = None
+    clean_un = (username or "").strip().lstrip("@") or None
+    new_full = " ".join(p for p in (first_name, last_name) if p).strip() or None
     now = utcnow()
+
     async with _session() as s:
-        stmt = sqlite_insert(UserDirectory).values(
-            user_id=user_id,
-            tg_id=tg_id,
-            access_hash=access_hash,
-            first_name=first_name,
-            last_name=last_name,
-            username=username,
-            phone=phone,
-            is_bot=bool(is_bot) if is_bot is not None else False,
-            chat_id=chat_id,
-            source=source,
-            kind=kind or "pv",
-            last_text=(last_text or None),
-            last_msg_id=last_msg_id,
-            msgs=1 if count_msg else 0,
-            first_seen=now,
-            last_seen=now,
-        )
-        excl = stmt.excluded
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["user_id", "tg_id"],
-            set_={
-                "access_hash": func.coalesce(excl.access_hash, UserDirectory.access_hash),
-                "first_name": func.coalesce(excl.first_name, UserDirectory.first_name),
-                "last_name": func.coalesce(excl.last_name, UserDirectory.last_name),
-                "username": func.coalesce(excl.username, UserDirectory.username),
-                "phone": func.coalesce(excl.phone, UserDirectory.phone),
-                "is_bot": func.coalesce(excl.is_bot, UserDirectory.is_bot),
-                "chat_id": func.coalesce(excl.chat_id, UserDirectory.chat_id),
-                "source": case(
-                    (excl.kind == "pv", excl.source),
-                    else_=func.coalesce(UserDirectory.source, excl.source),
-                ),
-                "kind": case(
-                    (excl.kind == "pv", "pv"),
-                    else_=func.coalesce(UserDirectory.kind, excl.kind),
-                ),
-                "last_text": func.coalesce(excl.last_text, UserDirectory.last_text),
-                "last_msg_id": func.coalesce(excl.last_msg_id, UserDirectory.last_msg_id),
-                "msgs": UserDirectory.msgs + excl.msgs,
-                "last_seen": now,
-            },
-        )
-        await s.execute(stmt)
+        existing = (
+            await s.execute(
+                select(UserDirectory).where(
+                    UserDirectory.user_id == int(user_id),
+                    UserDirectory.tg_id == int(tg_id),
+                )
+            )
+        ).scalar_one_or_none()
+
+        if existing is None:
+            name_hist = _append_distinct_capped(None, new_full, limit=5)
+            un_hist = _append_distinct_capped(None, clean_un, limit=5)
+            row = UserDirectory(
+                user_id=int(user_id),
+                tg_id=int(tg_id),
+                access_hash=clean_ah,
+                first_name=first_name,
+                last_name=last_name,
+                username=clean_un,
+                phone=phone,
+                is_bot=bool(is_bot) if is_bot is not None else False,
+                chat_id=chat_id,
+                source=source,
+                kind=kind or "pv",
+                last_text=(last_text or None),
+                last_msg_id=last_msg_id,
+                name_history_json=name_hist,
+                username_history_json=un_hist,
+                last_interaction_type=last_interaction_type,
+                last_chat_title=(str(last_chat_title)[:160] if last_chat_title else None),
+                msgs=1 if count_msg else 0,
+                first_seen=now,
+                last_seen=now,
+            )
+            s.add(row)
+        else:
+            prev_full = " ".join(
+                p for p in (existing.first_name, existing.last_name) if p
+            ).strip() or None
+            prev_un = (existing.username or "").strip().lstrip("@") or None
+
+            if clean_ah is not None:
+                existing.access_hash = clean_ah
+            if first_name is not None:
+                existing.first_name = first_name
+            if last_name is not None:
+                existing.last_name = last_name
+            elif first_name is not None and new_full:
+                # اگر کاربر نام‌خانوادگی را حذف کرد ولی نام اول جدید ثبت شد
+                existing.last_name = None
+            if username is not None:
+                existing.username = clean_un
+            if phone is not None:
+                existing.phone = phone
+            if is_bot is not None:
+                existing.is_bot = bool(is_bot)
+            if chat_id is not None:
+                existing.chat_id = chat_id
+            if kind == "pv":
+                existing.kind = "pv"
+                if source is not None:
+                    existing.source = source
+            elif kind == "group_reply":
+                if existing.kind != "pv":
+                    existing.kind = "group_reply"
+                if source is not None and existing.kind != "pv":
+                    existing.source = source
+            elif existing.kind is None and kind is not None:
+                existing.kind = kind
+                if source is not None and existing.source is None:
+                    existing.source = source
+            elif existing.source is None and source is not None:
+                existing.source = source
+
+            if last_text is not None:
+                existing.last_text = last_text
+            if last_msg_id is not None:
+                existing.last_msg_id = int(last_msg_id)
+            if last_interaction_type is not None:
+                existing.last_interaction_type = str(last_interaction_type)[:24]
+                if last_interaction_type == "pv":
+                    existing.last_chat_title = None
+                elif last_chat_title is not None:
+                    existing.last_chat_title = str(last_chat_title)[:160]
+            elif last_chat_title is not None:
+                existing.last_chat_title = str(last_chat_title)[:160]
+
+            existing.name_history_json = _append_distinct_capped(
+                existing.name_history_json, prev_full, new_full, limit=5
+            )
+            existing.username_history_json = _append_distinct_capped(
+                existing.username_history_json, prev_un, clean_un, limit=5
+            )
+            if count_msg:
+                existing.msgs = int(existing.msgs or 0) + 1
+            existing.last_seen = now
 
 
 async def get_user_record(user_id: int, tg_id: int) -> dict | None:
@@ -2874,13 +2978,16 @@ async def search_directory(
     kind: str | None = None,
     exclude_kind: str | None = None,
 ) -> list[dict]:
-    q = f"%{(query or '').strip()}%"
+    clean_q = (query or "").strip().lstrip("@")
+    q = f"%{clean_q}%"
     filters = [
         UserDirectory.user_id == user_id,
         or_(
             UserDirectory.first_name.ilike(q),
             UserDirectory.last_name.ilike(q),
             UserDirectory.username.ilike(q),
+            UserDirectory.name_history_json.ilike(q),
+            UserDirectory.username_history_json.ilike(q),
             cast(UserDirectory.tg_id, String).like(q),
         ),
         *_directory_kind_filters(kind, exclude_kind),
