@@ -452,6 +452,7 @@ async def init_db() -> None:
             ("partner_strikes", "INTEGER NOT NULL DEFAULT 0"),
             ("owner_last_ticket_at", "DATETIME"),
             ("partner_last_ticket_at", "DATETIME"),
+            ("challenge_score", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col_name not in existing_cc_cols:
                 await conn.execute(
@@ -7532,6 +7533,7 @@ def _card_challenge_to_dict(row: CardChallenge) -> dict:
         "partner_strikes": int(row.partner_strikes or 0),
         "owner_cards_received": int(row.owner_cards_received or 0),
         "partner_cards_received": int(row.partner_cards_received or 0),
+        "challenge_score": int(row.challenge_score or 0),
         "last_card_at": _as_utc_dt(row.last_card_at) if row.last_card_at else None,
         "owner_last_ticket_at": _as_utc_dt(row.owner_last_ticket_at) if row.owner_last_ticket_at else None,
         "partner_last_ticket_at": _as_utc_dt(row.partner_last_ticket_at) if row.partner_last_ticket_at else None,
@@ -7574,6 +7576,37 @@ def _maybe_apply_clean_reset(row: CardChallenge, now: datetime) -> bool:
     row.owner_strikes = 0
     row.partner_strikes = 0
     return True
+
+
+def _expire_panel_row_if_due(row: CardChallenge, now: datetime) -> dict | None:
+    """بستن اتمیک پرونده باز پس از سررسید مهلت و کسر ۱۰ امتیاز چالش (Option B)."""
+    if str(row.status or "") != "active":
+        return None
+    if row.open_panel_offender_id is None or row.open_panel_deadline is None:
+        return None
+    dl = _as_utc_dt(row.open_panel_deadline)
+    if dl is None or now < dl:
+        return None
+    captured = {
+        "challenge_id": int(row.id),
+        "offender_id": int(row.open_panel_offender_id),
+        "victim_id": int(row.open_panel_victim_id) if row.open_panel_victim_id is not None else None,
+        "deadline": dl,
+        "inline_msg_id": row.open_panel_inline_msg_id,
+        "chat_id": int(row.open_panel_chat_id) if row.open_panel_chat_id is not None else None,
+        "msg_id": int(row.open_panel_msg_id) if row.open_panel_msg_id is not None else None,
+        "mode": str(row.mode or "couple"),
+    }
+    row.challenge_score = int(row.challenge_score or 0) - 10
+    row.open_panel_offender_id = None
+    row.open_panel_victim_id = None
+    row.open_panel_deadline = None
+    row.open_panel_inline_msg_id = None
+    row.open_panel_chat_id = None
+    row.open_panel_msg_id = None
+    row.open_panel_last_updated_at = now
+    captured["challenge"] = _card_challenge_to_dict(row)
+    return captured
 
 
 async def create_or_reinvite_card_challenge(
@@ -7648,6 +7681,7 @@ async def create_or_reinvite_card_challenge(
             existing.partner_strikes = 0
             existing.owner_cards_received = 0
             existing.partner_cards_received = 0
+            existing.challenge_score = 0
             existing.last_card_at = None
             existing.owner_last_ticket_at = None
             existing.partner_last_ticket_at = None
@@ -7740,6 +7774,7 @@ async def get_card_challenge_by_id(
     challenge_id: int,
     *,
     now_utc: datetime | None = None,
+    expire_due: bool = True,
 ) -> dict | None:
     now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
     async with _session() as s:
@@ -7749,6 +7784,8 @@ async def get_card_challenge_by_id(
         row = res.scalar_one_or_none()
         if row is None:
             return None
+        if expire_due:
+            _expire_panel_row_if_due(row, now)
         _maybe_apply_clean_reset(row, now)
         return _card_challenge_to_dict(row)
 
@@ -7777,6 +7814,7 @@ async def get_active_card_challenge_between(
         row = res.scalar_one_or_none()
         if row is None:
             return None
+        _expire_panel_row_if_due(row, now)
         _maybe_apply_clean_reset(row, now)
         return _card_challenge_to_dict(row)
 
@@ -7802,6 +7840,7 @@ async def list_user_card_challenges(
         )
         rows = res.scalars().all()
         for row in rows:
+            _expire_panel_row_if_due(row, now)
             _maybe_apply_clean_reset(row, now)
         return [_card_challenge_to_dict(row) for row in rows]
 
@@ -7876,6 +7915,8 @@ async def apply_card_challenge_strike(
                 row.partner_name = str(offender_name).strip()[:120]
             else:
                 row.owner_name = str(offender_name).strip()[:120]
+
+        _expire_panel_row_if_due(row, now)
 
         if row.open_panel_offender_id is not None and int(row.open_panel_offender_id) == g_id:
             return {"ok": False, "error": "open_panel_locked", "challenge": _card_challenge_to_dict(row)}
@@ -7993,16 +8034,75 @@ async def set_card_challenge_panel_message(
         return _card_challenge_to_dict(row)
 
 
+async def expire_card_challenge_panel_if_due(
+    challenge_id: int,
+    *,
+    now_utc: datetime | None = None,
+) -> dict | None:
+    """انقضای اتمیک پنل باز یک چالش در صورت سررسید مهلت و بازگرداندن اطلاعات برای آپدیت پیام."""
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(CardChallenge).where(CardChallenge.id == int(challenge_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return None
+        expired = _expire_panel_row_if_due(row, now)
+        if expired is None:
+            return None
+        await s.flush()
+        return expired
+
+
+async def expire_due_card_challenge_panels(
+    *,
+    now_utc: datetime | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    """بستن اتمیک همه‌ی پرونده‌های باز منقضی‌شده و کسر ۱۰ امتیاز چالش."""
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(CardChallenge)
+            .where(
+                CardChallenge.status == "active",
+                CardChallenge.open_panel_offender_id.is_not(None),
+                CardChallenge.open_panel_deadline.is_not(None),
+                CardChallenge.open_panel_deadline <= now,
+            )
+            .order_by(CardChallenge.open_panel_deadline.asc(), CardChallenge.id.asc())
+            .limit(max(1, int(limit)))
+        )
+        out: list[dict] = []
+        for row in res.scalars().all():
+            exp = _expire_panel_row_if_due(row, now)
+            if exp is not None:
+                out.append(exp)
+        if out:
+            await s.flush()
+        return out
+
+
 async def resolve_card_challenge_panel(
     challenge_id: int,
     actor_tg_id: int,
+    outcome: str = "reconcile",
     *,
-    resolution: str = "keep",
+    resolution: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict:
-    """بستن پرونده باز فقط توسط قربانی (`open_panel_victim_id`) با گزینه نگهداشتن یا بخشیدن تیکت."""
+    """بستن سه‌حالته پرونده باز فقط توسط شاکی (`open_panel_victim_id`) با کنترل سررسید."""
     a_id = int(actor_tg_id)
     now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    raw_out = str(resolution if resolution is not None else outcome or "reconcile").strip().lower()
+    if raw_out == "bonus":
+        norm_outcome = "bonus"
+    elif raw_out == "dismiss":
+        norm_outcome = "dismiss"
+    else:
+        norm_outcome = "reconcile"
+
     async with _session() as s:
         res = await s.execute(
             select(CardChallenge).where(CardChallenge.id == int(challenge_id))
@@ -8017,13 +8117,31 @@ async def resolve_card_challenge_panel(
         if int(row.open_panel_victim_id) != a_id:
             return {"ok": False, "error": "not_victim", "challenge": _card_challenge_to_dict(row)}
 
-        forgave = str(resolution or "keep") == "forgive"
-        if forgave:
-            if int(row.open_panel_offender_id) == int(row.owner_id):
-                row.owner_strikes = max(0, int(row.owner_strikes or 0) - 1)
-            else:
-                row.partner_strikes = max(0, int(row.partner_strikes or 0) - 1)
+        expired = _expire_panel_row_if_due(row, now)
+        if expired is not None:
+            await s.flush()
+            return {
+                "ok": False,
+                "error": "expired",
+                "expired_info": expired,
+                "challenge": expired["challenge"],
+            }
 
+        offender_id = int(row.open_panel_offender_id)
+        ticket_delta = 0
+        if norm_outcome == "bonus":
+            score_delta = 10
+            ticket_delta = 1
+            if offender_id == int(row.owner_id):
+                row.owner_tickets = int(row.owner_tickets or 0) + 1
+            else:
+                row.partner_tickets = int(row.partner_tickets or 0) + 1
+        elif norm_outcome == "dismiss":
+            score_delta = -10
+        else:
+            score_delta = 5
+
+        row.challenge_score = int(row.challenge_score or 0) + score_delta
         row.open_panel_offender_id = None
         row.open_panel_victim_id = None
         row.open_panel_deadline = None
@@ -8032,7 +8150,14 @@ async def resolve_card_challenge_panel(
         row.open_panel_msg_id = None
         row.open_panel_last_updated_at = now
         await s.flush()
-        return {"ok": True, "forgave": forgave, "challenge": _card_challenge_to_dict(row)}
+        return {
+            "ok": True,
+            "outcome": norm_outcome,
+            "score_delta": score_delta,
+            "ticket_delta": ticket_delta,
+            "offender_id": offender_id,
+            "challenge": _card_challenge_to_dict(row),
+        }
 
 
 async def touch_card_challenge_panel_refresh(
@@ -8048,6 +8173,7 @@ async def touch_card_challenge_panel_refresh(
         row = res.scalar_one_or_none()
         if row is None:
             return None
+        _expire_panel_row_if_due(row, now)
         row.open_panel_last_updated_at = now
         await s.flush()
         return _card_challenge_to_dict(row)
@@ -8225,11 +8351,13 @@ async def grant_card_challenge_ticket(
             row.owner_tickets = new_balance
             row.partner_last_ticket_at = now
 
+        row.challenge_score = int(row.challenge_score or 0) + 10
         await s.flush()
         return {
             "ok": True,
             "recipient_id": r_id,
             "new_balance": int(new_balance),
+            "challenge_score": int(row.challenge_score),
             "reason": clean_reason,
             "challenge": _card_challenge_to_dict(row),
         }
@@ -8256,6 +8384,7 @@ async def reset_card_challenge(challenge_id: int, owner_id: int) -> dict:
         row.partner_strikes = 0
         row.owner_cards_received = 0
         row.partner_cards_received = 0
+        row.challenge_score = 0
         row.last_card_at = None
         row.owner_last_ticket_at = None
         row.partner_last_ticket_at = None

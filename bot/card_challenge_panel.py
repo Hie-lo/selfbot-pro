@@ -225,6 +225,8 @@ def build_open_panel_card(
 
     o_tk = int(challenge.get("owner_tickets") or 0)
     p_tk = int(challenge.get("partner_tickets") or 0)
+    c_score = int(challenge.get("challenge_score") or 0)
+    mode = str(challenge.get("mode") or "couple").lower()
 
     text = (
         f"💌 <b>پرونده باز چالش {m_emoji} {m_label}</b>\n\n"
@@ -233,14 +235,22 @@ def build_open_panel_card(
         f"{timer_text}"
         f"{warn_line}"
         f"{quote_block}\n"
-        f"📊 <b>امتیاز تیکت‌ها:</b> {owner_disp} ({o_tk}) — ({p_tk}) {partner_disp}\n"
+        f"⭐ <b>امتیاز چالش:</b> <b>{c_score}</b>\n"
+        f"🎟 <b>بلیط‌ها:</b> {owner_disp} ({o_tk}) — ({p_tk}) {partner_disp}\n"
         "🔒 <i>تا وقتی این پرونده باز است، طرف مقابل نمی‌تواند کارت جدید بدهد.</i>"
     )
 
+    bonus_lbl = (
+        "🎟 عالی از دلم درآورد (+۱ بلیط)"
+        if mode == "couple"
+        else "🎟 دمش گرم جبران کرد (+۱ بلیط)"
+    )
+    rec_lbl = "🤝 آشتی کردیم" if mode == "couple" else "🕊 بخشیدم"
     kb = InlineKeyboardMarkup([
+        [styled_button(bonus_lbl, callback_data=f"card:res:{cid}:bonus", style="success")],
         [
-            styled_button("🤝 آشتی کردیم", callback_data=f"card:res:{cid}:keep", style="success"),
-            styled_button("🕊 بخشیدم (بستن پرونده)", callback_data=f"card:res:{cid}:forgive", style="primary"),
+            styled_button(rec_lbl, callback_data=f"card:res:{cid}:reconcile", style="primary"),
+            styled_button("😶 بیخیالش", callback_data=f"card:res:{cid}:dismiss", style="danger"),
         ],
         [
             styled_button("⏳ آپدیت تایمر", callback_data=f"card:ref:{cid}"),
@@ -257,16 +267,44 @@ def build_ticket_reward_message(
     *,
     reason: str = "",
 ) -> str:
-    """پیام تایید اعطای بلیط جایزه (`.بلیط`) به طرف مقابل با نمایش لقب و دلیل اختیاری."""
+    """پیام تایید اعطای بلیط جایزه (`.بلیط`) به طرف مقابل همراه با امتیاز چالش."""
     recipient_lbl = format_party_label(challenge, recipient_id)
+    c_score = int(challenge.get("challenge_score") or 0)
     text = (
         f"🎟 یک بلیط جایزه به {recipient_lbl} داده شد! "
-        f"(موجودی بلیط: <b>{int(new_balance)}</b>)"
+        f"(موجودی بلیط: <b>{int(new_balance)}</b> | +۱۰ امتیاز چالش، ⭐ امتیاز فعلی: <b>{c_score}</b>)"
     )
     clean_reason = str(reason or "").translate(_BIDI_TRANS).strip()[:150]
     if clean_reason:
         text += f"\n<blockquote>{html.escape(clean_reason)}</blockquote>"
     return text
+
+
+def build_close_outcome_banner(
+    challenge: dict,
+    *,
+    outcome: str,
+    offender_id: int | None = None,
+) -> str:
+    """ساخت متن نتیجه بستن پرونده برای چهار حالت `bonus` / `reconcile` / `dismiss` / `expired`."""
+    mode = str(challenge.get("mode") or "couple").lower()
+    if outcome == "bonus":
+        off_lbl = format_party_label(challenge, offender_id)
+        if offender_id is not None and int(offender_id) == int(challenge.get("owner_id") or 0):
+            off_tk = int(challenge.get("owner_tickets") or 0)
+        else:
+            off_tk = int(challenge.get("partner_tickets") or 0)
+        title = "عالی از دلت درآورد!" if mode == "couple" else "دمش گرم جبران کرد!"
+        return (
+            f"🎟 <b>{title}</b> (+۱۰ امتیاز چالش · +۱ بلیط به {off_lbl}، "
+            f"موجودی بلیط: <b>{off_tk}</b>)"
+        )
+    if outcome == "dismiss":
+        return "😶 <b>پرونده با بیخیالی بسته شد!</b> (-۱۰ امتیاز چالش)"
+    if outcome == "expired":
+        return "⏰ <b>مهلت تموم شد و پرونده خودکار بسته شد (-۱۰ امتیاز چالش)</b>"
+    rec_title = "آشتی ثبت شد!" if mode == "couple" else "بخشش ثبت شد!"
+    return f"🤝 <b>{rec_title}</b> (+۵ امتیاز چالش)"
 
 
 def build_resolved_status_card(
@@ -282,12 +320,14 @@ def build_resolved_status_card(
     p_tk = int(challenge.get("partner_tickets") or 0)
     o_rec = int(challenge.get("owner_cards_received") or 0)
     p_rec = int(challenge.get("partner_cards_received") or 0)
+    c_score = int(challenge.get("challenge_score") or 0)
     top = f"{resolution_banner}\n\n" if resolution_banner else ""
     status_fa = "فعال ✅" if challenge.get("status") == "active" else "پایان‌یافته 🏁"
 
     text = (
         f"{top}"
         f"💌 <b>وضعیت چالش {m_emoji} {m_label}</b> ({status_fa})\n\n"
+        f"⭐ <b>امتیاز چالش:</b> <b>{c_score}</b>\n"
         f"• {owner_disp}: {o_tk} تیکت فعلی (کل کارت‌های دریافتی: {o_rec})\n"
         f"• {partner_disp}: {p_tk} تیکت فعلی (کل کارت‌های دریافتی: {p_rec})\n\n"
         "🔓 پرونده باز وجود ندارد و هر دو طرف مجاز به ارسال کارت هستند."
@@ -305,6 +345,7 @@ def build_deduct_card_text(challenge: dict, quote: dict, *, giver_id: int, offen
     offender_disp = _name_for_id(challenge, offender_id)
     o_tk = int(challenge.get("owner_tickets") or 0)
     p_tk = int(challenge.get("partner_tickets") or 0)
+    c_score = int(challenge.get("challenge_score") or 0)
     owner_disp, partner_disp = _participant_names(challenge)
 
     if int(offender_id) == int(challenge.get("owner_id") or 0):
@@ -331,7 +372,7 @@ def build_deduct_card_text(challenge: dict, quote: dict, *, giver_id: int, offen
         f"🎯 <b>مخاطب:</b> {offender_disp}\n"
         f"{balance_note}"
         f"{quote_block}\n"
-        f"📊 <b>امتیاز فعلی:</b> {owner_disp} ({o_tk}) — ({p_tk}) {partner_disp}"
+        f"⭐ <b>امتیاز چالش:</b> <b>{c_score}</b> | 🎟 {owner_disp} ({o_tk}) — ({p_tk}) {partner_disp}"
     )
 
 
@@ -577,7 +618,7 @@ async def cb_card_challenge(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     uid = int(q.from_user.id)
-    ch = await db.get_card_challenge_by_id(cid)
+    ch = await db.get_card_challenge_by_id(cid, expire_due=False)
     if not ch:
         await q.answer("⚠️ این چالش یافت نشد یا حذف شده است.", show_alert=True)
         return
@@ -644,37 +685,63 @@ async def cb_card_challenge(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if action == "res" and len(parts) >= 4:
-        resolution = parts[3] if parts[3] in ("keep", "forgive") else "keep"
+        outcome = parts[3] if parts[3] in ("bonus", "reconcile", "dismiss", "keep", "forgive") else "reconcile"
         if ch.get("open_panel_offender_id") is None:
             text, kb = build_resolved_status_card(ch)
             await _safe_edit_cb_message(q, text, kb, toast="✅ این پرونده قبلاً بسته شده است.")
             return
-        res = await db.resolve_card_challenge_panel(cid, uid, resolution=resolution)
+        res = await db.resolve_card_challenge_panel(cid, uid, outcome=outcome)
         if not res.get("ok"):
-            if res.get("error") == "not_victim":
+            err = res.get("error")
+            if err == "not_victim":
                 await q.answer(
                     "🔒 فقط کسی که کارت را داده می‌تواند این پرونده را ببندد!",
                     show_alert=True,
                 )
                 return
+            if err == "expired":
+                banner = build_close_outcome_banner(res["challenge"], outcome="expired")
+                text, kb = build_resolved_status_card(res["challenge"], resolution_banner=banner)
+                await _safe_edit_cb_message(q, text, kb)
+                await q.answer(
+                    "⏰ مهلت تموم شد و پرونده خودکار بسته شد (-۱۰ امتیاز چالش)",
+                    show_alert=True,
+                )
+                return
+            if err == "no_open_panel":
+                text, kb = build_resolved_status_card(res.get("challenge") or ch)
+                await _safe_edit_cb_message(q, text, kb, toast="✅ این پرونده قبلاً بسته شده است.")
+                return
             await q.answer("⚠️ بستن پرونده ممکن نبود.", show_alert=True)
             return
         updated = res["challenge"]
-        banner = (
-            "🕊 <b>دلخوری بخشیده شد و پرونده بسته گردید!</b>"
-            if res.get("forgave")
-            else "🤝 <b>آشتی ثبت شد و پرونده بسته گردید!</b>"
+        banner = build_close_outcome_banner(
+            updated,
+            outcome=res["outcome"],
+            offender_id=res.get("offender_id"),
         )
         text, kb = build_resolved_status_card(updated, resolution_banner=banner)
         await _safe_edit_cb_message(q, text, kb, toast="✅ پرونده بسته شد.")
         return
 
     if action == "ref":
-        if ch.get("open_panel_offender_id") is None:
-            text, kb = build_resolved_status_card(ch)
+        expired_info = await db.expire_card_challenge_panel_if_due(cid)
+        if expired_info is not None:
+            exp_ch = expired_info["challenge"]
+            banner = build_close_outcome_banner(exp_ch, outcome="expired")
+            text, kb = build_resolved_status_card(exp_ch, resolution_banner=banner)
+            await _safe_edit_cb_message(q, text, kb)
+            await q.answer(
+                "⏰ مهلت تموم شد و پرونده خودکار بسته شد (-۱۰ امتیاز چالش)",
+                show_alert=True,
+            )
+            return
+        fresh_ch = await db.get_card_challenge_by_id(cid) or ch
+        if fresh_ch.get("open_panel_offender_id") is None:
+            text, kb = build_resolved_status_card(fresh_ch)
             await _safe_edit_cb_message(q, text, kb, toast="✅ پرونده باز نیست.")
             return
-        updated = await db.touch_card_challenge_panel_refresh(cid) or ch
+        updated = await db.touch_card_challenge_panel_refresh(cid) or fresh_ch
         qs, _ = await db.list_card_challenge_quotes(cid, limit=1, offset=0)
         latest_q = qs[0] if qs else None
         text, kb = build_open_panel_card(updated, latest_q)
@@ -733,32 +800,89 @@ _timer_task: asyncio.Task | None = None
 _timer_stop_event: asyncio.Event | None = None
 
 
+async def _edit_expired_panel_card(bot, exp_info: dict) -> bool:
+    """ویرایش پیام پنل باز منقضی‌شده به وضعیت بسته با پیام سررسید مهلت."""
+    if bot is None or not exp_info:
+        return False
+    imid = exp_info.get("inline_msg_id")
+    chat_id = exp_info.get("chat_id")
+    msg_id = exp_info.get("msg_id")
+    if not imid and (chat_id is None or msg_id is None):
+        return False
+    exp_ch = exp_info["challenge"]
+    banner = build_close_outcome_banner(exp_ch, outcome="expired")
+    text, kb = build_resolved_status_card(exp_ch, resolution_banner=banner)
+    try:
+        if imid:
+            await bot.edit_message_text(
+                inline_message_id=str(imid),
+                text=text,
+                parse_mode="HTML",
+                reply_markup=kb,
+                link_preview_options=_NO_PREVIEW,
+            )
+            return True
+        await bot.edit_message_text(
+            chat_id=int(chat_id),
+            message_id=int(msg_id),
+            text=text,
+            parse_mode="HTML",
+            reply_markup=kb,
+            link_preview_options=_NO_PREVIEW,
+        )
+        return True
+    except BadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return True
+        logger.debug("expired card edit BadRequest cid=%s: %s", exp_info.get("challenge_id"), exc)
+    except RetryAfter:
+        raise
+    except Exception as exc:
+        logger.debug("expired card edit failed cid=%s: %s", exp_info.get("challenge_id"), exc)
+    return False
+
+
 async def refresh_stale_open_panels_once(
     bot=None,
     *,
     now_utc: datetime | None = None,
     limit: int = 20,
 ) -> int:
-    """نوسازی ایمن پنل‌های باز با قدمت >= 3 ساعت بدون تداخل یا اسپم."""
+    """ابتدا پنل‌های سررسیدشده را منقضی و آپدیت می‌کند، سپس پنل‌های باز با قدمت >= 3h را نوسازی می‌کند."""
     active_bot = bot if bot is not None else getattr(runtime, "bot", None)
-    if active_bot is None:
-        return 0
     now = datetime.now(timezone.utc) if now_utc is None else _as_utc(now_utc)
+    processed = 0
+
+    due_expired = await db.expire_due_card_challenge_panels(now_utc=now, limit=50)
+    for exp_info in due_expired:
+        processed += 1
+        if active_bot is not None:
+            try:
+                await _edit_expired_panel_card(active_bot, exp_info)
+            except RetryAfter as exc:
+                wait_s = max(1.0, float(getattr(exc, "retry_after", 5)))
+                logger.warning("card timer expire edit hit RetryAfter=%ss; pausing edits", wait_s)
+                active_bot = None
+            except Exception as exc:
+                logger.debug("card timer expire edit failed: %s", exc)
+
+    if active_bot is None:
+        return processed
+
     cutoff = now - _STALE_REFRESH_AGE
     stale_rows = await db.list_stale_open_card_panels(cutoff, limit=limit)
-    refreshed = 0
     for ch in stale_rows:
         try:
             ok = await edit_open_panel_in_place(active_bot, ch, now_utc=now)
             if ok:
-                refreshed += 1
+                processed += 1
         except RetryAfter as exc:
             wait_s = max(1.0, float(getattr(exc, "retry_after", 5)))
             logger.warning("card timer refresher hit RetryAfter=%ss; pausing batch", wait_s)
             break
         except Exception as exc:
             logger.debug("card timer refresh failed cid=%s: %s", ch.get("id"), exc)
-    return refreshed
+    return processed
 
 
 async def _card_timer_loop() -> None:
@@ -863,9 +987,10 @@ def build_special_card_home(tg_id: int, challenges: list[dict]) -> tuple[str, In
                 open_txt = "🔒 پرونده باز علیه شما"
             else:
                 open_txt = "🛡 پرونده باز علیه طرف مقابل"
+        c_score = int(ch.get("challenge_score") or 0)
         lines.append(
             f"• <code>#{cid}</code> | {m_emoji} {m_label} با {party_lbl}{tg_hint} ({st_fa})\n"
-            f"  🎟 بلیط: شما <b>{my_tk}</b> — <b>{their_tk}</b> طرف مقابل | {open_txt}"
+            f"  ⭐ امتیاز چالش: <b>{c_score}</b> | 🎟 بلیط: شما <b>{my_tk}</b> — <b>{their_tk}</b> طرف مقابل | {open_txt}"
         )
         btn_nick = (
             _clean_plain_text(
@@ -905,10 +1030,12 @@ def build_special_card_detail(ch: dict, tg_id: int) -> tuple[str, InlineKeyboard
     else:
         panel_line = "🔓 <b>پرونده باز:</b> ندارد"
 
+    c_score = int(ch.get("challenge_score") or 0)
     text = (
         f"🎟 <b>مدیریت چالش {m_emoji} {m_label}</b> (<code>#{cid}</code>)\n\n"
         f"👤 <b>طرف مقابل:</b> {party_lbl} (\u2068{html.escape(tg_name)}\u2069)\n"
         f"📌 <b>وضعیت:</b> {st_fa}\n"
+        f"⭐ <b>امتیاز چالش:</b> <b>{c_score}</b>\n"
         f"🎟 <b>بلیط جایزه:</b> شما <b>{my_tk}</b> — <b>{their_tk}</b> {party_lbl}\n"
         f"⚡ <b>استرایک‌ها:</b> شما <b>{my_st}</b> — <b>{their_st}</b> {party_lbl}\n"
         f"{panel_line}"

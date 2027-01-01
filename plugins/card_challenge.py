@@ -529,6 +529,7 @@ class CardChallengePlugin(BasePlugin):
             )
             my_tk = int(ch["owner_tickets"] if is_owner else ch["partner_tickets"])
             their_tk = int(ch["partner_tickets"] if is_owner else ch["owner_tickets"])
+            c_score = int(ch.get("challenge_score") or 0)
             st = "فعال ✅" if ch.get("status") == "active" else "در انتظار تایید ⏳"
             open_mark = ""
             if ch.get("open_panel_offender_id") is not None:
@@ -538,7 +539,7 @@ class CardChallengePlugin(BasePlugin):
                     open_mark = f" | 🛡 پرونده باز علیه {party_lbl}"
             lines.append(
                 f"• <code>#{cid}</code> | {m_emoji} {m_label} با {party_lbl}{tg_hint} ({st})\n"
-                f"  تیکت: شما {my_tk} — {their_tk} {party_lbl}{open_mark}"
+                f"  ⭐ امتیاز چالش: <b>{c_score}</b> | 🎟 بلیط: شما {my_tk} — {their_tk} {party_lbl}{open_mark}"
             )
         lines.append("\nبرای پایان چالش: <code>.کارت پایان شناسه</code>")
         await self._reply_or_edit(event, "\n".join(lines))

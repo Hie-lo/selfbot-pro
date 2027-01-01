@@ -1159,6 +1159,9 @@ class CardChallenge(Base):
     partner_cards_received: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    challenge_score: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     last_card_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     owner_last_ticket_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     partner_last_ticket_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)

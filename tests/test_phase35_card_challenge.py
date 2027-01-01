@@ -463,11 +463,12 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
         assert stale_n == 1
         assert bot.edits[-1]["inline_message_id"] == "imid_test_35"
 
-        # 7) Forgive resolution decrements Bob's ticket (1 -> 0) and unlocks Alice
-        q_forgive = _FakeCbQuery(f"card:res:{cid}:forgive", 2002)
-        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_forgive), None)
+        # 7) Reconcile resolution closes panel with +5 challenge_score and unlocks Alice
+        q_rec = _FakeCbQuery(f"card:res:{cid}:reconcile", 2002)
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_rec), None)
         ch_done = await db.get_card_challenge_by_id(cid)
         assert ch_done["partner_tickets"] == 0
+        assert ch_done["challenge_score"] == 5
         assert ch_done["open_panel_offender_id"] is None
 
         # 8) Cooldown hit right after previous card, then plain HTML fallback after cooldown passes
@@ -749,7 +750,7 @@ async def test_phase35c_reward_ticket_command_and_no_auto_ticket():
         assert ch2["owner_tickets"] == 0
         edit_txt = ev_t_owner.edits[-1]
         assert "🎟 یک بلیط جایزه به <b>\u2068آقارضا\u2069</b> داده شد!" in edit_txt
-        assert "(موجودی بلیط: <b>1</b>)" in edit_txt
+        assert "موجودی بلیط: <b>1</b>" in edit_txt
         assert "<blockquote>شام خوشمزه پختی &lt;heart&gt;</blockquote>" in edit_txt
 
         # 3) Owner hitting `.بلیط` immediately hits 60s cooldown
@@ -981,3 +982,203 @@ async def test_phase35d_reset_guide_main_help_and_special_panel_dashboard():
             SimpleNamespace(callback_query=q_banned, inline_query=None, effective_message=None, effective_chat=None, effective_user=q_banned.from_user),
             SimpleNamespace(user_data={}),
         )
+
+
+@pytest.mark.asyncio
+async def test_phase35e_challenge_score_outcomes_and_option_b_auto_expire():
+    import sqlite3
+
+    await db.close_db()
+    if os.path.exists(_DB_FILE):
+        os.remove(_DB_FILE)
+
+    # Pre-Phase-35E schema without challenge_score
+    con = sqlite3.connect(_DB_FILE)
+    con.execute(
+        """
+        CREATE TABLE card_challenges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            partner_id INTEGER NOT NULL,
+            owner_name VARCHAR(128) NOT NULL DEFAULT '',
+            partner_name VARCHAR(128) NOT NULL DEFAULT '',
+            owner_nickname VARCHAR(32),
+            partner_nickname VARCHAR(32),
+            mode VARCHAR(16) NOT NULL DEFAULT 'couple',
+            status VARCHAR(16) NOT NULL DEFAULT 'active',
+            owner_tickets INTEGER NOT NULL DEFAULT 0,
+            partner_tickets INTEGER NOT NULL DEFAULT 0,
+            owner_strikes INTEGER NOT NULL DEFAULT 0,
+            partner_strikes INTEGER NOT NULL DEFAULT 0,
+            owner_cards_received INTEGER NOT NULL DEFAULT 0,
+            partner_cards_received INTEGER NOT NULL DEFAULT 0,
+            last_card_at DATETIME,
+            owner_last_ticket_at DATETIME,
+            partner_last_ticket_at DATETIME,
+            open_panel_offender_id INTEGER,
+            open_panel_victim_id INTEGER,
+            open_panel_deadline DATETIME,
+            open_panel_inline_msg_id VARCHAR(128),
+            open_panel_chat_id INTEGER,
+            open_panel_msg_id INTEGER,
+            open_panel_last_updated_at DATETIME,
+            created_at DATETIME NOT NULL
+        )
+        """
+    )
+    con.commit()
+    con.close()
+    await db.init_db()
+
+    con2 = sqlite3.connect(_DB_FILE)
+    cols = {r[1] for r in con2.execute("PRAGMA table_info(card_challenges)").fetchall()}
+    con2.close()
+    assert "challenge_score" in cols
+
+    _PROCESSED_MSG_KEYS.clear()
+    bot = _FakeBot()
+    client_owner = _FakeTelethonClient(9101, "پریسا")
+    plug_owner = CardChallengePlugin(client_owner, user_id=50)
+    await plug_owner.start()
+
+    cid = (await db.create_or_reinvite_card_challenge(9101, 9202, owner_name="پریسا", partner_name="کیان", mode="couple"))["challenge"]["id"]
+    await db.respond_card_challenge_invite(cid, 9202, accept=True, responder_name="کیان")
+    await db.set_card_challenge_nickname(cid, 9101, "کیانی")
+
+    # Use recent timestamps (within 24h) for unexpired panel tests; we'll reset/use >25h for Option-B expiry
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=20)
+
+    # 1) `.بلیط` adds +1 ticket to recipient AND +10 to challenge_score
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        ev_tick = _FakeEvent(
+            raw_text=".بلیط سوپرایز قشنگ",
+            out=True,
+            chat_id=9202,
+            msg_id=1001,
+            sender_id=9101,
+            is_private=True,
+        )
+        await plug_owner._on_outgoing_card_cmd(ev_tick)
+        assert "+۱۰ امتیاز چالش" in ev_tick.edits[-1]
+        assert "⭐ امتیاز فعلی: <b>10</b>" in ev_tick.edits[-1]
+    ch1 = await db.get_card_challenge_by_id(cid)
+    assert ch1["partner_tickets"] == 1 and ch1["challenge_score"] == 10
+
+    # Consume partner's ticket first (score unchanged on deduct), then open Strike 1 panel against partner (9202)
+    await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t0)
+    t1 = t0 + timedelta(minutes=5)
+    s_open = await db.apply_card_challenge_strike(cid, 9101, 9202, note="تاخیر", replied_text="ببخشید", now_utc=t1)
+    assert s_open["ok"] is True and s_open["action"] == "open_panel"
+    open_txt, open_kb = ccp.build_open_panel_card(s_open["challenge"], s_open["quote"], now_utc=t1)
+    assert "🎟 عالی از دلم درآورد (+۱ بلیط)" in str(open_kb)
+    assert "🤝 آشتی کردیم" in str(open_kb)
+    assert "😶 بیخیالش" in str(open_kb)
+    assert "⭐ <b>امتیاز چالش:</b> <b>10</b>" in open_txt
+
+    # 2) Offender & third party rejected on all 3 resolve outcomes
+    for bad_uid in (9202, 99999):
+        for outcome in ("bonus", "reconcile", "dismiss"):
+            q_bad = _FakeCbQuery(f"card:res:{cid}:{outcome}", bad_uid)
+            await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_bad), None)
+            assert (await db.get_card_challenge_by_id(cid))["open_panel_offender_id"] == 9202
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == 10
+
+    # 3) Victim clicks `bonus` -> +10 score (10 -> 20) & +1 offender ticket (0 -> 1); double-click is idempotent!
+    q_bonus = _FakeCbQuery(f"card:res:{cid}:bonus", 9101)
+    await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_bonus), None)
+    await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_bonus), None)
+    ch_bonus = await db.get_card_challenge_by_id(cid)
+    assert ch_bonus["challenge_score"] == 20
+    assert ch_bonus["partner_tickets"] == 1
+    assert ch_bonus["partner_strikes"] == 1  # unchanged by resolve
+    assert ch_bonus["open_panel_offender_id"] is None
+    assert "عالی از دلت درآورد" in q_bonus.edits[0]["text"]
+
+    # Consume ticket again & test `dismiss` (-10 score) and going negative from another dismiss
+    t2 = t1 + timedelta(minutes=5)
+    await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t2)
+    t3 = t2 + timedelta(minutes=5)
+    await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t3)
+    q_dis = _FakeCbQuery(f"card:res:{cid}:dismiss", 9101)
+    await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_dis), None)
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == 10
+
+    # Open again, resolve via `reconcile` (+5 -> 15)
+    t4 = t3 + timedelta(minutes=5)
+    await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t4)
+    q_rec = _FakeCbQuery(f"card:res:{cid}:reconcile", 9101)
+    await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_rec), None)
+    ch_rec = await db.get_card_challenge_by_id(cid)
+    assert ch_rec["challenge_score"] == 15 and ch_rec["partner_tickets"] == 0
+
+    # Drop score to 0 -> -10 by resetting and dismissing a fresh panel at t_base (-60h)
+    await db.reset_card_challenge(cid, 9101)
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == 0
+    t_base = datetime.now(timezone.utc) - timedelta(hours=60)
+    await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t_base)
+    q_dis_neg = _FakeCbQuery(f"card:res:{cid}:dismiss", 9101)
+    await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_dis_neg), None)
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == -10
+
+    # 4) Option-B Auto-Expire via background loop (timestamps advance monotonically from -30h)
+    # 4a: NO inline_msg_id & past deadline -> expires in DB!
+    t_past = datetime.now(timezone.utc) - timedelta(hours=30)
+    s_exp1 = await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t_past)
+    assert s_exp1["ok"] is True
+    processed_no_imid = await ccp.refresh_stale_open_panels_once(bot=None, now_utc=datetime.now(timezone.utc))
+    assert processed_no_imid >= 1
+    ch_exp1 = await db.get_card_challenge_by_id(cid)
+    assert ch_exp1["open_panel_offender_id"] is None
+    assert ch_exp1["challenge_score"] == -20
+
+    # 4b: WITH inline_msg_id -> edits inline card to closed expired summary once
+    t_past2 = t_past + timedelta(minutes=5)
+    s_exp2 = await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t_past2)
+    assert s_exp2["ok"] is True
+    await db.set_card_challenge_panel_message(cid, inline_msg_id="imid_exp_35e", now_utc=t_past2)
+    bot.edits.clear()
+    processed_with_imid = await ccp.refresh_stale_open_panels_once(bot, now_utc=datetime.now(timezone.utc))
+    assert processed_with_imid == 1
+    assert any(
+        e.get("inline_message_id") == "imid_exp_35e" and "مهلت تموم شد و پرونده خودکار بسته شد" in e["text"]
+        for e in bot.edits
+    )
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == -30
+    # Second tick does NOT subtract -10 again
+    assert await ccp.refresh_stale_open_panels_once(bot, now_utc=datetime.now(timezone.utc)) == 0
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == -30
+
+    # 5) Lazy expiration BEFORE background tick:
+    # 5a: clicking `bonus` AFTER deadline expires panel (-10) instead of granting +10/+1 ticket
+    t_past3 = t_past2 + timedelta(minutes=5)
+    s_exp3 = await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t_past3)
+    assert s_exp3["ok"] is True
+    q_late = _FakeCbQuery(f"card:res:{cid}:bonus", 9101)
+    await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_late), None)
+    ch_late = await db.get_card_challenge_by_id(cid)
+    assert ch_late["open_panel_offender_id"] is None
+    assert ch_late["partner_tickets"] == 0
+    assert ch_late["challenge_score"] == -40
+    assert any("مهلت تموم شد" in ans[0] for ans in q_late.answers)
+
+    # 5b: offender (9202) sending `.کارت` immediately after deadline unlocks via lazy expiration!
+    t_past4 = t_past3 + timedelta(minutes=5)
+    s_exp4 = await db.apply_card_challenge_strike(cid, 9101, 9202, now_utc=t_past4)
+    assert s_exp4["ok"] is True
+    unblock = await db.apply_card_challenge_strike(cid, 9202, 9101, note="نوبت منه", now_utc=datetime.now(timezone.utc))
+    assert unblock["ok"] is True and unblock["challenge"]["open_panel_offender_id"] == 9101
+    assert unblock["challenge"]["challenge_score"] == -50
+
+    # Verify score appears in `.کارت لیست`, `sp:cc:home`, and `sp:cc:det`, and resets to 0 on `.کارت ریست`
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        ev_lst = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=9202, msg_id=1009, sender_id=9101, is_private=True)
+        await plug_owner._on_outgoing_card_cmd(ev_lst)
+        assert "⭐ امتیاز چالش: <b>-50</b>" in ev_lst.edits[-1]
+
+    home_txt, _ = ccp.build_special_card_home(9101, await db.list_user_card_challenges(9101))
+    det_txt, _ = ccp.build_special_card_detail(await db.get_card_challenge_by_id(cid), 9101)
+    assert "⭐ امتیاز چالش: <b>-50</b>" in home_txt
+    assert "⭐ <b>امتیاز چالش:</b> <b>-50</b>" in det_txt
+
+    await db.reset_card_challenge(cid, 9101)
+    assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == 0
