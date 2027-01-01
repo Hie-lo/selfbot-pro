@@ -443,6 +443,16 @@ async def init_db() -> None:
                 "ON card_quotes(challenge_id, created_at)"
             )
         )
+        cc_info = await conn.execute(sa_text("PRAGMA table_info(card_challenges)"))
+        existing_cc_cols = {row[1] for row in cc_info.fetchall()}
+        for col_name, col_def in (
+            ("owner_nickname", "VARCHAR(32)"),
+            ("partner_nickname", "VARCHAR(32)"),
+        ):
+            if col_name not in existing_cc_cols:
+                await conn.execute(
+                    sa_text(f"ALTER TABLE card_challenges ADD COLUMN {col_name} {col_def}")
+                )
 
     if ADMIN_TELEGRAM_ID:
         try:
@@ -7508,6 +7518,8 @@ def _card_challenge_to_dict(row: CardChallenge) -> dict:
         "partner_id": int(row.partner_id),
         "owner_name": str(row.owner_name or ""),
         "partner_name": str(row.partner_name or ""),
+        "owner_nickname": row.owner_nickname,
+        "partner_nickname": row.partner_nickname,
         "mode": str(row.mode or "couple"),
         "status": str(row.status or "pending"),
         "owner_tickets": int(row.owner_tickets or 0),
@@ -7618,6 +7630,8 @@ async def create_or_reinvite_card_challenge(
         if existing is not None:
             existing.owner_name = o_name or existing.owner_name
             existing.partner_name = p_name or existing.partner_name
+            existing.owner_nickname = None
+            existing.partner_nickname = None
             existing.mode = norm_mode
             existing.status = "pending"
             existing.owner_tickets = 0
@@ -8079,3 +8093,55 @@ async def list_stale_open_card_panels(
             .limit(max(1, int(limit)))
         )
         return [_card_challenge_to_dict(row) for row in res.scalars().all()]
+
+
+_CARD_NICK_BIDI_TRANS = str.maketrans(
+    "", "", "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+CARD_CHALLENGE_MAX_NICKNAME_CHARS = 25
+
+
+def sanitize_card_challenge_nickname(nickname: str | None) -> str | None:
+    """پاک‌سازی کاراکترهای کنترلی و سطر جدید و محدودسازی لقب به ۲۵ کاراکتر."""
+    if nickname is None:
+        return None
+    cleaned = str(nickname).translate(_CARD_NICK_BIDI_TRANS)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return ""
+    return cleaned[:CARD_CHALLENGE_MAX_NICKNAME_CHARS].strip()
+
+
+async def set_card_challenge_nickname(
+    challenge_id: int,
+    setter_user_id: int,
+    nickname: str | None,
+) -> dict:
+    """ثبت یا حذف لقب سفارشی طرف مقابل توسط مالک یا پارتنر چالش."""
+    s_id = int(setter_user_id)
+    cleaned = sanitize_card_challenge_nickname(nickname)
+    if nickname is not None and not cleaned:
+        return {"ok": False, "error": "empty_nickname"}
+
+    async with _session() as s:
+        res = await s.execute(
+            select(CardChallenge).where(CardChallenge.id == int(challenge_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        if s_id == int(row.owner_id):
+            row.partner_nickname = cleaned
+            target_id = int(row.partner_id)
+        elif s_id == int(row.partner_id):
+            row.owner_nickname = cleaned
+            target_id = int(row.owner_id)
+        else:
+            return {"ok": False, "error": "not_participant"}
+        await s.flush()
+        return {
+            "ok": True,
+            "target_user_id": target_id,
+            "nickname": cleaned,
+            "challenge": _card_challenge_to_dict(row),
+        }

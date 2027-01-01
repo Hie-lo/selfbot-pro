@@ -31,7 +31,10 @@ from bot.card_challenge_panel import (
     build_deduct_card_text,
     build_invite_card,
     build_open_panel_card,
+    build_open_panel_lock_warning,
     edit_open_panel_in_place,
+    format_party_label,
+    has_custom_nickname,
     mode_meta,
 )
 from core import runtime
@@ -45,6 +48,7 @@ _CARD_PREFIX_RE = re.compile(r"^\.کارت(?:\s+([\s\S]+))?$")
 _INVITE_RE = re.compile(r"^\.کارت\s+دعوت(?:\s+([\s\S]+))?$")
 _LIST_RE = re.compile(r"^\.کارت\s+لیست(?:\s+.*)?$")
 _END_RE = re.compile(r"^\.کارت\s+پایان(?:\s+([\s\S]+))?$")
+_NICK_RE = re.compile(r"^\.کارت\s+(?:لقب|اسم)(?:\s+([\s\S]*))?$")
 
 _INLINE_TIMEOUT_SECONDS = 10.0
 _DEDUPE_MAX = 512
@@ -144,12 +148,6 @@ def _normalize_digits(s: str) -> str:
         str(s or "")
         .translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
     )
-
-
-def _open_lock_warning(mode: str | None) -> str:
-    if str(mode or "couple").lower() == "couple":
-        return "🔒 اول پرونده باز قبلی رو حل کن و از دلش دربیار، بعد کارت بده!"
-    return "🔒 اول پرونده باز قبلی رو حل کن و تصفیه کن، بعد کارت بده!"
 
 
 class CardChallengePlugin(BasePlugin):
@@ -317,6 +315,9 @@ class CardChallengePlugin(BasePlugin):
         if _END_RE.match(raw):
             await self._handle_end(event, raw, owner_tg)
             return
+        if _NICK_RE.match(raw):
+            await self._handle_nickname(event, raw, owner_tg, outgoing=True)
+            return
 
         m = _CARD_PREFIX_RE.match(raw)
         note = (m.group(1) or "").strip() if m else ""
@@ -331,11 +332,16 @@ class CardChallengePlugin(BasePlugin):
         # زیردستورهای مالک توسط ورودی اجرا نمی‌شوند
         if _INVITE_RE.match(raw) or _LIST_RE.match(raw) or _END_RE.match(raw):
             return
-        if not getattr(event, "is_reply", False):
-            return
 
         owner_tg, owner_name = await self._ensure_owner_info()
         if owner_tg <= 0:
+            return
+
+        if _NICK_RE.match(raw):
+            await self._handle_nickname(event, raw, owner_tg, outgoing=False)
+            return
+
+        if not getattr(event, "is_reply", False):
             return
 
         m = _CARD_PREFIX_RE.match(raw)
@@ -487,7 +493,12 @@ class CardChallengePlugin(BasePlugin):
             is_owner = int(ch["owner_id"]) == int(owner_tg)
             other_id = ch["partner_id"] if is_owner else ch["owner_id"]
             other_raw = ch.get("partner_name") if is_owner else ch.get("owner_name")
-            other_name = html.escape(other_raw or f"کاربر {other_id}")
+            party_lbl = format_party_label(ch, other_id)
+            tg_hint = (
+                ""
+                if has_custom_nickname(ch, other_id) or not other_raw
+                else f" (\u2068{html.escape(other_raw)}\u2069)"
+            )
             my_tk = int(ch["owner_tickets"] if is_owner else ch["partner_tickets"])
             their_tk = int(ch["partner_tickets"] if is_owner else ch["owner_tickets"])
             st = "فعال ✅" if ch.get("status") == "active" else "در انتظار تایید ⏳"
@@ -496,13 +507,132 @@ class CardChallengePlugin(BasePlugin):
                 if int(ch["open_panel_offender_id"]) == int(owner_tg):
                     open_mark = " | 🔒 پرونده باز علیه شما"
                 else:
-                    open_mark = " | 🛡 پرونده باز علیه طرف مقابل"
+                    open_mark = f" | 🛡 پرونده باز علیه {party_lbl}"
             lines.append(
-                f"• <code>#{cid}</code> | {m_emoji} {m_label} با \u2068<b>{other_name}</b>\u2069 ({st})\n"
-                f"  تیکت: شما {my_tk} — {their_tk} طرف مقابل{open_mark}"
+                f"• <code>#{cid}</code> | {m_emoji} {m_label} با {party_lbl}{tg_hint} ({st})\n"
+                f"  تیکت: شما {my_tk} — {their_tk} {party_lbl}{open_mark}"
             )
         lines.append("\nبرای پایان چالش: <code>.کارت پایان شناسه</code>")
         await self._reply_or_edit(event, "\n".join(lines))
+
+    async def _handle_nickname(
+        self,
+        event,
+        raw: str,
+        owner_tg: int,
+        *,
+        outgoing: bool,
+    ) -> None:
+        m = _NICK_RE.match(raw)
+        arg = (m.group(1) or "").strip() if m else ""
+        if not arg:
+            if outgoing:
+                await self._reply_or_edit(
+                    event,
+                    "💡 برای تنظیم لقب طرف مقابل: <code>.کارت لقب پیشی کوچولو</code>\n"
+                    "برای بازگردانی به حالت پیش‌فرض: <code>.کارت لقب حذف</code>",
+                )
+            return
+
+        is_private = bool(getattr(event, "is_private", False))
+        is_reply = bool(getattr(event, "is_reply", False))
+
+        if outgoing:
+            setter_id = int(owner_tg)
+            target_id: int | None = None
+            if is_reply:
+                try:
+                    rmsg = await event.get_reply_message()
+                except Exception:
+                    rmsg = None
+                if rmsg is not None:
+                    r_ent = None
+                    try:
+                        r_ent = await rmsg.get_sender()
+                    except Exception:
+                        r_ent = None
+                    target_id = getattr(rmsg, "sender_id", None) or getattr(r_ent, "id", None)
+            elif is_private and int(event.chat_id) > 0 and int(event.chat_id) != owner_tg:
+                target_id = int(event.chat_id)
+            else:
+                await self._reply_or_edit(
+                    event,
+                    "💡 در گروه روی پیام طرف مقابل ریپلای بزن و بفرست: <code>.کارت لقب نام</code>",
+                )
+                return
+        else:
+            sender_ent = None
+            try:
+                sender_ent = await event.get_sender()
+            except Exception:
+                sender_ent = None
+            sender_id = getattr(event, "sender_id", None) or getattr(sender_ent, "id", None)
+            if not sender_id or int(sender_id) <= 0 or int(sender_id) == int(owner_tg):
+                return
+            if sender_ent is not None and bool(getattr(sender_ent, "bot", False)):
+                return
+            if is_reply:
+                try:
+                    rmsg = await event.get_reply_message()
+                except Exception:
+                    rmsg = None
+                if rmsg is None:
+                    return
+                r_id = getattr(rmsg, "sender_id", None)
+                if r_id is None:
+                    try:
+                        r_ent = await rmsg.get_sender()
+                        r_id = getattr(r_ent, "id", None)
+                    except Exception:
+                        r_id = None
+                if r_id is None or int(r_id) != int(owner_tg):
+                    return
+            elif not is_private:
+                return
+            setter_id = int(sender_id)
+            target_id = int(owner_tg)
+
+        if target_id is None or int(target_id) <= 0 or int(target_id) == setter_id:
+            return
+        target_id = int(target_id)
+
+        ch = await db.get_active_card_challenge_between(setter_id, target_id)
+        if ch is None:
+            if outgoing:
+                await self._reply_or_edit(
+                    event,
+                    "💡 با این کاربر هنوز چالش فعالی نداری.",
+                )
+            return
+
+        cid = int(ch["id"])
+        msg_id = int(getattr(getattr(event, "message", None), "id", None) or getattr(event, "id", 0) or 0)
+        chat_id = int(event.chat_id)
+
+        async with _get_challenge_lock(cid):
+            if msg_id > 0 and _mark_event_seen(cid, chat_id, msg_id):
+                return
+            is_clear = arg in ("حذف", "پاک")
+            nick_val = None if is_clear else arg
+            res = await db.set_card_challenge_nickname(cid, setter_id, nick_val)
+
+        if not res.get("ok"):
+            if res.get("error") == "empty_nickname":
+                await self._reply_or_edit(event, "⚠️ لقب انتخاب‌شده معتبر نیست.")
+            return
+
+        updated = res["challenge"]
+        label = format_party_label(updated, target_id)
+        if nick_val is None:
+            await self._reply_or_edit(
+                event,
+                f"🗑 لقب سفارشی حذف شد و از الان با عنوان «{label}» نمایش داده می‌شود.",
+            )
+        else:
+            await self._reply_or_edit(
+                event,
+                f"✅ لقب جدید ثبت شد: {label}",
+            )
 
     async def _handle_end(self, event, raw: str, owner_tg: int) -> None:
         m = _END_RE.match(raw)
@@ -653,7 +783,12 @@ class CardChallengePlugin(BasePlugin):
             err = res.get("error")
             ch_err = res.get("challenge") or ch_pre
             if err == "open_panel_locked":
-                await self._reply_or_edit(event, _open_lock_warning(ch_err.get("mode")))
+                await self._reply_or_edit(
+                    event,
+                    build_open_panel_lock_warning(
+                        ch_err, ch_err.get("open_panel_victim_id") or offender_id
+                    ),
+                )
                 return
             if err == "cooldown":
                 rem = int(res.get("remaining_seconds") or 1)

@@ -92,20 +92,64 @@ def format_card_remaining_timer(
     return f"⏳ {max(1, secs)} ثانیه مانده", False
 
 
-def _participant_names(challenge: dict) -> tuple[str, str]:
-    owner_name = _h_bidi(challenge.get("owner_name"), fallback=f"کاربر {challenge.get('owner_id')}")
-    partner_name = _h_bidi(challenge.get("partner_name"), fallback=f"کاربر {challenge.get('partner_id')}")
-    return owner_name, partner_name
+def format_party_label(challenge: dict | None, target_user_id: int | None) -> str:
+    """نمایش لقب سفارشی (بولد و ایزوله BiDi بدون پسوند «ـت») یا برچسب پیش‌فرض حالت چالش."""
+    mode = str((challenge or {}).get("mode") or "couple").lower()
+    default_label = "پارتنرت" if mode == "couple" else "رفیقت"
+    if not challenge or target_user_id is None:
+        return default_label
+    t_id = int(target_user_id)
+    oid = int(challenge.get("owner_id") or 0)
+    pid = int(challenge.get("partner_id") or 0)
+    raw_nick: str | None = None
+    if t_id == oid:
+        raw_nick = challenge.get("owner_nickname")
+    elif t_id == pid:
+        raw_nick = challenge.get("partner_nickname")
+    clean = str(raw_nick or "").translate(_BIDI_TRANS)
+    clean = " ".join(clean.split()).strip()[:25].strip()
+    if clean:
+        return f"<b>\u2068{html.escape(clean)}\u2069</b>"
+    return default_label
+
+
+def has_custom_nickname(challenge: dict | None, target_user_id: int | None) -> bool:
+    if not challenge or target_user_id is None:
+        return False
+    t_id = int(target_user_id)
+    raw = None
+    if t_id == int(challenge.get("owner_id") or 0):
+        raw = challenge.get("owner_nickname")
+    elif t_id == int(challenge.get("partner_id") or 0):
+        raw = challenge.get("partner_nickname")
+    return bool(str(raw or "").translate(_BIDI_TRANS).strip())
+
+
+def build_open_panel_lock_warning(challenge: dict | None, victim_id: int | None) -> str:
+    """متن هشدار قفل پرونده باز با پشتیبانی از لقب سفارشی طرف مقابل."""
+    label = format_party_label(challenge, victim_id)
+    mode = str((challenge or {}).get("mode") or "couple").lower()
+    if mode == "couple":
+        return f"⚠️ هنوز از دل {label} درنیاوردی! اول پرونده‌ی بازِ خودت رو ببند، بعد کارت بده 😉"
+    return f"⚠️ هنوز با {label} تصفیه نکردی! اول پرونده‌ی بازِ خودت رو ببند، بعد کارت بده 😉"
 
 
 def _name_for_id(challenge: dict, uid: int | None) -> str:
     if uid is None:
         return _h_bidi("کاربر")
+    if has_custom_nickname(challenge, uid):
+        return format_party_label(challenge, uid)
     if int(uid) == int(challenge.get("owner_id") or 0):
         return _h_bidi(challenge.get("owner_name"), fallback=f"کاربر {uid}")
     if int(uid) == int(challenge.get("partner_id") or 0):
         return _h_bidi(challenge.get("partner_name"), fallback=f"کاربر {uid}")
     return _h_bidi(f"کاربر {uid}")
+
+
+def _participant_names(challenge: dict) -> tuple[str, str]:
+    owner_name = _name_for_id(challenge, challenge.get("owner_id"))
+    partner_name = _name_for_id(challenge, challenge.get("partner_id"))
+    return owner_name, partner_name
 
 
 def build_invite_card(challenge: dict) -> tuple[str, InlineKeyboardMarkup]:

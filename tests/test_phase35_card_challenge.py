@@ -429,7 +429,7 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
             reply_msg=_FakeReplyMsg(msg_id=89, sender_id=2002, text="هوم"),
         )
         await plug_alice._on_outgoing_card_cmd(ev_locked)
-        assert any("از دلش دربیار" in t for t in ev_locked.edits)
+        assert any("از دل " in t and "درنیاوردی" in t for t in ev_locked.edits)
 
         # 5) Archive view + back button
         q_arch = _FakeCbQuery(f"card:arch:{cid}:0", 1001)
@@ -500,3 +500,181 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
         ev_list = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=2002, msg_id=407, sender_id=1001)
         await plug_alice._on_outgoing_card_cmd(ev_list)
         assert any(f"#{cid}" in t for t in ev_list.edits)
+
+
+@pytest.mark.asyncio
+async def test_phase35b_custom_nicknames_migration_sanitization_and_routing():
+    import sqlite3
+
+    await db.close_db()
+    if os.path.exists(_DB_FILE):
+        os.remove(_DB_FILE)
+
+    # Create pre-Phase-35B card_challenges table WITHOUT nickname columns
+    con = sqlite3.connect(_DB_FILE)
+    con.execute(
+        """
+        CREATE TABLE card_challenges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            partner_id INTEGER NOT NULL,
+            owner_name VARCHAR(128) NOT NULL DEFAULT '',
+            partner_name VARCHAR(128) NOT NULL DEFAULT '',
+            mode VARCHAR(16) NOT NULL DEFAULT 'couple',
+            status VARCHAR(16) NOT NULL DEFAULT 'active',
+            owner_tickets INTEGER NOT NULL DEFAULT 0,
+            partner_tickets INTEGER NOT NULL DEFAULT 0,
+            owner_cards_received INTEGER NOT NULL DEFAULT 0,
+            partner_cards_received INTEGER NOT NULL DEFAULT 0,
+            last_card_at DATETIME,
+            open_panel_offender_id INTEGER,
+            open_panel_victim_id INTEGER,
+            open_panel_deadline DATETIME,
+            open_panel_inline_msg_id VARCHAR(128),
+            open_panel_chat_id INTEGER,
+            open_panel_msg_id INTEGER,
+            open_panel_last_updated_at DATETIME,
+            created_at DATETIME NOT NULL
+        )
+        """
+    )
+    con.commit()
+    con.close()
+
+    # init_db must idempotently migrate owner_nickname & partner_nickname
+    await db.init_db()
+    await db.init_db()
+
+    con2 = sqlite3.connect(_DB_FILE)
+    cols = {r[1] for r in con2.execute("PRAGMA table_info(card_challenges)").fetchall()}
+    con2.close()
+    assert "owner_nickname" in cols and "partner_nickname" in cols
+
+    _PROCESSED_MSG_KEYS.clear()
+    bot = _FakeBot()
+    client_alice = _FakeTelethonClient(3001, "Alice")
+    plug_alice = CardChallengePlugin(client_alice, user_id=10)
+    await plug_alice.start()
+
+    # Create & accept challenge directly
+    res_c = await db.create_or_reinvite_card_challenge(3001, 4002, owner_name="علی", partner_name="سارا", mode="couple")
+    assert res_c["ok"] is True
+    cid = res_c["challenge"]["id"]
+    await db.respond_card_challenge_invite(cid, 4002, accept=True, responder_name="سارا")
+
+    # Default format_party_label before nicknames
+    ch0 = await db.get_card_challenge_by_id(cid)
+    assert ccp.format_party_label(ch0, 4002) == "پارتنرت"
+    assert ccp.format_party_label(ch0, 3001) == "پارتنرت"
+
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        # 1) Owner sets partner_nickname via `.کارت لقب پیشی کوچولو` in PV
+        ev_set_owner = _FakeEvent(
+            raw_text=".کارت لقب پیشی کوچولو",
+            out=True,
+            chat_id=4002,
+            msg_id=501,
+            sender_id=3001,
+            is_private=True,
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_set_owner)
+        ch1 = await db.get_card_challenge_by_id(cid)
+        assert ch1["partner_nickname"] == "پیشی کوچولو"
+        assert ch1["owner_nickname"] is None
+        assert "پیشی کوچولو" in ev_set_owner.edits[-1]
+        # Verify NOT misparsed as a card quote/strike
+        quotes_0, total_0 = await db.list_card_challenge_quotes(cid)
+        assert total_0 == 0 and quotes_0 == []
+
+        # 2) Non-selfbot partner sets owner_nickname via `.کارت اسم آقاپسر` in PV
+        ev_set_partner = _FakeEvent(
+            raw_text=".کارت اسم آقاپسر",
+            out=False,
+            chat_id=4002,
+            msg_id=502,
+            sender_id=4002,
+            sender_name="سارا",
+            is_private=True,
+        )
+        await plug_alice._on_incoming_card_cmd(ev_set_partner)
+        ch2 = await db.get_card_challenge_by_id(cid)
+        assert ch2["owner_nickname"] == "آقاپسر"
+        assert ch2["partner_nickname"] == "پیشی کوچولو"
+        quotes_0b, total_0b = await db.list_card_challenge_quotes(cid)
+        assert total_0b == 0
+
+        # 3) Check format_party_label exact formatting (bold + BiDi isolation, NO 'ت' suffix)
+        lbl_p = ccp.format_party_label(ch2, 4002)
+        assert lbl_p == "<b>\u2068پیشی کوچولو\u2069</b>"
+        assert "پارتنرت" not in lbl_p
+
+        # 4) Open reconciliation panel + lock warning + deduct card + `.کارت لیست` all show custom nicknames
+        t0 = datetime.now(timezone.utc) - timedelta(minutes=10)
+        s1 = await db.apply_card_challenge_strike(cid, 4002, 3001, note="دیر اومدی", replied_text="ببخشید", now_utc=t0)
+        assert s1["ok"] is True
+        panel_txt, _ = ccp.build_open_panel_card(s1["challenge"], s1["quote"], now_utc=t0)
+        assert "<b>\u2068آقاپسر\u2069</b>" in panel_txt
+        assert "<b>\u2068پیشی کوچولو\u2069</b>" in panel_txt
+
+        # Offender (Alice) tries `.کارت` -> lock warning shows partner's custom nickname!
+        ev_locked_nick = _FakeEvent(
+            raw_text=".کارت جوابی",
+            out=True,
+            chat_id=-100999,
+            msg_id=503,
+            sender_id=3001,
+            reply_msg=_FakeReplyMsg(msg_id=77, sender_id=4002, text="هوم"),
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_locked_nick)
+        assert any("هنوز از دل <b>\u2068پیشی کوچولو\u2069</b> درنیاوردی" in t for t in ev_locked_nick.edits)
+
+        # `.کارت لیست` shows custom nickname
+        ev_list_nick = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=4002, msg_id=504, sender_id=3001, is_private=True)
+        await plug_alice._on_outgoing_card_cmd(ev_list_nick)
+        assert any("<b>\u2068پیشی کوچولو\u2069</b>" in t for t in ev_list_nick.edits)
+
+        # Resolve panel and check deduct card text with custom nickname
+        await db.resolve_card_challenge_panel(cid, 4002, resolution="keep")
+        s_deduct = await db.apply_card_challenge_strike(cid, 3001, 4002, note="تلافی", now_utc=datetime.now(timezone.utc))
+        deduct_txt = ccp.build_deduct_card_text(s_deduct["challenge"], s_deduct["quote"], giver_id=3001, offender_id=4002)
+        assert "<b>\u2068آقاپسر\u2069</b>" in deduct_txt
+        assert "<b>\u2068پیشی کوچولو\u2069</b>" in deduct_txt
+
+        # 5) Sanitization: newlines collapsed, max 25 chars enforced, HTML escaped & BiDi-isolated
+        ev_san = _FakeEvent(
+            raw_text=".کارت لقب <tag>\n\n123456789012345678901234567890",
+            out=True,
+            chat_id=4002,
+            msg_id=505,
+            sender_id=3001,
+            is_private=True,
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_san)
+        ch3 = await db.get_card_challenge_by_id(cid)
+        assert "\n" not in (ch3["partner_nickname"] or "")
+        assert len(ch3["partner_nickname"] or "") == 25
+        lbl_esc = ccp.format_party_label(ch3, 4002)
+        assert "&lt;tag&gt;" in lbl_esc and lbl_esc.startswith("<b>\u2068") and lbl_esc.endswith("\u2069</b>")
+
+        # Empty / whitespace-only rejected in DB helper
+        bad_empty = await db.set_card_challenge_nickname(cid, 3001, "   \n\t  ")
+        assert bad_empty["ok"] is False and bad_empty["error"] == "empty_nickname"
+
+        # 6) `.کارت لقب حذف` resets back to default mode label (`پارتنرت` / `رفیقت`)
+        ev_del = _FakeEvent(
+            raw_text=".کارت لقب حذف",
+            out=True,
+            chat_id=4002,
+            msg_id=506,
+            sender_id=3001,
+            is_private=True,
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_del)
+        ch4 = await db.get_card_challenge_by_id(cid)
+        assert ch4["partner_nickname"] is None
+        assert ccp.format_party_label(ch4, 4002) == "پارتنرت"
+
+        await db.update_card_challenge_mode(cid, 3001, "friend")
+        # simulate friend mode reset label
+        ch4_friend = dict(ch4, mode="friend")
+        assert ccp.format_party_label(ch4_friend, 4002) == "رفیقت"

@@ -1133,6 +1133,8 @@ class CardChallenge(Base):
     partner_name: Mapped[str] = mapped_column(
         String(128), default="", server_default="", nullable=False
     )
+    owner_nickname: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    partner_nickname: Mapped[str | None] = mapped_column(String(32), nullable=True)
     mode: Mapped[str] = mapped_column(
         String(16), default="couple", server_default="couple", nullable=False
     )
