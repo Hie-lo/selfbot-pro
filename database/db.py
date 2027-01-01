@@ -7819,6 +7819,36 @@ async def get_active_card_challenge_between(
         return _card_challenge_to_dict(row)
 
 
+async def get_current_card_challenge_between(
+    uid_a: int,
+    uid_b: int,
+    *,
+    now_utc: datetime | None = None,
+) -> dict | None:
+    """دریافت چالش فعال یا در انتظار بین دو کاربر همراه با انقضای تنبل پنل منقضی‌شده."""
+    a = int(uid_a)
+    b = int(uid_b)
+    if a <= 0 or b <= 0 or a == b:
+        return None
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    async with _session() as s:
+        res = await s.execute(
+            select(CardChallenge).where(
+                CardChallenge.status.in_(("active", "pending")),
+                or_(
+                    and_(CardChallenge.owner_id == a, CardChallenge.partner_id == b),
+                    and_(CardChallenge.owner_id == b, CardChallenge.partner_id == a),
+                ),
+            )
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return None
+        _expire_panel_row_if_due(row, now)
+        _maybe_apply_clean_reset(row, now)
+        return _card_challenge_to_dict(row)
+
+
 async def list_user_card_challenges(
     tg_id: int,
     *,

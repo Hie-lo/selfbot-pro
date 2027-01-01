@@ -47,6 +47,7 @@ from core.feature_registry import get_feature, list_controllable_features  # noq
 from core.plugin_manager import ALWAYS_ON_PLUGINS  # noqa: E402
 from database import db  # noqa: E402
 from plugins.card_challenge import (  # noqa: E402
+    _ACTIVE_SELFBOT_PLUGINS,
     _PROCESSED_MSG_KEYS,
     CardChallengePlugin,
     extract_replied_preview,
@@ -104,6 +105,9 @@ class _FakeTelethonClient:
 
     def add_event_handler(self, cb, ev):
         self.handlers.append((cb, ev))
+
+    def remove_event_handler(self, cb, ev=None):
+        self.handlers = [(c, e) for (c, e) in self.handlers if c is not cb]
 
     async def get_me(self):
         return SimpleNamespace(id=self.me_id, first_name=self.me_name, last_name="", username=f"u{self.me_id}")
@@ -339,6 +343,7 @@ async def test_db_invite_limits_duplicates_strike_tiers_deduct_and_14d_reset():
 async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loop():
     await _fresh_db()
     _PROCESSED_MSG_KEYS.clear()
+    _ACTIVE_SELFBOT_PLUGINS.clear()
 
     bot = _FakeBot()
     client_alice = _FakeTelethonClient(1001, "Alice <script>")
@@ -372,8 +377,9 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
         await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_acc), None)
         assert (await db.get_card_challenge_by_id(cid))["status"] == "active"
 
-        # 2) Partner (incoming on Alice's client) replies `.کارت یادداشت تست` to Alice -> opens panel!
-        # Also test dual-selfbot dedupe when same msg_id hits plug_bob outgoing!
+        # 2) Partner has an active selfbot too (plug_bob.start() is active):
+        # Alice's incoming handler silently yields to Bob's outgoing handler (single-executor rule),
+        # so Bob executes ONCE via his own selfbot and Alice emits zero duplicates/cross-warnings!
         ev_partner_in = _FakeEvent(
             raw_text=".کارت <b>یادداشت</b>",
             out=False,
@@ -383,11 +389,12 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
             sender_name="Bob & Co",
             reply_msg=_FakeReplyMsg(msg_id=88, sender_id=1001, sender_name="Alice <script>", text="دیر اومدی <3", photo=object()),
         )
+        alice_iq_before = len(client_alice.inline_queries)
         await plug_alice._on_incoming_card_cmd(ev_partner_in)
-        assert any(iq["query"] == f"card:pnl:{cid}" for iq in client_alice.inline_queries)
+        assert len(client_alice.inline_queries) == alice_iq_before
+        assert ev_partner_in.replies == []
 
-        # Duplicate outgoing event on Bob's client for same (cid, chat_id, msg_id=404) is ignored cleanly
-        ev_bob_out_dup = _FakeEvent(
+        ev_bob_out = _FakeEvent(
             raw_text=".کارت <b>یادداشت</b>",
             out=True,
             chat_id=-1001234,
@@ -395,8 +402,12 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
             sender_id=2002,
             reply_msg=_FakeReplyMsg(msg_id=88, sender_id=1001, sender_name="Alice <script>", text="دیر اومدی <3", photo=object()),
         )
-        await plug_bob._on_outgoing_card_cmd(ev_bob_out_dup)
-        assert len(client_bob.inline_queries) == 0
+        await plug_bob._on_outgoing_card_cmd(ev_bob_out)
+        assert any(iq["query"] == f"card:pnl:{cid}" for iq in client_bob.inline_queries)
+        # Re-delivering exact same message ID again is ignored cleanly by dedupe
+        bob_iq_after = len(client_bob.inline_queries)
+        await plug_bob._on_outgoing_card_cmd(ev_bob_out)
+        assert len(client_bob.inline_queries) == bob_iq_after
 
         # 3) Inline query routing order + ChosenInlineResult stores inline_message_id
         app = Application.builder().token("1:x").build()
@@ -507,10 +518,13 @@ async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loo
         await plug_alice._on_outgoing_card_cmd(ev_fallback)
         assert any("پرونده باز چالش" in m["text"] and "&lt;safe&gt;" in m["text"] for m in client_alice.sent_messages)
 
-        # 9) `.کارت لیست`
+        # 9) `.کارت لیست` — deleted in partner/group chat & sent exclusively to owner's Bot PV
         ev_list = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=2002, msg_id=407, sender_id=1001)
         await plug_alice._on_outgoing_card_cmd(ev_list)
-        assert any(f"#{cid}" in t for t in ev_list.edits)
+        assert ev_list.deleted is True
+        assert ev_list.edits == []
+        assert bot.sent and bot.sent[-1]["chat_id"] == 1001
+        assert f"#{cid}" in bot.sent[-1]["text"]
 
 
 @pytest.mark.asyncio
@@ -562,6 +576,7 @@ async def test_phase35b_custom_nicknames_migration_sanitization_and_routing():
     assert "owner_nickname" in cols and "partner_nickname" in cols
 
     _PROCESSED_MSG_KEYS.clear()
+    _ACTIVE_SELFBOT_PLUGINS.clear()
     bot = _FakeBot()
     client_alice = _FakeTelethonClient(3001, "Alice")
     plug_alice = CardChallengePlugin(client_alice, user_id=10)
@@ -639,10 +654,13 @@ async def test_phase35b_custom_nicknames_migration_sanitization_and_routing():
         await plug_alice._on_outgoing_card_cmd(ev_locked_nick)
         assert any("هنوز از دل <b>\u2068پیشی کوچولو\u2069</b> درنیاوردی" in t for t in ev_locked_nick.edits)
 
-        # `.کارت لیست` shows custom nickname
+        # `.کارت لیست` shows custom nickname privately in owner's Bot PV
         ev_list_nick = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=4002, msg_id=504, sender_id=3001, is_private=True)
         await plug_alice._on_outgoing_card_cmd(ev_list_nick)
-        assert any("<b>\u2068پیشی کوچولو\u2069</b>" in t for t in ev_list_nick.edits)
+        assert ev_list_nick.deleted is True
+        assert ev_list_nick.edits == []
+        assert bot.sent and bot.sent[-1]["chat_id"] == 3001
+        assert "<b>\u2068پیشی کوچولو\u2069</b>" in bot.sent[-1]["text"]
 
         # Resolve panel and grant reward ticket, then check deduct card text with custom nickname
         await db.resolve_card_challenge_panel(cid, 4002, resolution="keep")
@@ -697,6 +715,7 @@ async def test_phase35b_custom_nicknames_migration_sanitization_and_routing():
 async def test_phase35c_reward_ticket_command_and_no_auto_ticket():
     await _fresh_db()
     _PROCESSED_MSG_KEYS.clear()
+    _ACTIVE_SELFBOT_PLUGINS.clear()
 
     bot = _FakeBot()
     client_owner = _FakeTelethonClient(5001, "مهسا")
@@ -767,6 +786,7 @@ async def test_phase35c_reward_ticket_command_and_no_auto_ticket():
         assert (await db.get_card_challenge_by_id(cid))["partner_tickets"] == 1
 
         # 4) Non-selfbot partner independently gives `.بلیط` replying in group (independent cooldown + dual dedupe)
+        await plug_partner.stop()
         ev_t_partner = _FakeEvent(
             raw_text=".بلیط چون مهربونی",
             out=False,
@@ -825,6 +845,7 @@ async def test_phase35c_reward_ticket_command_and_no_auto_ticket():
 async def test_phase35d_reset_guide_main_help_and_special_panel_dashboard():
     await _fresh_db()
     _PROCESSED_MSG_KEYS.clear()
+    _ACTIVE_SELFBOT_PLUGINS.clear()
 
     from bot import handlers as bot_handlers
     from bot import keyboards as bot_kb
@@ -863,7 +884,7 @@ async def test_phase35d_reset_guide_main_help_and_special_panel_dashboard():
     await plug_owner.start()
 
     with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
-        # 3) Partner attempting `.کارت ریست` is strictly blocked without touching DB
+        # 3) Non-selfbot partner attempting `.کارت ریست` is silently ignored without touching DB or warning
         ev_partner_rst = _FakeEvent(
             raw_text=".کارت ریست",
             out=False,
@@ -874,7 +895,8 @@ async def test_phase35d_reset_guide_main_help_and_special_panel_dashboard():
             is_private=True,
         )
         await plug_owner._on_incoming_card_cmd(ev_partner_rst)
-        assert any("فقط توسط سازنده‌ی چالش" in r for r in ev_partner_rst.replies)
+        assert ev_partner_rst.replies == []
+        assert ev_partner_rst.edits == []
         ch_intact = await db.get_card_challenge_by_id(cid)
         assert ch_intact["owner_tickets"] == 1 and ch_intact["partner_strikes"] == 1
         assert ch_intact["open_panel_offender_id"] == 8002
@@ -1036,6 +1058,7 @@ async def test_phase35e_challenge_score_outcomes_and_option_b_auto_expire():
     assert "challenge_score" in cols
 
     _PROCESSED_MSG_KEYS.clear()
+    _ACTIVE_SELFBOT_PLUGINS.clear()
     bot = _FakeBot()
     client_owner = _FakeTelethonClient(9101, "پریسا")
     plug_owner = CardChallengePlugin(client_owner, user_id=50)
@@ -1169,11 +1192,14 @@ async def test_phase35e_challenge_score_outcomes_and_option_b_auto_expire():
     assert unblock["ok"] is True and unblock["challenge"]["open_panel_offender_id"] == 9101
     assert unblock["challenge"]["challenge_score"] == -50
 
-    # Verify score appears in `.کارت لیست`, `sp:cc:home`, and `sp:cc:det`, and resets to 0 on `.کارت ریست`
+    # Verify score appears in `.کارت لیست` (Bot PV), `sp:cc:home`, and `sp:cc:det`, and resets to 0 on `.کارت ریست`
     with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
         ev_lst = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=9202, msg_id=1009, sender_id=9101, is_private=True)
         await plug_owner._on_outgoing_card_cmd(ev_lst)
-        assert "⭐ امتیاز چالش: <b>-50</b>" in ev_lst.edits[-1]
+        assert ev_lst.deleted is True
+        assert ev_lst.edits == []
+        assert bot.sent and bot.sent[-1]["chat_id"] == 9101
+        assert "⭐ امتیاز چالش: <b>-50</b>" in bot.sent[-1]["text"]
 
     home_txt, _ = ccp.build_special_card_home(9101, await db.list_user_card_challenges(9101))
     det_txt, _ = ccp.build_special_card_detail(await db.get_card_challenge_by_id(cid), 9101)
@@ -1182,3 +1208,276 @@ async def test_phase35e_challenge_score_outcomes_and_option_b_auto_expire():
 
     await db.reset_card_challenge(cid, 9101)
     assert (await db.get_card_challenge_by_id(cid))["challenge_score"] == 0
+
+
+@pytest.mark.asyncio
+async def test_phase35f_dual_selfbot_status_and_private_list():
+    from sqlalchemy import update
+    from database.models import CardChallenge
+
+    await _fresh_db()
+    _PROCESSED_MSG_KEYS.clear()
+    _ACTIVE_SELFBOT_PLUGINS.clear()
+
+    u_a = await db.create_user(11001, first_name="سارا")
+    u_b = await db.create_user(12002, first_name="آرش")
+    await db.create_user(13003, first_name="مریم")
+
+    c_main = await db.create_or_reinvite_card_challenge(11001, 12002, mode="couple", owner_name="سارا", partner_name="آرش")
+    assert c_main["ok"] is True
+    cid = c_main["challenge"]["id"]
+    await db.respond_card_challenge_invite(cid, 12002, accept=True, responder_name="آرش")
+
+    c_other = await db.create_or_reinvite_card_challenge(11001, 13003, mode="friend", owner_name="سارا", partner_name="مریم")
+    assert c_other["ok"] is True
+    other_cid = c_other["challenge"]["id"]
+    await db.respond_card_challenge_invite(other_cid, 13003, accept=True, responder_name="مریم")
+
+    bot = _FakeBot()
+    cli_a = _FakeTelethonClient(11001, "سارا")
+    cli_b = _FakeTelethonClient(12002, "آرش")
+    plug_a = CardChallengePlugin(cli_a, user_id=u_a["id"])
+    plug_b = CardChallengePlugin(cli_b, user_id=u_b["id"])
+    await plug_a.start()
+    await plug_b.start()
+
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        # 1) DUAL SELFBOT ACTIVE (BOTH plug_a and plug_b connected)
+        # In PV, Telegram assigns DIFFERENT msg_id to Client A (incoming=501) vs Client B (outgoing=9501)!
+        ev_pv_in_a = _FakeEvent(
+            raw_text=".کارت یادداشت دوطرفه",
+            out=False,
+            chat_id=12002,
+            msg_id=501,
+            sender_id=12002,
+            sender_name="آرش",
+            is_private=True,
+            reply_msg=_FakeReplyMsg(msg_id=11, sender_id=11001, sender_name="سارا", text="سلام"),
+        )
+        ev_pv_out_b = _FakeEvent(
+            raw_text=".کارت یادداشت دوطرفه",
+            out=True,
+            chat_id=11001,
+            msg_id=9501,
+            sender_id=12002,
+            sender_name="آرش",
+            is_private=True,
+            reply_msg=_FakeReplyMsg(msg_id=11, sender_id=11001, sender_name="سارا", text="سلام"),
+        )
+        await plug_a._on_incoming_card_cmd(ev_pv_in_a)
+        await plug_b._on_outgoing_card_cmd(ev_pv_out_b)
+        assert ev_pv_in_a.replies == [] and ev_pv_in_a.edits == [] and len(cli_a.inline_queries) == 0
+        assert len(cli_b.inline_queries) == 1 and cli_b.inline_queries[0]["query"] == f"card:pnl:{cid}"
+
+        # Inline query by partner_id=12002 returns `card:pnl:<cid>` result!
+        iq_partner = Update(
+            update_id=101,
+            inline_query=InlineQuery(
+                id="iq_p1",
+                from_user=TgUser(id=12002, first_name="آرش", is_bot=False),
+                query=f"card:pnl:{cid}",
+                offset="",
+            ),
+        )
+        captured_iq: list = []
+
+        async def _capture_iq(self, results, **kwargs):
+            captured_iq.extend(results)
+            return True
+
+        with patch.object(InlineQuery, "answer", new=_capture_iq):
+            await ccp.on_card_inline_query(iq_partner, None)
+        assert len(captured_iq) == 1
+
+        # Resolve open panel first so partner `.بلیط` & subsequent checks run cleanly
+        await db.resolve_card_challenge_panel(cid, 11001, resolution="keep")
+
+        # Partner runs `.بلیط` in group -> A stays 100% silent, B executes once
+        ev_tick_in_a = _FakeEvent(
+            raw_text=".بلیط مرسی",
+            out=False,
+            chat_id=-100444,
+            msg_id=502,
+            sender_id=12002,
+            sender_name="آرش",
+            reply_msg=_FakeReplyMsg(msg_id=12, sender_id=11001, sender_name="سارا", text="لطف کردی"),
+        )
+        ev_tick_out_b = _FakeEvent(
+            raw_text=".بلیط مرسی",
+            out=True,
+            chat_id=-100444,
+            msg_id=502,
+            sender_id=12002,
+            sender_name="آرش",
+            reply_msg=_FakeReplyMsg(msg_id=12, sender_id=11001, sender_name="سارا", text="لطف کردی"),
+        )
+        await plug_a._on_incoming_card_cmd(ev_tick_in_a)
+        await plug_b._on_outgoing_card_cmd(ev_tick_out_b)
+        assert ev_tick_in_a.replies == [] and len(ev_tick_out_b.edits) == 1
+
+        # Partner runs `.کارت لقب` in PV -> A stays 100% silent, B sets `owner_nickname`
+        ev_nick_in_a = _FakeEvent(
+            raw_text=".کارت لقب ساراجون",
+            out=False,
+            chat_id=12002,
+            msg_id=503,
+            sender_id=12002,
+            is_private=True,
+        )
+        ev_nick_out_b = _FakeEvent(
+            raw_text=".کارت لقب ساراجون",
+            out=True,
+            chat_id=11001,
+            msg_id=9503,
+            sender_id=12002,
+            is_private=True,
+        )
+        await plug_a._on_incoming_card_cmd(ev_nick_in_a)
+        await plug_b._on_outgoing_card_cmd(ev_nick_out_b)
+        assert ev_nick_in_a.replies == [] and len(ev_nick_out_b.edits) == 1
+        assert (await db.get_card_challenge_by_id(cid))["owner_nickname"] == "ساراجون"
+
+        # 2) `.کارت وضعیت` — scoped ONLY to (11001, 12002), runs lazy expiry before rendering, never leaks `other_cid`
+        score_before_status = (await db.get_card_challenge_by_id(cid))["challenge_score"]
+        async with db._session() as s:
+            await s.execute(
+                update(CardChallenge)
+                .where(CardChallenge.id == cid)
+                .values(
+                    open_panel_offender_id=11001,
+                    open_panel_victim_id=12002,
+                    open_panel_deadline=datetime.now(timezone.utc) - timedelta(seconds=30),
+                )
+            )
+        ev_stat_in_a = _FakeEvent(
+            raw_text=".کارت وضعیت",
+            out=False,
+            chat_id=12002,
+            msg_id=504,
+            sender_id=12002,
+            is_private=True,
+        )
+        ev_stat_out_b = _FakeEvent(
+            raw_text=".کارت وضعیت",
+            out=True,
+            chat_id=11001,
+            msg_id=9504,
+            sender_id=12002,
+            is_private=True,
+        )
+        await plug_a._on_incoming_card_cmd(ev_stat_in_a)
+        await plug_b._on_outgoing_card_cmd(ev_stat_out_b)
+        assert ev_stat_in_a.replies == []
+        assert len(ev_stat_out_b.edits) == 1
+        st_txt = ev_stat_out_b.edits[0]
+        assert f"#{cid}" in st_txt
+        assert "ساراجون" in st_txt
+        assert f"#{other_cid}" not in st_txt
+        assert "مریم" not in st_txt
+        ch_after_st = await db.get_card_challenge_by_id(cid)
+        assert ch_after_st["open_panel_offender_id"] is None
+        assert ch_after_st["challenge_score"] == score_before_status - 10
+
+        # `.کارت وضعیت` in Saved Messages or group without reply -> clean error, ZERO leakage
+        ev_stat_saved = _FakeEvent(raw_text=".کارت وضعیت", out=True, chat_id=11001, msg_id=505, sender_id=11001, is_private=True)
+        await plug_a._on_outgoing_card_cmd(ev_stat_saved)
+        assert len(ev_stat_saved.edits) == 1 and "پی\u200cوی خودش" in ev_stat_saved.edits[0]
+        assert f"#{cid}" not in ev_stat_saved.edits[0] and f"#{other_cid}" not in ev_stat_saved.edits[0]
+
+        ev_stat_noreply = _FakeEvent(raw_text=".کارت وضعیت", out=True, chat_id=-100444, msg_id=506, sender_id=11001)
+        await plug_a._on_outgoing_card_cmd(ev_stat_noreply)
+        assert len(ev_stat_noreply.edits) == 1 and "ریپلای" in ev_stat_noreply.edits[0]
+        assert f"#{cid}" not in ev_stat_noreply.edits[0]
+
+        # Owner runs `.کارت وضعیت` in group replying to partner -> works cleanly & Bob stays silent!
+        ev_stat_grp_a = _FakeEvent(
+            raw_text=".کارت وضعیت",
+            out=True,
+            chat_id=-100444,
+            msg_id=507,
+            sender_id=11001,
+            reply_msg=_FakeReplyMsg(msg_id=22, sender_id=12002, sender_name="آرش", text="چطوریم"),
+        )
+        ev_stat_grp_in_b = _FakeEvent(
+            raw_text=".کارت وضعیت",
+            out=False,
+            chat_id=-100444,
+            msg_id=507,
+            sender_id=11001,
+            sender_name="سارا",
+            reply_msg=_FakeReplyMsg(msg_id=22, sender_id=12002, sender_name="آرش", text="چطوریم"),
+        )
+        await plug_a._on_outgoing_card_cmd(ev_stat_grp_a)
+        await plug_b._on_incoming_card_cmd(ev_stat_grp_in_b)
+        assert ev_stat_grp_in_b.replies == []
+        assert len(ev_stat_grp_a.edits) == 1 and f"#{cid}" in ev_stat_grp_a.edits[0]
+
+        # 3) Dual-selfbot single-executor on `.کارت ریست` & `.کارت لیست` & `.کارت راهنما`
+        ev_rst_in_a = _FakeEvent(raw_text=".کارت ریست", out=False, chat_id=12002, msg_id=508, sender_id=12002, is_private=True)
+        ev_rst_out_b = _FakeEvent(raw_text=".کارت ریست", out=True, chat_id=11001, msg_id=9508, sender_id=12002, is_private=True)
+        await plug_a._on_incoming_card_cmd(ev_rst_in_a)
+        await plug_b._on_outgoing_card_cmd(ev_rst_out_b)
+        assert ev_rst_in_a.replies == [] and ev_rst_in_a.edits == []
+        assert len(ev_rst_out_b.edits) == 1 and "فقط توسط سازنده‌ی چالش" in ev_rst_out_b.edits[0]
+
+        ev_help_in_a = _FakeEvent(raw_text=".کارت راهنما", out=False, chat_id=12002, msg_id=518, sender_id=12002, is_private=True)
+        ev_help_out_b = _FakeEvent(raw_text=".کارت راهنما", out=True, chat_id=11001, msg_id=9518, sender_id=12002, is_private=True)
+        await plug_a._on_incoming_card_cmd(ev_help_in_a)
+        await plug_b._on_outgoing_card_cmd(ev_help_out_b)
+        assert ev_help_in_a.replies == [] and len(ev_help_out_b.edits) == 1 and "کارت وضعیت" in ev_help_out_b.edits[0]
+
+        # Partner runs `.کارت لیست` on their own selfbot -> delivered ONLY to partner's Bot PV (12002), deleted from PV!
+        bot_sent_before = len(bot.sent)
+        ev_list_b = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=11001, msg_id=9509, sender_id=12002, is_private=True)
+        await plug_b._on_outgoing_card_cmd(ev_list_b)
+        assert ev_list_b.deleted is True and ev_list_b.edits == []
+        assert len(bot.sent) == bot_sent_before + 1
+        assert bot.sent[-1]["chat_id"] == 12002
+        assert f"#{cid}" in bot.sent[-1]["text"]
+        assert "sp:cc:home" in str(bot.sent[-1]["reply_markup"].to_dict())
+
+        # When Bot PV send fails, NEVER leak list into group/partner PV!
+        async def _fail_send(**kwargs):
+            raise RuntimeError("Forbidden: bot can't initiate conversation")
+
+        with patch.object(bot, "send_message", side_effect=_fail_send):
+            ev_list_fail_grp = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=-100444, msg_id=510, sender_id=11001)
+            await plug_a._on_outgoing_card_cmd(ev_list_fail_grp)
+            assert ev_list_fail_grp.deleted is True
+            assert ev_list_fail_grp.edits == [] and ev_list_fail_grp.replies == [] and cli_a.sent_messages == []
+
+            ev_list_fail_saved = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=11001, msg_id=511, sender_id=11001, is_private=True)
+            await plug_a._on_outgoing_card_cmd(ev_list_fail_saved)
+            assert len(ev_list_fail_saved.edits) == 1 and "/start" in ev_list_fail_saved.edits[0]
+            assert f"#{cid}" not in ev_list_fail_saved.edits[0]
+
+        # 4) NON-SELFBOT PARTNER (disconnect plug_b):
+        await plug_b.stop()
+        _PROCESSED_MSG_KEYS.clear()
+        for silent_cmd, kwargs in [
+            (".کارت ریست", {"is_private": True, "chat_id": 12002}),
+            (".کارت لیست", {"is_private": True, "chat_id": 12002}),
+            (".کارت دعوت", {"is_private": True, "chat_id": 12002}),
+            (".کارت پایان", {"is_private": True, "chat_id": 12002}),
+            (".کارت وضعیت", {"chat_id": -100444, "reply_msg": None}),
+            (".کارت تست", {"chat_id": -100444, "reply_msg": _FakeReplyMsg(msg_id=77, sender_id=13003, text="hi")}),
+        ]:
+            ev_s = _FakeEvent(
+                raw_text=silent_cmd,
+                out=False,
+                msg_id=600 + len(silent_cmd),
+                sender_id=12002,
+                sender_name="آرش",
+                **kwargs,
+            )
+            await plug_a._on_incoming_card_cmd(ev_s)
+            assert ev_s.replies == [] and ev_s.edits == []
+
+        # Incoming `.کارت وضعیت` and `.کارت راهنما` DO work for a genuine non-selfbot partner!
+        ev_stat_nonsb = _FakeEvent(raw_text=".کارت وضعیت", out=False, chat_id=12002, msg_id=650, sender_id=12002, is_private=True)
+        await plug_a._on_incoming_card_cmd(ev_stat_nonsb)
+        assert len(ev_stat_nonsb.replies) == 1 and f"#{cid}" in ev_stat_nonsb.replies[0]
+
+        ev_help_nonsb = _FakeEvent(raw_text=".کارت راهنما", out=False, chat_id=12002, msg_id=651, sender_id=12002, is_private=True)
+        await plug_a._on_incoming_card_cmd(ev_help_nonsb)
+        assert len(ev_help_nonsb.replies) == 1 and "کارت وضعیت" in ev_help_nonsb.replies[0]

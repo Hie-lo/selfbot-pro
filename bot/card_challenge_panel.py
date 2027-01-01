@@ -933,18 +933,119 @@ def build_card_challenge_guide_text() -> str:
     return (
         "🎟 <b>راهنمای چالش کارت کاپلی و رفاقتی (.کارت / .بلیط)</b>\n\n"
         "یک بازی دوطرفه و کاملاً رایگان بین شما و پارتنر یا رفیق صمیمی‌تان؛ حتی اگر طرف مقابل سلف‌بات نداشته باشد!\n\n"
-        "<b>۱. شروع و مدیریت چالش (مالک):</b>\n"
+        "<b>۱. مدیریت چالش (مالک):</b>\n"
         "• <code>.کارت دعوت</code> یا <code>.کارت دعوت رفاقتی</code> — روی پیام مخاطب ریپلای بزن یا در پی‌وی بفرست.\n"
-        "• <code>.کارت لیست</code> — مشاهده چالش‌های فعال، بلیط‌ها و پرونده‌های باز.\n"
+        "• <code>.کارت لیست</code> — ارسال خصوصی فهرست تمام چالش‌های شما فقط به پی‌وی @selfer_pro_bot.\n"
         "• <code>.کارت ریست</code> — ریست امتیازها، استرایک‌ها و آرشیو (با حفظ لقب‌ها؛ فقط سازنده).\n"
         "• <code>.کارت پایان [شناسه]</code> — اتمام کامل چالش.\n\n"
-        "<b>۲. ثبت کارت، بلیط جایزه و لقب (دوطرفه: مالک و پارتنر):</b>\n"
-        "• <code>.کارت [یادداشت]</code> — با ریپلای روی پیام طرف مقابل. اگر بلیط نداشته باشد پنل آشتی باز می‌شود (کارت اول ۲۴س، دوم ۱۲س، سوم+ ۶ساعت) و تا زمان بستن پرونده توسط شاکی، مقصر قفل است.\n"
-        "• <code>.بلیط [دلیل]</code> — هدیه +۱ بلیط جایزه به طرف مقابل (در پی‌وی یا ریپلای گروه؛ کول‌داون ۶۰ ثانیه). وقتی بعداً روی کسی که بلیط دارد <code>.کارت</code> بزنید ۱ بلیط کم می‌شود!\n"
-        "• <code>.کارت لقب ‹نام›</code> / <code>.کارت اسم ‹نام›</code> — انتخاب لقب دلخواه و <code>.کارت لقب حذف</code> برای بازگشت.\n"
+        "<b>۲. کارت، بلیط جایزه و وضعیت (دوطرفه: مالک و پارتنر):</b>\n"
+        "• <code>.کارت [یادداشت]</code> — با ریپلای روی پیام طرف مقابل (پنل آشتی ۲۴س / ۱۲س / ۶س؛ بستن پنل: +۱۰ و بلیط / +۵ آشتی / -۱۰ بیخیالی یا انقضای خودکار).\n"
+        "• <code>.بلیط [دلیل]</code> — هدیه +۱ بلیط و +۱۰ امتیاز چالش به طرف مقابل (در پی‌وی یا ریپلای گروه؛ کول‌داون ۶۰ث).\n"
+        "• <code>.کارت وضعیت</code> — مشاهده وضعیت همین چالش (امتیاز، بلیط‌ها و آخرین نقل‌قول‌ها؛ در پی‌وی یا با ریپلای).\n"
+        "• <code>.کارت لقب ‹نام›</code> / <code>.کارت اسم ‹نام›</code> و <code>.کارت لقب حذف</code> — تنظیم لقب سفارشی.\n"
         "• <code>.کارت راهنما</code> — نمایش سریع همین راهنما در چت.\n\n"
         "🛡 ۱۴ روز بدون کارت جدید = ریست خودکار استرایک‌ها!"
     )
+
+
+def build_single_challenge_status_text(
+    ch: dict,
+    viewer_id: int,
+    quotes: list[dict] | None = None,
+) -> str:
+    """نمایش وضعیت دقیق و اختصاصی فقط یک چالش بدون افشای سایر چالش‌ها (< 4096 کاراکتر)."""
+    cid = int(ch["id"])
+    m_emoji, m_label = mode_meta(ch.get("mode"))
+    is_owner, other_id, tg_name, my_tk, their_tk = _challenge_other_side(ch, int(viewer_id))
+    party_lbl = format_party_label(ch, other_id)
+    tg_hint = "" if has_custom_nickname(ch, other_id) else f" (\u2068{html.escape(tg_name)}\u2069)"
+    st_fa = "فعال ✅" if ch.get("status") == "active" else "در انتظار تایید ⏳"
+    c_score = int(ch.get("challenge_score") or 0)
+    my_st = int(ch.get("owner_strikes" if is_owner else "partner_strikes") or 0)
+    their_st = int(ch.get("partner_strikes" if is_owner else "owner_strikes") or 0)
+
+    if ch.get("open_panel_offender_id") is not None:
+        timer_txt, _ = format_card_remaining_timer(ch.get("open_panel_deadline"))
+        who_locked = "شما" if int(ch["open_panel_offender_id"]) == int(viewer_id) else party_lbl
+        panel_line = f"🔒 <b>پرونده باز:</b> علیه {who_locked} ({timer_txt})"
+    else:
+        panel_line = "🔓 <b>پرونده باز:</b> ندارد"
+
+    header = (
+        f"📊 <b>وضعیت چالش {m_emoji} {m_label}</b> (<code>#{cid}</code>)\n\n"
+        f"👤 <b>مخاطب:</b> {party_lbl}{tg_hint} ({st_fa})\n"
+        f"⭐ <b>امتیاز چالش:</b> <b>{c_score}</b>\n"
+        f"🎟 <b>بلیط‌ها:</b> شما <b>{my_tk}</b> — <b>{their_tk}</b> {party_lbl}\n"
+        f"⚡ <b>استرایک‌ها:</b> شما <b>{my_st}</b> — <b>{their_st}</b> {party_lbl}\n"
+        f"{panel_line}"
+    )
+
+    q_list = list(quotes or [])[:10]
+    if not q_list:
+        return f"{header}\n\n📭 هنوز هیچ کارتی در این چالش ثبت نشده است."
+
+    lines = [header, "\n📜 <b>آخرین نقل‌قول‌ها:</b>"]
+    total_len = sum(len(x) for x in lines) + 20
+    for idx, q in enumerate(q_list, start=1):
+        giver_id = int(q.get("giver_id") or 0)
+        giver_lbl = "شما" if giver_id == int(viewer_id) else party_lbl
+        tag = "➖ کسر بلیط" if q.get("consumed_ticket") else "🚨 کارت"
+        replied = str(q.get("replied_text") or "").strip()
+        note = str(q.get("note") or "").strip()
+        item = f"{idx}. {tag} توسط {giver_lbl}"
+        if replied:
+            item += f"\n<blockquote>{_h_body(replied, max_len=100)}</blockquote>"
+        if note:
+            item += f"\n📝 \u2068{_h_body(note, max_len=90)}\u2069"
+        if total_len + len(item) + 2 > 3900:
+            break
+        lines.append(item)
+        total_len += len(item) + 2
+
+    return "\n".join(lines)
+
+
+def build_private_challenges_list_message(
+    tg_id: int,
+    challenges: list[dict],
+) -> tuple[str, InlineKeyboardMarkup]:
+    """ساخت پیام خصوصی فهرست چالش‌ها فقط برای پی‌وی ربات مالک (هرگز برای چت‌های دیگر)."""
+    kb = InlineKeyboardMarkup([[styled_button("🎟 مدیریت در پنل", callback_data="sp:cc:home", style="primary")]])
+    if not challenges:
+        return (
+            "📭 <b>فهرست چالش‌های کارت شما</b>\n\n"
+            "هنوز هیچ چالش فعال یا در انتظاری نداری.\n"
+            "برای شروع روی پیام طرف مقابل ریپلای بزن و بفرست: <code>.کارت دعوت</code>",
+            kb,
+        )
+
+    lines = ["💌 <b>فهرست خصوصی چالش‌های کارت شما</b>\n"]
+    total_len = len(lines[0]) + 80
+    for ch in challenges:
+        cid = int(ch["id"])
+        m_emoji, m_label = mode_meta(ch.get("mode"))
+        is_owner, other_id, tg_name, my_tk, their_tk = _challenge_other_side(ch, int(tg_id))
+        party_lbl = format_party_label(ch, other_id)
+        tg_hint = "" if has_custom_nickname(ch, other_id) else f" (\u2068{html.escape(tg_name)}\u2069)"
+        c_score = int(ch.get("challenge_score") or 0)
+        st = "فعال ✅" if ch.get("status") == "active" else "در انتظار تایید ⏳"
+        open_mark = ""
+        if ch.get("open_panel_offender_id") is not None:
+            if int(ch["open_panel_offender_id"]) == int(tg_id):
+                open_mark = " | 🔒 پرونده باز علیه شما"
+            else:
+                open_mark = f" | 🛡 پرونده باز علیه {party_lbl}"
+        row_txt = (
+            f"• <code>#{cid}</code> | {m_emoji} {m_label} با {party_lbl}{tg_hint} ({st})\n"
+            f"  ⭐ امتیاز چالش: <b>{c_score}</b> | 🎟 بلیط: شما {my_tk} — {their_tk} {party_lbl}{open_mark}"
+        )
+        if total_len + len(row_txt) + 2 > 3900:
+            break
+        lines.append(row_txt)
+        total_len += len(row_txt) + 2
+
+    lines.append("\nبرای پایان چالش: <code>.کارت پایان شناسه</code>")
+    return "\n".join(lines), kb
 
 
 def _challenge_other_side(ch: dict, viewer_tg_id: int) -> tuple[bool, int, str, int, int]:
