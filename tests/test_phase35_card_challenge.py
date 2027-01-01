@@ -1,0 +1,502 @@
+"""
+Phase 35 Comprehensive Tests — Public Free Two-Way `.کارت` Challenge:
+  1. Core/Always-on free registration (zero VIP/shop gate) + help_content length <= 3600
+  2. Invite lifecycle, mode toggle, partner-only accept/decline, max 5 limit, reverse duplicate block, reactivate ended
+  3. Bidirectional `.کارت` (owner outgoing + partner incoming without selfbot), strict subcommand routing, dual-selfbot dedupe
+  4. Open-panel offender lock (mode-specific warnings), 60s cooldown, 24h/12h/6h strike deadlines, non-negative expired timer, no duplicate panel
+  5. Victim-only panel resolution (`keep` vs `forgive`), tug-of-war ticket deduction, 14-day clean streak reset
+  6. Media fallback labels (`[عکس]`/`[ویس]`/`[ویدیو]`/`[استیکر]`/`[گیف]`), HTML escaping, `ChatSendInlineForbiddenError` fallback
+  7. Inline query priority (`card:` before `inline_whisper_quick`), `ChosenInlineResult` tracking, archive + back button, 30m background refresher (`>= 3h`)
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from telegram import InlineQuery, Update, User as TgUser
+from telegram.error import BadRequest
+from telethon.errors import ChatSendInlineForbiddenError
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+_TMP_DIR = tempfile.mkdtemp(prefix="selfbot_phase35_")
+_DB_FILE = os.path.join(_TMP_DIR, "test_phase35.db")
+os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB_FILE}"
+os.environ.setdefault("BOT_TOKEN", "1:x")
+os.environ.setdefault("ADMIN_TELEGRAM_ID", "42")
+os.environ.setdefault("TELEGRAM_API_ID", "1")
+os.environ.setdefault("TELEGRAM_API_HASH", "x")
+os.environ.setdefault("DB_NAME", "x")
+os.environ.setdefault("DB_USER", "x")
+os.environ.setdefault("DB_PASS", "x")
+os.environ.setdefault("ENCRYPTION_KEY", "pX3q1n2ZfJm6c0Yw4tY9sQk0gk8e3m3yF6Qe9m0sV1A=")
+
+from bot import card_challenge_panel as ccp  # noqa: E402
+from bot.handlers import register_handlers  # noqa: E402
+from bot.help_content import SECTIONS  # noqa: E402
+from core import runtime  # noqa: E402
+from core.feature_registry import get_feature, list_controllable_features  # noqa: E402
+from core.plugin_manager import ALWAYS_ON_PLUGINS  # noqa: E402
+from database import db  # noqa: E402
+from plugins.card_challenge import (  # noqa: E402
+    _PROCESSED_MSG_KEYS,
+    CardChallengePlugin,
+    extract_replied_preview,
+)
+from plugins.panel import ALWAYS_ON  # noqa: E402
+from telegram.ext import Application  # noqa: E402
+
+
+async def _fresh_db():
+    await db.close_db()
+    if os.path.exists(_DB_FILE):
+        os.remove(_DB_FILE)
+    await db.init_db()
+
+
+class _FakeBot:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.edits: list[dict] = []
+        self.next_mid = 500
+        self.fail_not_modified = False
+
+    async def send_message(self, **kwargs):
+        self.next_mid += 1
+        rec = dict(kwargs)
+        rec["message_id"] = self.next_mid
+        self.sent.append(rec)
+        return SimpleNamespace(message_id=self.next_mid, id=self.next_mid)
+
+    async def edit_message_text(self, **kwargs):
+        if self.fail_not_modified:
+            raise BadRequest("Message is not modified")
+        self.edits.append(dict(kwargs))
+        return SimpleNamespace(message_id=kwargs.get("message_id") or 1)
+
+
+class _FakeInlineResult:
+    def __init__(self, clicks: list):
+        self._clicks = clicks
+
+    async def click(self, chat_id, **kwargs):
+        self._clicks.append({"chat_id": chat_id, **kwargs})
+        return SimpleNamespace(id=999)
+
+
+class _FakeTelethonClient:
+    def __init__(self, me_id: int, me_name: str = "Owner") -> None:
+        self.me_id = me_id
+        self.me_name = me_name
+        self.handlers = []
+        self.sent_messages: list[dict] = []
+        self.inline_queries: list[dict] = []
+        self.clicks: list[dict] = []
+        self.forbid_inline = False
+
+    def add_event_handler(self, cb, ev):
+        self.handlers.append((cb, ev))
+
+    async def get_me(self):
+        return SimpleNamespace(id=self.me_id, first_name=self.me_name, last_name="", username=f"u{self.me_id}")
+
+    async def get_input_entity(self, ref):
+        return SimpleNamespace(id=888888, username=str(ref))
+
+    async def inline_query(self, peer, query, entity=None):
+        self.inline_queries.append({"peer": peer, "query": query, "entity": entity})
+        if self.forbid_inline:
+            raise ChatSendInlineForbiddenError(request=None)
+        return [_FakeInlineResult(self.clicks)]
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent_messages.append({"chat_id": chat_id, "text": text, **kwargs})
+        return SimpleNamespace(id=777)
+
+
+class _FakeEvent:
+    def __init__(
+        self,
+        *,
+        raw_text: str,
+        out: bool,
+        chat_id: int = -1001234,
+        msg_id: int = 101,
+        sender_id: int = 1001,
+        sender_name: str = "Sender",
+        reply_msg=None,
+        is_private: bool = False,
+    ) -> None:
+        self.raw_text = raw_text
+        self.text = raw_text
+        self.out = out
+        self.chat_id = chat_id
+        self.id = msg_id
+        self.message = SimpleNamespace(id=msg_id)
+        self.sender_id = sender_id
+        self._sender = SimpleNamespace(id=sender_id, first_name=sender_name, last_name="", bot=False, deleted=False)
+        self._reply = reply_msg
+        self.is_reply = reply_msg is not None
+        self.is_private = is_private
+        self.edits: list[str] = []
+        self.replies: list[str] = []
+        self.deleted = False
+
+    async def get_reply_message(self):
+        return self._reply
+
+    async def get_sender(self):
+        return self._sender
+
+    async def get_chat(self):
+        return self._sender
+
+    async def edit(self, text, **kwargs):
+        self.edits.append(text)
+
+    async def reply(self, text, **kwargs):
+        self.replies.append(text)
+
+    async def delete(self):
+        self.deleted = True
+
+
+class _FakeReplyMsg:
+    def __init__(
+        self,
+        *,
+        msg_id: int = 55,
+        sender_id: int = 2002,
+        sender_name: str = "Partner",
+        text: str = "",
+        photo=None,
+        voice=None,
+        video=None,
+        sticker=None,
+        gif=None,
+    ) -> None:
+        self.id = msg_id
+        self.sender_id = sender_id
+        self._sender = SimpleNamespace(id=sender_id, first_name=sender_name, last_name="", bot=False, deleted=False)
+        self.raw_text = text
+        self.message = text
+        self.text = text
+        self.photo = photo
+        self.voice = voice
+        self.video = video
+        self.video_note = None
+        self.sticker = sticker
+        self.gif = gif
+        self.audio = None
+        self.document = None
+
+    async def get_sender(self):
+        return self._sender
+
+
+class _FakeCbQuery:
+    def __init__(self, data: str, uid: int, first_name: str = "User") -> None:
+        self.data = data
+        self.from_user = TgUser(id=uid, first_name=first_name, is_bot=False)
+        self.answers: list[tuple[str, bool]] = []
+        self.edits: list[dict] = []
+
+    async def answer(self, text: str = "", show_alert: bool = False):
+        self.answers.append((text, show_alert))
+
+    async def edit_message_text(self, **kwargs):
+        self.edits.append(dict(kwargs))
+
+
+def test_registration_core_free_and_help_limits():
+    assert "card_challenge" in ALWAYS_ON_PLUGINS
+    assert "card_challenge" in ALWAYS_ON
+    feat = get_feature("card_challenge")
+    assert feat is not None and feat.is_core is True
+    assert all(f.key != "card_challenge" for f in list_controllable_features())
+    assert len(SECTIONS["commands"]["text"]) <= 3600
+    assert ".کارت" in SECTIONS["commands"]["text"]
+
+
+def test_media_preview_labels_and_non_negative_timer():
+    assert extract_replied_preview(_FakeReplyMsg(text="سلام خوبی؟", photo=object())) == "[عکس] سلام خوبی؟"
+    assert extract_replied_preview(_FakeReplyMsg(voice=object())) == "[ویس]"
+    assert extract_replied_preview(_FakeReplyMsg(video=object())) == "[ویدیو]"
+    assert extract_replied_preview(_FakeReplyMsg(sticker=object())) == "[استیکر]"
+    assert extract_replied_preview(_FakeReplyMsg(gif=object())) == "[گیف]"
+
+    past = datetime.now(timezone.utc) - timedelta(hours=3)
+    timer_str, expired = ccp.format_card_remaining_timer(past)
+    assert expired is True
+    assert "-" not in timer_str
+    assert "مهلت تموم شد" in timer_str
+
+
+@pytest.mark.asyncio
+async def test_db_invite_limits_duplicates_strike_tiers_deduct_and_14d_reset():
+    await _fresh_db()
+    t0 = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    # Self invite rejected
+    res_self = await db.create_or_reinvite_card_challenge(101, 101, now_utc=t0)
+    assert res_self["ok"] is False and res_self["error"] == "self_invite"
+
+    # Max 5 active/pending challenges per owner_id
+    cids = []
+    for i in range(5):
+        r = await db.create_or_reinvite_card_challenge(101, 200 + i, owner_name="علی", partner_name=f"دوست{i}", mode="couple", now_utc=t0)
+        assert r["ok"] is True
+        cids.append(r["challenge"]["id"])
+
+    r6 = await db.create_or_reinvite_card_challenge(101, 299, now_utc=t0)
+    assert r6["ok"] is False and r6["error"] == "max_challenges"
+
+    # Reverse duplicate blocked when (101, 200) is pending or active
+    rev = await db.create_or_reinvite_card_challenge(200, 101, now_utc=t0)
+    assert rev["ok"] is False and rev["error"] == "reverse_exists"
+
+    # Non-partner cannot accept; partner accepts
+    cid = cids[0]
+    bad_acc = await db.respond_card_challenge_invite(cid, 999, accept=True)
+    assert bad_acc["ok"] is False and bad_acc["error"] == "not_partner"
+    ok_acc = await db.respond_card_challenge_invite(cid, 200, accept=True, responder_name="سارا")
+    assert ok_acc["ok"] is True and ok_acc["challenge"]["status"] == "active"
+
+    # Strike 1 by Alice (101) -> Bob (200) => 24h deadline
+    s1 = await db.apply_card_challenge_strike(cid, 101, 200, note="دیر جواب دادی", replied_text="ببخشید", now_utc=t0)
+    assert s1["ok"] is True and s1["action"] == "open_panel" and s1["strike_level"] == 1
+    assert s1["deadline"] == t0 + timedelta(hours=24)
+
+    # Offender (200) is locked while open panel against them
+    locked = await db.apply_card_challenge_strike(cid, 200, 101, now_utc=t0 + timedelta(minutes=5))
+    assert locked["ok"] is False and locked["error"] == "open_panel_locked"
+
+    # Cooldown < 60s blocks giver (101)
+    cool = await db.apply_card_challenge_strike(cid, 101, 200, now_utc=t0 + timedelta(seconds=30))
+    assert cool["ok"] is False and cool["error"] == "cooldown"
+
+    # Strike 2 (>60s later) updates panel without second panel & shortens deadline to 12h from t2
+    t2 = t0 + timedelta(minutes=5)
+    s2 = await db.apply_card_challenge_strike(cid, 101, 200, note="باز تکرار شد", now_utc=t2)
+    assert s2["ok"] is True and s2["action"] == "update_panel" and s2["strike_level"] == 2
+    assert s2["deadline"] == t2 + timedelta(hours=12)
+
+    # Strike 3 (>60s later) -> 6h deadline + serious warning text in card
+    t3 = t2 + timedelta(minutes=5)
+    s3 = await db.apply_card_challenge_strike(cid, 101, 200, note="سومین بار!", now_utc=t3)
+    assert s3["ok"] is True and s3["action"] == "update_panel" and s3["strike_level"] == 3
+    assert s3["deadline"] == t3 + timedelta(hours=6)
+    card_txt, _ = ccp.build_open_panel_card(s3["challenge"], s3["quote"], now_utc=t3)
+    assert "هشدار جدی" in card_txt
+
+    # Offender cannot resolve panel; only victim (101) can
+    res_bad = await db.resolve_card_challenge_panel(cid, 200, resolution="keep")
+    assert res_bad["ok"] is False and res_bad["error"] == "not_victim"
+
+    res_keep = await db.resolve_card_challenge_panel(cid, 101, resolution="keep")
+    assert res_keep["ok"] is True
+    assert res_keep["challenge"]["owner_tickets"] == 3
+    assert res_keep["challenge"]["open_panel_offender_id"] is None
+
+    # Now Bob (200) replies `.کارت` to Alice (101) -> deducts 1 ticket (3 -> 2), no new panel
+    t4 = t3 + timedelta(minutes=5)
+    d1 = await db.apply_card_challenge_strike(cid, 200, 101, note="نوبت تو", replied_text="باشه", now_utc=t4)
+    assert d1["ok"] is True and d1["action"] == "deduct_ticket" and d1["consumed_ticket"] is True
+    assert d1["challenge"]["owner_tickets"] == 2
+    assert d1["challenge"]["open_panel_offender_id"] is None
+
+    # 14 clean days reset when no open panel
+    t14 = t4 + timedelta(days=14, seconds=1)
+    ch_reset = await db.get_card_challenge_by_id(cid, now_utc=t14)
+    assert ch_reset["owner_tickets"] == 0 and ch_reset["partner_tickets"] == 0
+
+    # End one challenge & reactivate ended pair cleanly
+    end_res = await db.end_card_challenge(cids[4], 101)
+    assert end_res["ok"] is True and end_res["challenge"]["status"] == "ended"
+    re_res = await db.create_or_reinvite_card_challenge(101, 204, mode="friend", now_utc=t14)
+    assert re_res["ok"] is True and re_res["challenge"]["status"] == "pending" and re_res["challenge"]["mode"] == "friend"
+
+
+@pytest.mark.asyncio
+async def test_plugin_bidirectional_fallback_inline_chosen_archive_and_timer_loop():
+    await _fresh_db()
+    _PROCESSED_MSG_KEYS.clear()
+
+    bot = _FakeBot()
+    client_alice = _FakeTelethonClient(1001, "Alice <script>")
+    client_bob = _FakeTelethonClient(2002, "Bob & Co")
+    plug_alice = CardChallengePlugin(client_alice, user_id=1)
+    plug_bob = CardChallengePlugin(client_bob, user_id=2)
+    await plug_alice.start()
+    await plug_bob.start()
+
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        # 1) Invite via reply (Alice -> Bob)
+        ev_inv = _FakeEvent(
+            raw_text=".کارت دعوت رفاقتی",
+            out=True,
+            sender_id=1001,
+            reply_msg=_FakeReplyMsg(sender_id=2002, sender_name="Bob & Co", text="سلام"),
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_inv)
+        assert ev_inv.deleted is True
+        assert client_alice.inline_queries[0]["query"].startswith("card:inv:")
+
+        challenges = await db.list_user_card_challenges(1001)
+        cid = challenges[0]["id"]
+
+        # Mode switch by owner, then partner accepts via callback
+        q_mode = _FakeCbQuery(f"card:mode:{cid}:couple", 1001)
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_mode), None)
+        assert (await db.get_card_challenge_by_id(cid))["mode"] == "couple"
+
+        q_acc = _FakeCbQuery(f"card:acc:{cid}", 2002, first_name="Bob & Co")
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_acc), None)
+        assert (await db.get_card_challenge_by_id(cid))["status"] == "active"
+
+        # 2) Partner (incoming on Alice's client) replies `.کارت یادداشت تست` to Alice -> opens panel!
+        # Also test dual-selfbot dedupe when same msg_id hits plug_bob outgoing!
+        ev_partner_in = _FakeEvent(
+            raw_text=".کارت <b>یادداشت</b>",
+            out=False,
+            chat_id=-1001234,
+            msg_id=404,
+            sender_id=2002,
+            sender_name="Bob & Co",
+            reply_msg=_FakeReplyMsg(msg_id=88, sender_id=1001, sender_name="Alice <script>", text="دیر اومدی <3", photo=object()),
+        )
+        await plug_alice._on_incoming_card_cmd(ev_partner_in)
+        assert any(iq["query"] == f"card:pnl:{cid}" for iq in client_alice.inline_queries)
+
+        # Duplicate outgoing event on Bob's client for same (cid, chat_id, msg_id=404) is ignored cleanly
+        ev_bob_out_dup = _FakeEvent(
+            raw_text=".کارت <b>یادداشت</b>",
+            out=True,
+            chat_id=-1001234,
+            msg_id=404,
+            sender_id=2002,
+            reply_msg=_FakeReplyMsg(msg_id=88, sender_id=1001, sender_name="Alice <script>", text="دیر اومدی <3", photo=object()),
+        )
+        await plug_bob._on_outgoing_card_cmd(ev_bob_out_dup)
+        assert len(client_bob.inline_queries) == 0
+
+        # 3) Inline query routing order + ChosenInlineResult stores inline_message_id
+        app = Application.builder().token("1:x").build()
+        register_handlers(app)
+        iq_update = Update(
+            update_id=1,
+            inline_query=InlineQuery(
+                id="iq1",
+                from_user=TgUser(id=1001, first_name="A", is_bot=False),
+                query=f"card:pnl:{cid}",
+                offset="",
+            ),
+        )
+        matched_cb_name = None
+        for h in app.handlers[0]:
+            chk = h.check_update(iq_update)
+            if chk is not None and chk is not False:
+                matched_cb_name = getattr(h.callback, "__name__", None)
+                break
+        assert matched_cb_name == "on_card_inline_query"
+
+        chosen_upd = SimpleNamespace(
+            chosen_inline_result=SimpleNamespace(
+                result_id=f"card:pnl:{cid}",
+                inline_message_id="imid_test_35",
+                from_user=TgUser(id=2002, first_name="Bob", is_bot=False),
+            )
+        )
+        await ccp.on_card_chosen_inline_result(chosen_upd, None)
+        ch_after = await db.get_card_challenge_by_id(cid)
+        assert ch_after["open_panel_inline_msg_id"] == "imid_test_35"
+
+        # 4) Offender (Alice) tries `.کارت` while couple panel open -> gets couple-mode lock warning
+        ev_locked = _FakeEvent(
+            raw_text=".کارت جوابی",
+            out=True,
+            chat_id=-1001234,
+            msg_id=405,
+            sender_id=1001,
+            reply_msg=_FakeReplyMsg(msg_id=89, sender_id=2002, text="هوم"),
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_locked)
+        assert any("از دلش دربیار" in t for t in ev_locked.edits)
+
+        # 5) Archive view + back button
+        q_arch = _FakeCbQuery(f"card:arch:{cid}:0", 1001)
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_arch), None)
+        arch_txt = q_arch.edits[-1]["text"]
+        assert "<blockquote>" in arch_txt
+        assert "&lt;b&gt;یادداشت&lt;/b&gt;" in arch_txt
+        assert "[عکس]" in arch_txt
+
+        q_back = _FakeCbQuery(f"card:back:{cid}", 1001)
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_back), None)
+        assert "پرونده باز چالش" in q_back.edits[-1]["text"]
+
+        # 6) Background timer loop refreshes only >= 3h stale panels, skips fresh
+        fresh_n = await ccp.refresh_stale_open_panels_once(bot, now_utc=datetime.now(timezone.utc))
+        assert fresh_n == 0
+        stale_n = await ccp.refresh_stale_open_panels_once(
+            bot,
+            now_utc=datetime.now(timezone.utc) + timedelta(hours=3, minutes=5),
+        )
+        assert stale_n == 1
+        assert bot.edits[-1]["inline_message_id"] == "imid_test_35"
+
+        # 7) Forgive resolution decrements Bob's ticket (1 -> 0) and unlocks Alice
+        q_forgive = _FakeCbQuery(f"card:res:{cid}:forgive", 2002)
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_forgive), None)
+        ch_done = await db.get_card_challenge_by_id(cid)
+        assert ch_done["partner_tickets"] == 0
+        assert ch_done["open_panel_offender_id"] is None
+
+        # 8) Cooldown hit right after previous card, then plain HTML fallback after cooldown passes
+        client_alice.forbid_inline = True
+        ev_cool = _FakeEvent(
+            raw_text=".کارت خیلی سریع",
+            out=True,
+            chat_id=2002,
+            msg_id=4059,
+            sender_id=1001,
+            is_private=True,
+            reply_msg=_FakeReplyMsg(msg_id=90, sender_id=2002, text="سریع"),
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_cool)
+        assert any("ثانیه دیگه صبر کن" in t for t in ev_cool.edits)
+
+        # Backdate last_card_at > 60s so next strike triggers ChatSendInlineForbiddenError fallback
+        async with db._session() as s:
+            from sqlalchemy import update
+            from database.models import CardChallenge
+            await s.execute(
+                update(CardChallenge)
+                .where(CardChallenge.id == cid)
+                .values(last_card_at=datetime.now(timezone.utc) - timedelta(seconds=120))
+            )
+
+        ev_fallback = _FakeEvent(
+            raw_text=".کارت خطا تست",
+            out=True,
+            chat_id=2002,
+            msg_id=406,
+            sender_id=1001,
+            is_private=True,
+            reply_msg=_FakeReplyMsg(msg_id=90, sender_id=2002, text="پیام تست <safe>"),
+        )
+        await plug_alice._on_outgoing_card_cmd(ev_fallback)
+        assert any("پرونده باز چالش" in m["text"] and "&lt;safe&gt;" in m["text"] for m in client_alice.sent_messages)
+
+        # 9) `.کارت لیست`
+        ev_list = _FakeEvent(raw_text=".کارت لیست", out=True, chat_id=2002, msg_id=407, sender_id=1001)
+        await plug_alice._on_outgoing_card_cmd(ev_list)
+        assert any(f"#{cid}" in t for t in ev_list.edits)

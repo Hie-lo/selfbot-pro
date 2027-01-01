@@ -1113,3 +1113,78 @@ class AutoBackupSchedule(Base):
     created_at: Mapped[datetime] = mapped_column(
         TZDateTime, default=utcnow, nullable=False
     )
+
+
+class CardChallenge(Base):
+    __tablename__ = "card_challenges"
+    __table_args__ = (
+        UniqueConstraint("owner_id", "partner_id", name="uq_card_challenge_owner_partner"),
+        Index("idx_card_challenge_owner_status", "owner_id", "status"),
+        Index("idx_card_challenge_partner_status", "partner_id", "status"),
+        Index("idx_card_challenge_open_timer", "open_panel_last_updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    partner_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    owner_name: Mapped[str] = mapped_column(
+        String(128), default="", server_default="", nullable=False
+    )
+    partner_name: Mapped[str] = mapped_column(
+        String(128), default="", server_default="", nullable=False
+    )
+    mode: Mapped[str] = mapped_column(
+        String(16), default="couple", server_default="couple", nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", server_default="pending", nullable=False
+    )
+    owner_tickets: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    partner_tickets: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    owner_cards_received: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    partner_cards_received: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_card_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    open_panel_offender_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    open_panel_victim_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    open_panel_deadline: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    open_panel_inline_msg_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    open_panel_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    open_panel_msg_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    open_panel_last_updated_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )
+
+
+class CardQuote(Base):
+    __tablename__ = "card_quotes"
+    __table_args__ = (
+        Index("idx_card_quote_challenge_created", "challenge_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    challenge_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("card_challenges.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    giver_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    offender_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    note: Mapped[str] = mapped_column(
+        String(160), default="", server_default="", nullable=False
+    )
+    replied_text: Mapped[str] = mapped_column(
+        String(220), default="", server_default="", nullable=False
+    )
+    consumed_ticket: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=utcnow, nullable=False
+    )

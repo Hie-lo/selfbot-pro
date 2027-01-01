@@ -44,6 +44,15 @@ FEATURES: dict[str, FeatureMeta] = {
         plugin_names=("panel",),
         help_commands=(".راهنما",),
     ),
+    "card_challenge": FeatureMeta(
+        key="card_challenge",
+        title_fa="کارت کاپلی و رفاقتی",
+        category="fun",
+        is_core=True,
+        min_default_tier_order=1,
+        plugin_names=("card_challenge",),
+        help_commands=(".کارت",),
+    ),
 
     # ── سطح ۱: ساده (starter) ──
     "dice": FeatureMeta(

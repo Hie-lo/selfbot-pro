@@ -159,6 +159,12 @@ from bot.whisper_panel import (
     inline_whisper_targeted,
     on_whisper_chosen_inline_result,
 )
+from bot.card_challenge_panel import (
+    CARD_INLINE_PATTERN,
+    cb_card_challenge,
+    on_card_chosen_inline_result,
+    on_card_inline_query,
+)
 from core.dice_arcade import clear_stake_prompts_for_user
 from bot.name_clock_panel import INLINE_CLOCK_PATTERN, cb_name_clock, inline_name_clock
 from bot.reminder_calendar import REMINDER_INLINE_PATTERN, cb_reminder_calendar, inline_reminder
@@ -3509,6 +3515,7 @@ def register_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(cb_whisper_read, pattern=r"^wh:read:"))
     app.add_handler(CallbackQueryHandler(cb_whisper_snoop, pattern=r"^wh:snoop:"))
     app.add_handler(CallbackQueryHandler(cb_whisper_legacy, pattern=r"^wh:r:"))
+    app.add_handler(CallbackQueryHandler(cb_card_challenge, pattern=r"^card:"))
     app.add_handler(CallbackQueryHandler(cb_user_profile, pattern=r"^user_profile$"))
     app.add_handler(CallbackQueryHandler(cb_shop_info, pattern=r"^shop:info:([A-Za-z0-9_:-]+)$"))
     app.add_handler(CallbackQueryHandler(cb_channel_mission, pattern=r"^mission:ch_(?:join:(?:menu|start)|boost:menu)$"))
@@ -3542,10 +3549,14 @@ def register_handlers(app: Application):
     app.add_handler(InlineQueryHandler(inline_whisper, pattern=r"^wh:"))
     app.add_handler(InlineQueryHandler(inline_whisper_targeted, pattern=WHISPER_TARGETED_INLINE_PATTERN))
 
+    # چالش کارت کاپلی/رفاقتی (`.کارت`, باید پیش از نجوای سریع `\S` و پاپ‌آپ پیش‌فرض باشد)
+    app.add_handler(InlineQueryHandler(on_card_inline_query, pattern=CARD_INLINE_PATTERN))
+
     # بازی‌های inline + نجوای سریع مخاطبین اخیر + پاپ‌آپ پیش‌فرض `@bot_username` بالای چت
     app.add_handler(InlineQueryHandler(inline_game_query, pattern=INLINE_GAME_FILTER_PATTERN))
     app.add_handler(InlineQueryHandler(inline_whisper_quick, pattern=r"\S"))
     app.add_handler(InlineQueryHandler(inline_popup_launcher))
+    app.add_handler(ChosenInlineResultHandler(on_card_chosen_inline_result, pattern=r"^card:"))
     app.add_handler(ChosenInlineResultHandler(on_whisper_chosen_inline_result))
 
     # ── 3. خرید اشتراک ──

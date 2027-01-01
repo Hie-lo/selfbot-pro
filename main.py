@@ -55,6 +55,7 @@ async def post_init(app: Application):
     await init_db()
     await recover_interrupted_betting_sessions()
     await startup()
+    from bot import card_challenge_panel
     from core import auto_backup, content_pool_scheduler, joiner_scheduler, pvp_sweeper, reminder_scheduler, whisper_scheduler
     reminder_scheduler.start()
     content_pool_scheduler.start()
@@ -62,6 +63,7 @@ async def post_init(app: Application):
     joiner_scheduler.start()
     whisper_scheduler.start()
     auto_backup.start()
+    card_challenge_panel.start()
 
     # منوی دستورات ربات: کاربران عادی فقط دستورات عمومی را می‌بینند (بدون هیچ دستور ادمین)
     try:
@@ -103,7 +105,9 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
+    from bot import card_challenge_panel
     from core import auto_backup, content_pool_scheduler, joiner_scheduler, pvp_sweeper, reminder_scheduler, whisper_scheduler
+    await card_challenge_panel.stop()
     await auto_backup.stop()
     await whisper_scheduler.stop()
     await joiner_scheduler.stop()

@@ -49,6 +49,7 @@ _PLUGIN_IMPORTS = {
     "MuteUserPlugin": ("plugins.mute_user", "MuteUserPlugin"),
     "WhisperPlugin": ("plugins.whisper", "WhisperPlugin"),
     "JoinerPlugin": ("plugins.joiner", "JoinerPlugin"),
+    "CardChallengePlugin": ("plugins.card_challenge", "CardChallengePlugin"),
 }
 
 _loaded = {name: _safe_import(*path) for name, path in _PLUGIN_IMPORTS.items()}
@@ -72,6 +73,7 @@ ALWAYS_ON_PLUGINS = {
     "mute_user": MuteUserPlugin,
     "whisper": WhisperPlugin,
     "joiner": JoinerPlugin,
+    "card_challenge": CardChallengePlugin,
 }
 
 
