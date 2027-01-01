@@ -203,10 +203,10 @@ def build_open_panel_card(
     offender_disp = _name_for_id(challenge, offender_id)
     victim_disp = _name_for_id(challenge, victim_id)
 
-    if victim_id is not None and int(victim_id) == int(challenge.get("owner_id") or 0):
-        strike_count = int(challenge.get("owner_tickets") or 1)
+    if offender_id is not None and int(offender_id) == int(challenge.get("owner_id") or 0):
+        strike_count = int(challenge.get("owner_strikes") or 1)
     else:
-        strike_count = int(challenge.get("partner_tickets") or 1)
+        strike_count = int(challenge.get("partner_strikes") or 1)
     strike_count = max(1, strike_count)
 
     timer_text, _ = format_card_remaining_timer(challenge.get("open_panel_deadline"), now_utc=now_utc)
@@ -239,8 +239,8 @@ def build_open_panel_card(
 
     kb = InlineKeyboardMarkup([
         [
-            styled_button("🤝 آشتی کردیم (ثبت تیکت)", callback_data=f"card:res:{cid}:keep", style="success"),
-            styled_button("🕊 بخشیدم (حذف تیکت)", callback_data=f"card:res:{cid}:forgive", style="primary"),
+            styled_button("🤝 آشتی کردیم", callback_data=f"card:res:{cid}:keep", style="success"),
+            styled_button("🕊 بخشیدم (بستن پرونده)", callback_data=f"card:res:{cid}:forgive", style="primary"),
         ],
         [
             styled_button("⏳ آپدیت تایمر", callback_data=f"card:ref:{cid}"),
@@ -248,6 +248,25 @@ def build_open_panel_card(
         ],
     ])
     return text, kb
+
+
+def build_ticket_reward_message(
+    challenge: dict,
+    recipient_id: int,
+    new_balance: int,
+    *,
+    reason: str = "",
+) -> str:
+    """پیام تایید اعطای بلیط جایزه (`.بلیط`) به طرف مقابل با نمایش لقب و دلیل اختیاری."""
+    recipient_lbl = format_party_label(challenge, recipient_id)
+    text = (
+        f"🎟 یک بلیط جایزه به {recipient_lbl} داده شد! "
+        f"(موجودی بلیط: <b>{int(new_balance)}</b>)"
+    )
+    clean_reason = str(reason or "").translate(_BIDI_TRANS).strip()[:150]
+    if clean_reason:
+        text += f"\n<blockquote>{html.escape(clean_reason)}</blockquote>"
+    return text
 
 
 def build_resolved_status_card(
@@ -642,9 +661,9 @@ async def cb_card_challenge(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         updated = res["challenge"]
         banner = (
-            "🕊 <b>دلخوری بخشیده شد و این تیکت حذف گردید!</b>"
+            "🕊 <b>دلخوری بخشیده شد و پرونده بسته گردید!</b>"
             if res.get("forgave")
-            else "🤝 <b>آشتی ثبت شد!</b> (تیکت ثبت‌شده باقی ماند)"
+            else "🤝 <b>آشتی ثبت شد و پرونده بسته گردید!</b>"
         )
         text, kb = build_resolved_status_card(updated, resolution_banner=banner)
         await _safe_edit_cb_message(q, text, kb, toast="✅ پرونده بسته شد.")

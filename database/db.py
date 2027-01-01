@@ -448,6 +448,10 @@ async def init_db() -> None:
         for col_name, col_def in (
             ("owner_nickname", "VARCHAR(32)"),
             ("partner_nickname", "VARCHAR(32)"),
+            ("owner_strikes", "INTEGER NOT NULL DEFAULT 0"),
+            ("partner_strikes", "INTEGER NOT NULL DEFAULT 0"),
+            ("owner_last_ticket_at", "DATETIME"),
+            ("partner_last_ticket_at", "DATETIME"),
         ):
             if col_name not in existing_cc_cols:
                 await conn.execute(
@@ -7524,9 +7528,13 @@ def _card_challenge_to_dict(row: CardChallenge) -> dict:
         "status": str(row.status or "pending"),
         "owner_tickets": int(row.owner_tickets or 0),
         "partner_tickets": int(row.partner_tickets or 0),
+        "owner_strikes": int(row.owner_strikes or 0),
+        "partner_strikes": int(row.partner_strikes or 0),
         "owner_cards_received": int(row.owner_cards_received or 0),
         "partner_cards_received": int(row.partner_cards_received or 0),
         "last_card_at": _as_utc_dt(row.last_card_at) if row.last_card_at else None,
+        "owner_last_ticket_at": _as_utc_dt(row.owner_last_ticket_at) if row.owner_last_ticket_at else None,
+        "partner_last_ticket_at": _as_utc_dt(row.partner_last_ticket_at) if row.partner_last_ticket_at else None,
         "open_panel_offender_id": int(row.open_panel_offender_id) if row.open_panel_offender_id is not None else None,
         "open_panel_victim_id": int(row.open_panel_victim_id) if row.open_panel_victim_id is not None else None,
         "open_panel_deadline": _as_utc_dt(row.open_panel_deadline) if row.open_panel_deadline else None,
@@ -7552,7 +7560,7 @@ def _card_quote_to_dict(row: CardQuote) -> dict:
 
 
 def _maybe_apply_clean_reset(row: CardChallenge, now: datetime) -> bool:
-    """بازنشانی تیکت‌ها پس از ۱۴ روز بدون کارت جدید و بدون پرونده باز."""
+    """بازنشانی استرایک‌ها پس از ۱۴ روز بدون کارت جدید و بدون پرونده باز."""
     if str(row.status or "") != "active":
         return False
     if row.open_panel_offender_id is not None:
@@ -7561,10 +7569,10 @@ def _maybe_apply_clean_reset(row: CardChallenge, now: datetime) -> bool:
         return False
     if (now - _as_utc_dt(row.last_card_at)) < timedelta(days=CARD_CHALLENGE_RESET_DAYS):
         return False
-    if int(row.owner_tickets or 0) == 0 and int(row.partner_tickets or 0) == 0:
+    if int(row.owner_strikes or 0) == 0 and int(row.partner_strikes or 0) == 0:
         return False
-    row.owner_tickets = 0
-    row.partner_tickets = 0
+    row.owner_strikes = 0
+    row.partner_strikes = 0
     return True
 
 
@@ -7636,9 +7644,13 @@ async def create_or_reinvite_card_challenge(
             existing.status = "pending"
             existing.owner_tickets = 0
             existing.partner_tickets = 0
+            existing.owner_strikes = 0
+            existing.partner_strikes = 0
             existing.owner_cards_received = 0
             existing.partner_cards_received = 0
             existing.last_card_at = None
+            existing.owner_last_ticket_at = None
+            existing.partner_last_ticket_at = None
             existing.open_panel_offender_id = None
             existing.open_panel_victim_id = None
             existing.open_panel_deadline = None
@@ -7902,13 +7914,13 @@ async def apply_card_challenge_strike(
         else:
             consumed_ticket = False
             if giver_is_owner:
-                new_giver_tickets = int(row.owner_tickets or 0) + 1
-                row.owner_tickets = new_giver_tickets
+                new_offender_strikes = int(row.partner_strikes or 0) + 1
+                row.partner_strikes = new_offender_strikes
             else:
-                new_giver_tickets = int(row.partner_tickets or 0) + 1
-                row.partner_tickets = new_giver_tickets
+                new_offender_strikes = int(row.owner_strikes or 0) + 1
+                row.owner_strikes = new_offender_strikes
 
-            strike_level = new_giver_tickets
+            strike_level = new_offender_strikes
             candidate_deadline = now + timedelta(hours=_card_strike_hours(strike_level))
             already_open = (
                 row.open_panel_offender_id is not None
@@ -8007,10 +8019,10 @@ async def resolve_card_challenge_panel(
 
         forgave = str(resolution or "keep") == "forgive"
         if forgave:
-            if int(row.open_panel_victim_id) == int(row.owner_id):
-                row.owner_tickets = max(0, int(row.owner_tickets or 0) - 1)
+            if int(row.open_panel_offender_id) == int(row.owner_id):
+                row.owner_strikes = max(0, int(row.owner_strikes or 0) - 1)
             else:
-                row.partner_tickets = max(0, int(row.partner_tickets or 0) - 1)
+                row.partner_strikes = max(0, int(row.partner_strikes or 0) - 1)
 
         row.open_panel_offender_id = None
         row.open_panel_victim_id = None
@@ -8143,5 +8155,81 @@ async def set_card_challenge_nickname(
             "ok": True,
             "target_user_id": target_id,
             "nickname": cleaned,
+            "challenge": _card_challenge_to_dict(row),
+        }
+
+
+CARD_TICKET_COOLDOWN_SECONDS = 60
+
+
+async def grant_card_challenge_ticket(
+    challenge_id: int,
+    giver_id: int,
+    recipient_id: int,
+    *,
+    reason: str = "",
+    giver_name: str = "",
+    recipient_name: str = "",
+    now_utc: datetime | None = None,
+) -> dict:
+    """اعطای +۱ بلیط جایزه (`.بلیط`) به طرف مقابل با کول‌داون ۶۰ ثانیه‌ای مستقل به ازای هر فرستنده."""
+    g_id = int(giver_id)
+    r_id = int(recipient_id)
+    if g_id <= 0 or r_id <= 0 or g_id == r_id:
+        return {"ok": False, "error": "self_ticket"}
+    now = utcnow() if now_utc is None else _as_utc_dt(now_utc)
+    clean_reason = " ".join(str(reason or "").translate(_CARD_NICK_BIDI_TRANS).split()).strip()[:150]
+
+    async with _session() as s:
+        res = await s.execute(
+            select(CardChallenge).where(CardChallenge.id == int(challenge_id))
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return {"ok": False, "error": "not_found"}
+        if row.status != "active":
+            return {"ok": False, "error": "not_active", "challenge": _card_challenge_to_dict(row)}
+        if {g_id, r_id} != {int(row.owner_id), int(row.partner_id)}:
+            return {"ok": False, "error": "not_participant"}
+
+        giver_is_owner = g_id == int(row.owner_id)
+        if giver_name:
+            if giver_is_owner:
+                row.owner_name = str(giver_name).strip()[:120]
+            else:
+                row.partner_name = str(giver_name).strip()[:120]
+        if recipient_name:
+            if giver_is_owner:
+                row.partner_name = str(recipient_name).strip()[:120]
+            else:
+                row.owner_name = str(recipient_name).strip()[:120]
+
+        last_t_raw = row.owner_last_ticket_at if giver_is_owner else row.partner_last_ticket_at
+        if last_t_raw is not None:
+            elapsed = (now - _as_utc_dt(last_t_raw)).total_seconds()
+            if elapsed < CARD_TICKET_COOLDOWN_SECONDS:
+                rem = max(1, int(CARD_TICKET_COOLDOWN_SECONDS - elapsed))
+                return {
+                    "ok": False,
+                    "error": "cooldown",
+                    "remaining_seconds": rem,
+                    "challenge": _card_challenge_to_dict(row),
+                }
+
+        if giver_is_owner:
+            new_balance = int(row.partner_tickets or 0) + 1
+            row.partner_tickets = new_balance
+            row.owner_last_ticket_at = now
+        else:
+            new_balance = int(row.owner_tickets or 0) + 1
+            row.owner_tickets = new_balance
+            row.partner_last_ticket_at = now
+
+        await s.flush()
+        return {
+            "ok": True,
+            "recipient_id": r_id,
+            "new_balance": int(new_balance),
+            "reason": clean_reason,
             "challenge": _card_challenge_to_dict(row),
         }

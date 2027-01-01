@@ -303,20 +303,30 @@ async def test_db_invite_limits_duplicates_strike_tiers_deduct_and_14d_reset():
 
     res_keep = await db.resolve_card_challenge_panel(cid, 101, resolution="keep")
     assert res_keep["ok"] is True
-    assert res_keep["challenge"]["owner_tickets"] == 3
+    # Phase 35C: `.کارت` and closing panel NEVER auto-grant tickets; strikes stay tracked on offender
+    assert res_keep["challenge"]["owner_tickets"] == 0
+    assert res_keep["challenge"]["partner_tickets"] == 0
+    assert res_keep["challenge"]["partner_strikes"] == 3
     assert res_keep["challenge"]["open_panel_offender_id"] is None
 
-    # Now Bob (200) replies `.کارت` to Alice (101) -> deducts 1 ticket (3 -> 2), no new panel
+    # Grant 2 reward tickets to Alice (101) via `.بلیط`, then Bob (200) sends `.کارت` -> deducts 1 (2 -> 1), no panel
+    t_tick1 = t3 + timedelta(minutes=2)
+    gt1 = await db.grant_card_challenge_ticket(cid, 200, 101, reason="مرسی بابت هدیه", now_utc=t_tick1)
+    assert gt1["ok"] is True and gt1["new_balance"] == 1
+    gt2 = await db.grant_card_challenge_ticket(cid, 200, 101, now_utc=t_tick1 + timedelta(minutes=2))
+    assert gt2["ok"] is True and gt2["new_balance"] == 2
+
     t4 = t3 + timedelta(minutes=5)
     d1 = await db.apply_card_challenge_strike(cid, 200, 101, note="نوبت تو", replied_text="باشه", now_utc=t4)
     assert d1["ok"] is True and d1["action"] == "deduct_ticket" and d1["consumed_ticket"] is True
-    assert d1["challenge"]["owner_tickets"] == 2
+    assert d1["challenge"]["owner_tickets"] == 1
     assert d1["challenge"]["open_panel_offender_id"] is None
 
-    # 14 clean days reset when no open panel
+    # 14 clean days reset strikes when no open panel (reward ticket stays preserved)
     t14 = t4 + timedelta(days=14, seconds=1)
     ch_reset = await db.get_card_challenge_by_id(cid, now_utc=t14)
-    assert ch_reset["owner_tickets"] == 0 and ch_reset["partner_tickets"] == 0
+    assert ch_reset["owner_strikes"] == 0 and ch_reset["partner_strikes"] == 0
+    assert ch_reset["owner_tickets"] == 1
 
     # End one challenge & reactivate ended pair cleanly
     end_res = await db.end_card_challenge(cids[4], 101)
@@ -633,9 +643,11 @@ async def test_phase35b_custom_nicknames_migration_sanitization_and_routing():
         await plug_alice._on_outgoing_card_cmd(ev_list_nick)
         assert any("<b>\u2068پیشی کوچولو\u2069</b>" in t for t in ev_list_nick.edits)
 
-        # Resolve panel and check deduct card text with custom nickname
+        # Resolve panel and grant reward ticket, then check deduct card text with custom nickname
         await db.resolve_card_challenge_panel(cid, 4002, resolution="keep")
+        await db.grant_card_challenge_ticket(cid, 3001, 4002, now_utc=datetime.now(timezone.utc) - timedelta(minutes=2))
         s_deduct = await db.apply_card_challenge_strike(cid, 3001, 4002, note="تلافی", now_utc=datetime.now(timezone.utc))
+        assert s_deduct["ok"] is True and s_deduct["action"] == "deduct_ticket"
         deduct_txt = ccp.build_deduct_card_text(s_deduct["challenge"], s_deduct["quote"], giver_id=3001, offender_id=4002)
         assert "<b>\u2068آقاپسر\u2069</b>" in deduct_txt
         assert "<b>\u2068پیشی کوچولو\u2069</b>" in deduct_txt
@@ -678,3 +690,131 @@ async def test_phase35b_custom_nicknames_migration_sanitization_and_routing():
         # simulate friend mode reset label
         ch4_friend = dict(ch4, mode="friend")
         assert ccp.format_party_label(ch4_friend, 4002) == "رفیقت"
+
+
+@pytest.mark.asyncio
+async def test_phase35c_reward_ticket_command_and_no_auto_ticket():
+    await _fresh_db()
+    _PROCESSED_MSG_KEYS.clear()
+
+    bot = _FakeBot()
+    client_owner = _FakeTelethonClient(5001, "مهسا")
+    client_partner = _FakeTelethonClient(6002, "رضا")
+    plug_owner = CardChallengePlugin(client_owner, user_id=20)
+    plug_partner = CardChallengePlugin(client_partner, user_id=21)
+    await plug_owner.start()
+    await plug_partner.start()
+
+    res_c = await db.create_or_reinvite_card_challenge(5001, 6002, owner_name="مهسا", partner_name="رضا", mode="couple")
+    cid = res_c["challenge"]["id"]
+    await db.respond_card_challenge_invite(cid, 6002, accept=True, responder_name="رضا")
+    await db.set_card_challenge_nickname(cid, 5001, "آقارضا")
+
+    with patch.object(runtime, "bot", bot), patch.object(runtime, "bot_username", "selfer_pro_bot"):
+        # 1) `.کارت` when offender has 0 tickets: giver stays at 0 tickets, panel opens
+        ev_card = _FakeEvent(
+            raw_text=".کارت یادت رفت",
+            out=True,
+            chat_id=-100777,
+            msg_id=801,
+            sender_id=5001,
+            reply_msg=_FakeReplyMsg(msg_id=70, sender_id=6002, sender_name="رضا", text="وای"),
+        )
+        await plug_owner._on_outgoing_card_cmd(ev_card)
+        ch1 = await db.get_card_challenge_by_id(cid)
+        assert ch1["owner_tickets"] == 0
+        assert ch1["partner_tickets"] == 0
+        assert ch1["partner_strikes"] == 1
+        assert ch1["open_panel_offender_id"] == 6002
+
+        # Close open panel via button -> zero tickets granted
+        q_res = _FakeCbQuery(f"card:res:{cid}:keep", 5001)
+        await ccp.cb_card_challenge(SimpleNamespace(callback_query=q_res), None)
+        ch_closed = await db.get_card_challenge_by_id(cid)
+        assert ch_closed["open_panel_offender_id"] is None
+        assert ch_closed["owner_tickets"] == 0 and ch_closed["partner_tickets"] == 0
+
+        # 2) Owner sends `.بلیط شام خوشمزه پختی <heart>` in PV -> partner_tickets += 1
+        ev_t_owner = _FakeEvent(
+            raw_text=".بلیط شام خوشمزه پختی <heart>",
+            out=True,
+            chat_id=6002,
+            msg_id=802,
+            sender_id=5001,
+            is_private=True,
+        )
+        await plug_owner._on_outgoing_card_cmd(ev_t_owner)
+        ch2 = await db.get_card_challenge_by_id(cid)
+        assert ch2["partner_tickets"] == 1
+        assert ch2["owner_tickets"] == 0
+        edit_txt = ev_t_owner.edits[-1]
+        assert "🎟 یک بلیط جایزه به <b>\u2068آقارضا\u2069</b> داده شد!" in edit_txt
+        assert "(موجودی بلیط: <b>1</b>)" in edit_txt
+        assert "<blockquote>شام خوشمزه پختی &lt;heart&gt;</blockquote>" in edit_txt
+
+        # 3) Owner hitting `.بلیط` immediately hits 60s cooldown
+        ev_t_cool = _FakeEvent(
+            raw_text=".بلیط دومی",
+            out=True,
+            chat_id=6002,
+            msg_id=803,
+            sender_id=5001,
+            is_private=True,
+        )
+        await plug_owner._on_outgoing_card_cmd(ev_t_cool)
+        assert any("ثانیه دیگه صبر کن" in t for t in ev_t_cool.edits)
+        assert (await db.get_card_challenge_by_id(cid))["partner_tickets"] == 1
+
+        # 4) Non-selfbot partner independently gives `.بلیط` replying in group (independent cooldown + dual dedupe)
+        ev_t_partner = _FakeEvent(
+            raw_text=".بلیط چون مهربونی",
+            out=False,
+            chat_id=-100777,
+            msg_id=804,
+            sender_id=6002,
+            sender_name="رضا",
+            reply_msg=_FakeReplyMsg(msg_id=91, sender_id=5001, sender_name="مهسا", text="سلام"),
+        )
+        await plug_owner._on_incoming_card_cmd(ev_t_partner)
+        # Dual selfbot event with same msg_id ignored by dedupe
+        ev_t_partner_dup = _FakeEvent(
+            raw_text=".بلیط چون مهربونی",
+            out=True,
+            chat_id=-100777,
+            msg_id=804,
+            sender_id=6002,
+            reply_msg=_FakeReplyMsg(msg_id=91, sender_id=5001, sender_name="مهسا", text="سلام"),
+        )
+        await plug_partner._on_outgoing_card_cmd(ev_t_partner_dup)
+
+        ch3 = await db.get_card_challenge_by_id(cid)
+        assert ch3["owner_tickets"] == 1
+        assert ch3["partner_tickets"] == 1
+        assert len(ev_t_partner.replies) == 1
+        assert "<blockquote>چون مهربونی</blockquote>" in ev_t_partner.replies[0]
+        assert ev_t_partner_dup.edits == []
+
+        # 5) Owner backdates last_card_at and issues `.کارت` against partner who has 1 ticket -> deducts to 0, NO panel!
+        async with db._session() as s:
+            from sqlalchemy import update
+            from database.models import CardChallenge
+            await s.execute(
+                update(CardChallenge)
+                .where(CardChallenge.id == cid)
+                .values(last_card_at=datetime.now(timezone.utc) - timedelta(seconds=120))
+            )
+
+        ev_deduct = _FakeEvent(
+            raw_text=".کارت استفاده از بلیط",
+            out=True,
+            chat_id=-100777,
+            msg_id=805,
+            sender_id=5001,
+            reply_msg=_FakeReplyMsg(msg_id=92, sender_id=6002, sender_name="رضا", text="ببخشید"),
+        )
+        await plug_owner._on_outgoing_card_cmd(ev_deduct)
+        ch4 = await db.get_card_challenge_by_id(cid)
+        assert ch4["partner_tickets"] == 0
+        assert ch4["owner_tickets"] == 1
+        assert ch4["open_panel_offender_id"] is None
+        assert any("کارت دوطرفه" in m["text"] and "<b>\u2068آقارضا\u2069</b>" in m["text"] for m in client_owner.sent_messages)

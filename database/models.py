@@ -1147,6 +1147,12 @@ class CardChallenge(Base):
     partner_tickets: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    owner_strikes: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    partner_strikes: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     owner_cards_received: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
@@ -1154,6 +1160,8 @@ class CardChallenge(Base):
         Integer, default=0, server_default="0", nullable=False
     )
     last_card_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    owner_last_ticket_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
+    partner_last_ticket_at: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)
     open_panel_offender_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     open_panel_victim_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     open_panel_deadline: Mapped[datetime | None] = mapped_column(TZDateTime, nullable=True)

@@ -51,7 +51,7 @@ FEATURES: dict[str, FeatureMeta] = {
         is_core=True,
         min_default_tier_order=1,
         plugin_names=("card_challenge",),
-        help_commands=(".کارت",),
+        help_commands=(".کارت", ".بلیط"),
     ),
 
     # ── سطح ۱: ساده (starter) ──
